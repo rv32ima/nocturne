@@ -19,6 +19,7 @@ let activeView = "bedside";
 let mobileSide = "left";
 let schedSide = "left";
 let schedDay = currentWeekdayKey();
+let schedMobileTab = "thermal"; // "thermal" | "alarm" on <=760px
 let schedDraft = null;
 let draggingSide = null;
 let draggingNode = null; // { kind: "on" | "pt" | "off", ptIdx?: number }
@@ -361,8 +362,15 @@ function renderScheduleView() {
     </div>
   `).join("");
 
+  const alarmLabel = schedDraft.alarm.enabled ? `Alarm · ${schedDraft.alarm.time}` : "Wake Alarm";
+
   ed.innerHTML = `
-    <div class="subcard">
+    <div class="mobile-sched-tabs">
+      <button class="side-tab ${schedMobileTab === "thermal" ? "active" : ""}" data-sched-tab="thermal">Thermal</button>
+      <button class="side-tab ${schedMobileTab === "alarm" ? "active" : ""}" data-sched-tab="alarm">${alarmLabel}</button>
+    </div>
+
+    <div class="subcard ${schedMobileTab !== "thermal" ? "mobile-tab-hidden" : ""}">
       <div class="subcard-title">
         <span>Thermal Schedule</span>
         <label class="toggle-label">
@@ -379,7 +387,7 @@ function renderScheduleView() {
       ${ptsHtml || `<div style="color:var(--ink-dim);font-size:12.5px;">No intermediate steps</div>`}
     </div>
 
-    <div class="subcard">
+    <div class="subcard ${schedMobileTab !== "alarm" ? "mobile-tab-hidden" : ""}">
       <div class="subcard-title">
         <span>Wake Alarm</span>
         <label class="toggle-label">
@@ -831,6 +839,12 @@ document.addEventListener("click", (e) => {
     } else {
       render();
     }
+    return;
+  }
+
+  if (btn.dataset.schedTab) {
+    schedMobileTab = btn.dataset.schedTab;
+    renderScheduleView();
     return;
   }
 

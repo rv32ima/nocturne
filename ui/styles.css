@@ -707,9 +707,18 @@ select {
   color-scheme: dark;
 }
 
+.field-row input[type="time"],
+.field-row input[type="number"],
+.field-row select {
+  width: 132px;
+}
+
 .field-row input[type="number"] {
-  width: 96px;
   text-align: right;
+}
+
+.mobile-sched-tabs {
+  display: none;
 }
 
 input[type="range"] {
@@ -961,6 +970,15 @@ input[type="range"] {
   .panel-actions { flex-direction: column; align-items: stretch; gap: 10px; }
   .action-group { display: grid; grid-template-columns: 1fr 1fr; }
   .panel-actions .btn-primary { width: 100%; padding: 12px; }
+  .mobile-sched-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 14px;
+    background: var(--surface);
+  }
+  .subcard.mobile-tab-hidden { display: none; }
   .primary-nav {
     position: fixed;
     left: 50%;
