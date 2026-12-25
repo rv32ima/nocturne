@@ -211,6 +211,8 @@ pub struct AppInner {
     pub started_at: Instant,
     pub left: SideRuntime,
     pub right: SideRuntime,
+    pub left_alarm_gen: u64,
+    pub right_alarm_gen: u64,
     pub hardware: HardwareTelemetry,
     pub logs: VecDeque<McuLogEntry>,
 }
@@ -313,6 +315,8 @@ impl AppState {
             started_at: Instant::now(),
             left,
             right,
+            left_alarm_gen: 0,
+            right_alarm_gen: 0,
             hardware,
             logs: VecDeque::with_capacity(64),
         };
@@ -383,13 +387,23 @@ impl AppState {
         duration_secs: u32,
         is_alarm: bool,
     ) {
-        if is_alarm {
+        let alarm_gen = if is_alarm {
             let mut g = self.inner.write().await;
             match side {
-                Side::Left => g.left.alarm_ringing = true,
-                Side::Right => g.right.alarm_ringing = true,
+                Side::Left => {
+                    g.left.alarm_ringing = true;
+                    g.left_alarm_gen = g.left_alarm_gen.wrapping_add(1);
+                    Some(g.left_alarm_gen)
+                }
+                Side::Right => {
+                    g.right.alarm_ringing = true;
+                    g.right_alarm_gen = g.right_alarm_gen.wrapping_add(1);
+                    Some(g.right_alarm_gen)
+                }
             }
-        }
+        } else {
+            None
+        };
         let _ = self
             .hw_tx
             .send(HardwareCmd::Vibrate {
@@ -400,6 +414,33 @@ impl AppState {
             })
             .await;
         self.broadcast().await;
+
+        // Auto-clear `alarm_ringing` once the MCU max duration elapses so the UI banner
+        // doesn't stay stuck if nobody manually dismisses the alarm.
+        if let Some(gen) = alarm_gen {
+            let st = self.clone();
+            let wait = std::time::Duration::from_secs(u64::from(duration_secs).saturating_add(1));
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let cleared = {
+                    let mut g = st.inner.write().await;
+                    match side {
+                        Side::Left if g.left_alarm_gen == gen && g.left.alarm_ringing => {
+                            g.left.alarm_ringing = false;
+                            true
+                        }
+                        Side::Right if g.right_alarm_gen == gen && g.right.alarm_ringing => {
+                            g.right.alarm_ringing = false;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if cleared {
+                    st.broadcast().await;
+                }
+            });
+        }
     }
 
     pub async fn dismiss_alarm(&self, side: Side) {

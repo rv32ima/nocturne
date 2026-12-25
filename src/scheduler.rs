@@ -59,6 +59,7 @@ pub fn spawn(state: AppState) {
                     .map(|until| now_utc < until)
                     .unwrap_or(false);
 
+                let mut sched_set_temp = false;
                 if !skip_sched {
                     if let Some((on, temp_f)) = evaluate_schedule_trigger(day_sched, &hhmm) {
                         let key = format!("sched:{}:{minute_stamp}", side.as_str());
@@ -71,6 +72,9 @@ pub fn spawn(state: AppState) {
                                 "Applying scheduled thermal step"
                             );
                             state.set_side_thermal(side, Some(on), temp_f).await;
+                            if temp_f.is_some() {
+                                sched_set_temp = true;
+                            }
                         }
                     }
                 }
@@ -104,8 +108,12 @@ pub fn spawn(state: AppState) {
                                 intensity = day_sched.alarm.intensity,
                                 "Triggering scheduled vibration alarm"
                             );
-                            if let Some(alarm_temp) = day_sched.alarm.temp_f {
-                                state.set_side_thermal(side, Some(true), Some(alarm_temp)).await;
+                            // Don't overwrite an explicit thermal schedule point at the same minute
+                            // (e.g. a manual 110F heat-alarm step at 08:00).
+                            if !sched_set_temp {
+                                if let Some(alarm_temp) = day_sched.alarm.temp_f {
+                                    state.set_side_thermal(side, Some(true), Some(alarm_temp)).await;
+                                }
                             }
                             state
                                 .trigger_vibrate(
