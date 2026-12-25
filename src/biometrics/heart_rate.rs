@@ -117,6 +117,10 @@ impl BcgTracker {
         *self = Self::new(self.fs);
     }
 
+    pub fn set_nominal_fs(&mut self, fs: f64) {
+        self.reconfigure_fs(fs);
+    }
+
     fn reconfigure_fs(&mut self, new_fs: f64) {
         let clamped = new_fs.clamp(50.0, 2000.0);
         if (clamped - self.fs).abs() / self.fs > 0.08 {
@@ -214,8 +218,8 @@ impl BcgTracker {
     }
 
     fn accept_peak(&mut self, idx: u64, height: f64) {
-        let refractory_samples = (0.50 * self.fs) as u64;
-        let dicrotic_samples = (0.75 * self.fs) as u64;
+        let refractory_samples = (0.45 * self.fs) as u64;
+        let dicrotic_samples = (0.70 * self.fs) as u64;
 
         if let Some(prev) = self.last_beat_idx {
             let delta = idx.saturating_sub(prev);

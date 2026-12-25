@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 const CALIBRATION_WINDOW: Duration = Duration::from_secs(10);
 const ENTRY_HOLD: Duration = Duration::from_secs(3);
 const EXIT_HOLD: Duration = Duration::from_secs(5);
-const DEFAULT_DELTA_THRESHOLD: f32 = 75.0;
+const DEFAULT_DELTA_THRESHOLD: f32 = 140.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceBaseline {
@@ -115,7 +115,7 @@ impl PresenceDetector {
 
         let (raw_left, raw_right) = if let Some(bl) = &mut self.baseline {
             let enter = bl.delta_threshold;
-            let exit = enter * 0.60;
+            let exit = enter * 0.65;
             // Body presence INCREASES capacitive sensor counts; cooling/humidity drift can lower
             // empty-bed readings, so only positive rise above baseline counts as occupancy.
             let l_max = (0..3)
@@ -141,7 +141,7 @@ impl PresenceDetector {
                 if !self.left_present && !l {
                     for i in 0..3 {
                         let diff = f32::from(zones[i]) - bl.zones[i];
-                        if (-200.0..=45.0).contains(&diff) {
+                        if (-200.0..=60.0).contains(&diff) {
                             bl.zones[i] += DRIFT_ALPHA * diff;
                         }
                     }
@@ -149,7 +149,7 @@ impl PresenceDetector {
                 if !self.right_present && !r {
                     for i in 3..6 {
                         let diff = f32::from(zones[i]) - bl.zones[i];
-                        if (-200.0..=45.0).contains(&diff) {
+                        if (-200.0..=60.0).contains(&diff) {
                             bl.zones[i] += DRIFT_ALPHA * diff;
                         }
                     }
@@ -242,13 +242,23 @@ mod tests {
         assert!(det.left_candidate_since.is_none());
         assert!(det.right_candidate_since.is_none());
 
-        // Positive rise >= 75 starts entry candidate and transitions once ENTRY_HOLD elapses.
-        let occupied_right = [975, 791, 1136, 1775, 1310, 998];
+        // Positive rise >= 140 starts entry candidate and transitions once ENTRY_HOLD elapses.
+        let occupied_right = [975, 791, 1136, 1775, 1450, 998];
         let _ = det.update(occupied_right);
         det.right_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
         let (st, _) = det.update(occupied_right);
         assert!(!st.left);
         assert!(st.right);
+
+        // Moving from right side to left side leaves +73 cross-talk on R2 (< 91 exit threshold),
+        // so right clears after EXIT_HOLD while left enters.
+        let moved_to_left = [812, 1131, 1211, 1109, 1285, 1019];
+        let _ = det.update(moved_to_left);
+        det.left_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
+        det.right_candidate_since = Some((false, Instant::now() - EXIT_HOLD - Duration::from_secs(1)));
+        let (st, _) = det.update(moved_to_left);
+        assert!(st.left);
+        assert!(!st.right);
     }
 
     #[test]

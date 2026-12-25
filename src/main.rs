@@ -151,6 +151,9 @@ async fn main() {
     let mock_mode = cli.mock;
     tokio::spawn(async move {
         let mut presence = PresenceDetector::new(persisted.presence_baseline);
+        if let Some(bl) = presence.baseline().cloned() {
+            evt_state.inner.write().await.hardware.cap_baseline = Some(bl);
+        }
         let mut hr_left = BcgTracker::new(200.0);
         let mut hr_right = BcgTracker::new(200.0);
         let mut last_broadcast = Instant::now() - Duration::from_secs(10);
@@ -287,6 +290,11 @@ async fn main() {
                         }
                         HardwareEvent::Piezo(batch) => {
                             let ts = if batch.tag == 0x35 { Some(batch.timestamp_ms) } else { None };
+                            if batch.nominal_freq_hz > 0 {
+                                let fs = f64::from(batch.nominal_freq_hz);
+                                hr_left.set_nominal_fs(fs);
+                                hr_right.set_nominal_fs(fs);
+                            }
                             let (left_present, right_present) = {
                                 let g = evt_state.inner.read().await;
                                 (g.left.present, g.right.present)
