@@ -72,7 +72,10 @@
 
           <div class="curve-stage">
             <svg id="sched-curve-svg" viewBox="0 0 680 212" preserveAspectRatio="xMidYMid meet"></svg>
-            <div class="curve-hint" id="curve-hint">Drag any point to adjust time or temperature</div>
+            <div class="curve-footer">
+              <div class="curve-hint" id="curve-hint">Drag any point to adjust time or temperature</div>
+              <button class="btn btn-quiet btn-sm curve-undo" id="btn-sched-undo" disabled>Undo</button>
+            </div>
           </div>
 
           <div class="sched-grid" id="sched-editor"></div>

@@ -22,9 +22,72 @@ let schedDay = currentWeekdayKey();
 let schedMobileTab = "thermal"; // "thermal" | "alarm" on <=760px
 let schedDraft = null;
 let draggingSide = null;
-let draggingNode = null; // { kind: "on" | "pt" | "off", ptIdx?: number }
+let draggingNode = null; // { kind: "on" | "pt" | "off", ptIdx?: number, startX, startY, moved, before }
 let schedSaveTimer = null;
+let schedUndoStack = { left: [], right: [] };
+let schedInputBurstTimer = null;
+let schedInputBurstOpen = false;
 let toastTimer = null;
+
+function pushScheduleUndo(side, daysMap, label) {
+  const stack = schedUndoStack[side];
+  if (!stack) return;
+  stack.push({ days: structuredClone(daysMap), label });
+  if (stack.length > 25) stack.shift();
+  updateScheduleUndoButton();
+}
+
+function updateScheduleUndoButton() {
+  const btn = document.getElementById("btn-sched-undo");
+  if (!btn) return;
+  const stack = schedUndoStack[schedSide] || [];
+  btn.disabled = stack.length === 0;
+  btn.textContent = stack.length > 1 ? `Undo (${stack.length})` : "Undo";
+}
+
+function resetInputUndoBurst() {
+  clearTimeout(schedInputBurstTimer);
+  schedInputBurstOpen = false;
+}
+
+async function undoScheduleChange() {
+  const stack = schedUndoStack[schedSide];
+  if (!stack || stack.length === 0 || !state) return;
+  const entry = stack.pop();
+  resetInputUndoBurst();
+  clearTimeout(schedSaveTimer);
+  updateScheduleUndoButton();
+
+  const side = schedSide;
+  const entries = Object.entries(entry.days);
+  if (!entry.days[schedDay] && entries.length === 1) {
+    schedDay = entries[0][0];
+  }
+  for (const [day, sched] of entries) {
+    state.config[side].schedules[day] = structuredClone(sched);
+  }
+  schedDraft = structuredClone(state.config[side].schedules[schedDay]);
+  renderScheduleView();
+
+  const statusEl = document.getElementById("sched-save-status");
+  if (statusEl) {
+    statusEl.textContent = "Restoring…";
+    statusEl.classList.remove("saved");
+  }
+  try {
+    await Promise.all(
+      entries.map(([day, sched]) => api(`/api/side/${side}/schedule/${day}`, "PUT", sched))
+    );
+    if (statusEl) {
+      statusEl.textContent = `Undid ${entry.label}`;
+      statusEl.classList.add("saved");
+    }
+    toast(`Undid ${entry.label}`);
+  } catch (_) {
+    if (statusEl) statusEl.textContent = "Undo failed";
+    toast("Undo save failed");
+  }
+}
 
 function persistScheduleDraft(immediate = false) {
   if (!schedDraft) return;
@@ -380,6 +443,7 @@ function renderScheduleView() {
   if (!schedDraft) {
     schedDraft = structuredClone(state.config[schedSide].schedules[schedDay]);
   }
+  updateScheduleUndoButton();
   renderScheduleCurveSvg(schedDraft);
 
   const ed = document.getElementById("sched-editor");
@@ -446,6 +510,13 @@ function renderScheduleView() {
   `;
 
   const sync = () => {
+    if (!schedInputBurstOpen) {
+      pushScheduleUndo(schedSide, { [schedDay]: schedDraft }, "edit");
+      schedInputBurstOpen = true;
+    }
+    clearTimeout(schedInputBurstTimer);
+    schedInputBurstTimer = setTimeout(() => { schedInputBurstOpen = false; }, 1200);
+
     schedDraft.enabled = document.getElementById("ed-enabled").checked;
     schedDraft.power_on = document.getElementById("ed-on").value;
     schedDraft.on_temp_f = Number(document.getElementById("ed-on-temp").value) || 70;
@@ -468,12 +539,16 @@ function renderScheduleView() {
   };
   ed.querySelectorAll("input, select").forEach((el) => el.addEventListener("input", sync));
   document.getElementById("btn-add-pt").onclick = () => {
+    resetInputUndoBurst();
+    pushScheduleUndo(schedSide, { [schedDay]: schedDraft }, "add step");
     schedDraft.points.push({ time: "04:00", temp_f: 76 });
     renderScheduleView();
     persistScheduleDraft(true);
   };
   ed.querySelectorAll("[data-del-pt]").forEach((btn) => {
     btn.onclick = () => {
+      resetInputUndoBurst();
+      pushScheduleUndo(schedSide, { [schedDay]: schedDraft }, "remove step");
       schedDraft.points.splice(Number(btn.dataset.delPt), 1);
       renderScheduleView();
       persistScheduleDraft(true);
@@ -645,12 +720,22 @@ function attachCurveDrag(svg) {
     draggingNode = {
       kind: g.dataset.nodeKind,
       ptIdx: g.dataset.ptIdx != null ? Number(g.dataset.ptIdx) : undefined,
+      startX: e.clientX,
+      startY: e.clientY,
+      moved: false,
+      before: structuredClone(schedDraft),
     };
     svg.setPointerCapture(e.pointerId);
   };
 
   svg.onpointermove = (e) => {
     if (!draggingNode || !schedDraft) return;
+    if (!draggingNode.moved) {
+      if (Math.hypot(e.clientX - draggingNode.startX, e.clientY - draggingNode.startY) < 6) {
+        return;
+      }
+      draggingNode.moved = true;
+    }
     const { m, x, y } = toSvgCoords(e);
     const { time, temp_f } = curveUnmap(x, y, m);
     if (draggingNode.kind === "on") {
@@ -671,14 +756,21 @@ function attachCurveDrag(svg) {
     renderScheduleCurveSvg(schedDraft);
   };
 
-  svg.onpointerup = () => {
+  const finishDrag = () => {
     if (!draggingNode) return;
+    const { moved, before } = draggingNode;
     draggingNode = null;
     const hint = document.getElementById("curve-hint");
     if (hint) hint.textContent = "Drag any point to adjust time or temperature";
-    renderScheduleView();
-    persistScheduleDraft(true);
+    if (moved && JSON.stringify(before) !== JSON.stringify(schedDraft)) {
+      resetInputUndoBurst();
+      pushScheduleUndo(schedSide, { [schedDay]: before }, "curve drag");
+      renderScheduleView();
+      persistScheduleDraft(true);
+    }
   };
+  svg.onpointerup = finishDrag;
+  svg.onpointercancel = finishDrag;
 }
 
 window.addEventListener("resize", () => {
@@ -913,6 +1005,7 @@ document.addEventListener("click", (e) => {
   }
 
   if (btn.closest("#sched-side-seg")) {
+    resetInputUndoBurst();
     schedSide = btn.dataset.side;
     schedDraft = null;
     renderScheduleView();
@@ -920,23 +1013,38 @@ document.addEventListener("click", (e) => {
   }
 
   if (btn.classList.contains("day-pill")) {
+    resetInputUndoBurst();
     schedDay = btn.dataset.day;
     schedDraft = null;
     renderScheduleView();
     return;
   }
 
+  if (btn.id === "btn-sched-undo") {
+    undoScheduleChange();
+    return;
+  }
+
   if (btn.id === "btn-copy-weekdays" && schedDraft) {
+    resetInputUndoBurst();
+    const targets = ["monday", "tuesday", "wednesday", "thursday", "friday"];
+    const snap = {};
+    for (const d of targets) snap[d] = state.config[schedSide].schedules[d];
+    pushScheduleUndo(schedSide, snap, "copy to weekdays");
     api(`/api/side/${schedSide}/schedule/${schedDay}`, "PUT", schedDraft)
       .then(() => api(`/api/side/${schedSide}/schedule/copy`, "POST", {
         source_day: schedDay,
-        target_days: ["monday", "tuesday", "wednesday", "thursday", "friday"],
+        target_days: targets,
       }))
       .then(() => toast("Copied to Mon–Fri"));
     return;
   }
 
   if (btn.id === "btn-copy-all" && schedDraft) {
+    resetInputUndoBurst();
+    const snap = {};
+    for (const d of DAYS) snap[d] = state.config[schedSide].schedules[d];
+    pushScheduleUndo(schedSide, snap, "copy to all days");
     api(`/api/side/${schedSide}/schedule/${schedDay}`, "PUT", schedDraft)
       .then(() => api(`/api/side/${schedSide}/schedule/copy`, "POST", {
         source_day: schedDay,
@@ -984,6 +1092,16 @@ document.addEventListener("click", (e) => {
   } else if (act === "mock-pres") {
     const next = !state[side].present;
     api("/api/mock/presence", "POST", { side, present: next });
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (activeView !== "schedules") return;
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    e.preventDefault();
+    undoScheduleChange();
   }
 });
 
