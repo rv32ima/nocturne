@@ -1,0 +1,460 @@
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc, RwLock};
+
+use crate::biometrics::presence::PresenceBaseline;
+use crate::config::{c_to_f, AlarmPattern, Config, LedMode, Side, TapAction};
+use crate::hardware::HardwareCmd;
+use crate::protocol::frozen::{CapWaterReading, HubCondensation};
+use crate::protocol::sensor::AmbientReading;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedState {
+    pub presence_baseline: Option<PresenceBaseline>,
+}
+
+impl PersistedState {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_atomic(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if let Ok(body) = serde_json::to_string_pretty(self) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, body).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SideRuntime {
+    pub is_on: bool,
+    pub target_temp_f: f32,
+    pub current_temp_f: Option<f32>,
+    pub current_temp_c: Option<f32>,
+    pub present: bool,
+    pub heart_rate_bpm: Option<f32>,
+    pub hrv_rmssd_ms: Option<f32>,
+    pub alarm_ringing: bool,
+    pub last_tap_count: Option<u8>,
+    pub last_tap_at: Option<DateTime<Utc>>,
+}
+
+impl Default for SideRuntime {
+    fn default() -> Self {
+        Self {
+            is_on: false,
+            target_temp_f: 70.0,
+            current_temp_f: None,
+            current_temp_c: None,
+            present: false,
+            heart_rate_bpm: None,
+            hrv_rmssd_ms: None,
+            alarm_ringing: false,
+            last_tap_count: None,
+            last_tap_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapWaterSnapshot {
+    pub raw: f32,
+    pub calibrated: bool,
+    pub empty: Option<f32>,
+    pub full: Option<f32>,
+}
+
+impl From<CapWaterReading> for CapWaterSnapshot {
+    fn from(v: CapWaterReading) -> Self {
+        Self {
+            raw: v.raw,
+            calibrated: v.calibrated,
+            empty: v.empty,
+            full: v.full,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CondensationSnapshot {
+    pub temp_c: f32,
+    pub humidity_pct: f32,
+    pub dew_point_c: f32,
+}
+
+impl From<HubCondensation> for CondensationSnapshot {
+    fn from(v: HubCondensation) -> Self {
+        Self {
+            temp_c: v.temp_c,
+            humidity_pct: v.humidity_pct,
+            dew_point_c: v.dew_point_c,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmbientSnapshot {
+    pub temp_c: f32,
+    pub temp_f: f32,
+    pub humidity_pct: f32,
+}
+
+impl From<AmbientReading> for AmbientSnapshot {
+    fn from(v: AmbientReading) -> Self {
+        Self {
+            temp_c: v.temp_c,
+            temp_f: (c_to_f(v.temp_c) * 10.0).round() / 10.0,
+            humidity_pct: v.humidity_pct,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McuLogEntry {
+    pub ts: DateTime<Utc>,
+    pub source: String,
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareTelemetry {
+    pub frozen_link: bool,
+    pub sensor_link: bool,
+    pub mqtt_connected: bool,
+    pub heatsink_c: Option<f32>,
+    pub raw_temps_c: Option<[f32; 4]>,
+    pub water_tank_present: Option<bool>,
+    pub capwater: Option<CapWaterSnapshot>,
+    pub condensation: Option<CondensationSnapshot>,
+    pub ambient: Option<AmbientSnapshot>,
+    pub top_fan_rpm: Option<u16>,
+    pub bottom_fan_rpm: Option<u16>,
+    pub solenoid_amps: Option<f32>,
+    pub priming: bool,
+    pub cap_zones: [u16; 6],
+    pub cap_baseline: Option<PresenceBaseline>,
+    pub cap_calibrating: bool,
+    pub led_enabled: bool,
+    pub led_rgb: [u8; 3],
+    pub led_brightness: u8,
+}
+
+impl Default for HardwareTelemetry {
+    fn default() -> Self {
+        Self {
+            frozen_link: false,
+            sensor_link: false,
+            mqtt_connected: false,
+            heatsink_c: None,
+            raw_temps_c: None,
+            water_tank_present: None,
+            capwater: None,
+            condensation: None,
+            ambient: None,
+            top_fan_rpm: None,
+            bottom_fan_rpm: None,
+            solenoid_amps: None,
+            priming: false,
+            cap_zones: [0; 6],
+            cap_baseline: None,
+            cap_calibrating: false,
+            led_enabled: false,
+            led_rgb: [0, 180, 216],
+            led_brightness: 24,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateSnapshot {
+    pub version: String,
+    pub mock_mode: bool,
+    pub uptime_secs: u64,
+    pub server_time: DateTime<Utc>,
+    pub config: Config,
+    pub left: SideRuntime,
+    pub right: SideRuntime,
+    pub hardware: HardwareTelemetry,
+    pub logs: Vec<McuLogEntry>,
+}
+
+pub struct AppInner {
+    pub config: Config,
+    pub config_path: PathBuf,
+    pub mock_mode: bool,
+    pub started_at: Instant,
+    pub left: SideRuntime,
+    pub right: SideRuntime,
+    pub hardware: HardwareTelemetry,
+    pub logs: VecDeque<McuLogEntry>,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub inner: Arc<RwLock<AppInner>>,
+    pub hw_tx: mpsc::Sender<HardwareCmd>,
+    pub events_tx: broadcast::Sender<StateSnapshot>,
+    pub cal_tx: mpsc::Sender<()>,
+}
+
+impl AppState {
+    pub fn new(
+        config: Config,
+        config_path: PathBuf,
+        mock_mode: bool,
+        persisted: PersistedState,
+        hw_tx: mpsc::Sender<HardwareCmd>,
+        cal_tx: mpsc::Sender<()>,
+    ) -> Self {
+        let mut hardware = HardwareTelemetry::default();
+        hardware.cap_baseline = persisted.presence_baseline;
+        hardware.led_rgb = config.led.color;
+        hardware.led_brightness = config.led.brightness;
+        hardware.led_enabled = matches!(config.led.mode, LedMode::Manual | LedMode::Status);
+
+        let mut left = SideRuntime::default();
+        let mut right = SideRuntime::default();
+        left.target_temp_f = config
+            .left
+            .schedules
+            .values()
+            .next()
+            .map(|s| s.on_temp_f)
+            .unwrap_or(69.0);
+        right.target_temp_f = config
+            .right
+            .schedules
+            .values()
+            .next()
+            .map(|s| s.on_temp_f)
+            .unwrap_or(70.0);
+        if mock_mode {
+            left.is_on = true;
+            right.is_on = true;
+        }
+
+        let (events_tx, _) = broadcast::channel(64);
+        let inner = AppInner {
+            config,
+            config_path,
+            mock_mode,
+            started_at: Instant::now(),
+            left,
+            right,
+            hardware,
+            logs: VecDeque::with_capacity(64),
+        };
+        Self {
+            inner: Arc::new(RwLock::new(inner)),
+            hw_tx,
+            events_tx,
+            cal_tx,
+        }
+    }
+
+    pub async fn snapshot(&self) -> StateSnapshot {
+        let g = self.inner.read().await;
+        Self::snapshot_from_guard(&g)
+    }
+
+    pub fn snapshot_from_guard(g: &AppInner) -> StateSnapshot {
+        StateSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            mock_mode: g.mock_mode,
+            uptime_secs: g.started_at.elapsed().as_secs(),
+            server_time: Utc::now(),
+            config: g.config.clone(),
+            left: g.left.clone(),
+            right: g.right.clone(),
+            hardware: g.hardware.clone(),
+            logs: g.logs.iter().cloned().collect(),
+        }
+    }
+
+    pub async fn broadcast(&self) {
+        let snap = self.snapshot().await;
+        let _ = self.events_tx.send(snap);
+    }
+
+    pub async fn set_side_thermal(&self, side: Side, enabled: Option<bool>, temp_f: Option<f32>) {
+        let (final_on, final_temp) = {
+            let mut g = self.inner.write().await;
+            let s = match side {
+                Side::Left => &mut g.left,
+                Side::Right => &mut g.right,
+            };
+            if let Some(on) = enabled {
+                s.is_on = on;
+            }
+            if let Some(t) = temp_f {
+                s.target_temp_f = t.clamp(55.0, 110.0);
+            }
+            (s.is_on, s.target_temp_f)
+        };
+        let _ = self
+            .hw_tx
+            .send(HardwareCmd::SetTargetTemp {
+                side,
+                enabled: final_on,
+                temp_f: final_temp,
+            })
+            .await;
+        self.broadcast().await;
+    }
+
+    pub async fn trigger_vibrate(
+        &self,
+        side: Side,
+        intensity_pct: u8,
+        pattern: AlarmPattern,
+        duration_secs: u32,
+        is_alarm: bool,
+    ) {
+        if is_alarm {
+            let mut g = self.inner.write().await;
+            match side {
+                Side::Left => g.left.alarm_ringing = true,
+                Side::Right => g.right.alarm_ringing = true,
+            }
+        }
+        let _ = self
+            .hw_tx
+            .send(HardwareCmd::Vibrate {
+                side,
+                intensity_pct: intensity_pct.clamp(1, 100),
+                pattern,
+                duration_secs,
+            })
+            .await;
+        self.broadcast().await;
+    }
+
+    pub async fn dismiss_alarm(&self, side: Side) {
+        {
+            let mut g = self.inner.write().await;
+            match side {
+                Side::Left => g.left.alarm_ringing = false,
+                Side::Right => g.right.alarm_ringing = false,
+            }
+        }
+        let _ = self.hw_tx.send(HardwareCmd::CancelVibration { side }).await;
+        self.broadcast().await;
+    }
+
+    pub async fn trigger_prime(&self) {
+        {
+            let mut g = self.inner.write().await;
+            g.hardware.priming = true;
+        }
+        let _ = self.hw_tx.send(HardwareCmd::Prime).await;
+        self.broadcast().await;
+    }
+
+    pub async fn set_led(&self, mode: Option<LedMode>, enabled: bool, rgb: [u8; 3], brightness: u8) {
+        {
+            let mut g = self.inner.write().await;
+            if let Some(m) = mode {
+                g.config.led.mode = m;
+            }
+            g.config.led.color = rgb;
+            g.config.led.brightness = brightness;
+            g.hardware.led_enabled = enabled;
+            g.hardware.led_rgb = rgb;
+            g.hardware.led_brightness = brightness;
+            let _ = g.config.save_atomic(&g.config_path);
+        }
+        let _ = self
+            .hw_tx
+            .send(HardwareCmd::SetLed {
+                enabled,
+                rgb,
+                brightness,
+            })
+            .await;
+        self.broadcast().await;
+    }
+
+    pub async fn handle_cover_tap(&self, side: Side, count: u8) {
+        let (action, feedback, curr_on, curr_temp, ringing) = {
+            let mut g = self.inner.write().await;
+            let inner = &mut *g;
+            let (side_rt, side_cfg) = match side {
+                Side::Left => (&mut inner.left, &inner.config.left),
+                Side::Right => (&mut inner.right, &inner.config.right),
+            };
+            side_rt.last_tap_count = Some(count);
+            side_rt.last_tap_at = Some(Utc::now());
+            let act = match count {
+                2 => side_cfg.taps.double_tap.clone(),
+                3 => side_cfg.taps.triple_tap.clone(),
+                4 | 5 => side_cfg.taps.quad_tap.clone(),
+                _ => TapAction::None,
+            };
+            (
+                act,
+                side_cfg.tap_feedback,
+                side_rt.is_on,
+                side_rt.target_temp_f,
+                side_rt.alarm_ringing,
+            )
+        };
+
+        if feedback && count >= 1 {
+            let _ = self
+                .hw_tx
+                .send(HardwareCmd::TapFeedback { side, taps: count })
+                .await;
+        }
+
+        match action {
+            TapAction::None => {
+                self.broadcast().await;
+            }
+            TapAction::TempDelta { delta_f } => {
+                let next = (curr_temp + f32::from(delta_f)).clamp(55.0, 110.0);
+                self.set_side_thermal(side, Some(true), Some(next)).await;
+            }
+            TapAction::DismissAlarm => {
+                self.dismiss_alarm(side).await;
+            }
+            TapAction::TogglePower => {
+                self.set_side_thermal(side, Some(!curr_on), None).await;
+            }
+            TapAction::DismissOrTogglePower { .. } => {
+                if ringing {
+                    self.dismiss_alarm(side).await;
+                } else {
+                    self.set_side_thermal(side, Some(!curr_on), None).await;
+                }
+            }
+        }
+    }
+
+    pub async fn push_log(&self, source: &str, line: String) {
+        let mut g = self.inner.write().await;
+        if g.logs.len() >= 60 {
+            g.logs.pop_front();
+        }
+        g.logs.push_back(McuLogEntry {
+            ts: Utc::now(),
+            source: source.to_string(),
+            line,
+        });
+    }
+}

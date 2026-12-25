@@ -1,0 +1,326 @@
+//! Ballistocardiography (BCG) heart-rate & HRV RMSSD detector in f64 precision.
+//! Uses f64 throughout because Pod 4 piezo channels sit near ~32740 DC with ±1–2 LSB BCG swings.
+//! SPDX-License-Identifier: GPL-3.0-only
+
+use std::collections::VecDeque;
+use std::f64::consts::PI;
+
+#[derive(Debug, Clone, Copy)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad {
+    fn highpass(fs: f64, fc: f64, q: f64) -> Self {
+        let w0 = 2.0 * PI * (fc / fs).clamp(0.0005, 0.45);
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos_w0) / 2.0) / a0,
+            b1: (-(1.0 + cos_w0)) / a0,
+            b2: ((1.0 + cos_w0) / 2.0) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn lowpass(fs: f64, fc: f64, q: f64) -> Self {
+        let w0 = 2.0 * PI * (fc / fs).clamp(0.0005, 0.45);
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w0) / 2.0) / a0,
+            b1: (1.0 - cos_w0) / a0,
+            b2: ((1.0 - cos_w0) / 2.0) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeartMetrics {
+    pub bpm: Option<f32>,
+    pub rmssd_ms: Option<f32>,
+}
+
+pub struct BcgTracker {
+    fs: f64,
+    hp: Biquad,
+    lp: Biquad,
+    ma_buf: VecDeque<f64>,
+    ma_sum: f64,
+    ma_len: usize,
+    stat_buf: VecDeque<f64>,
+    stat_sum: f64,
+    stat_sq: f64,
+    stat_len: usize,
+    sample_idx: u64,
+    in_peak: bool,
+    peak_val: f64,
+    peak_idx: u64,
+    last_beat_idx: Option<u64>,
+    recent_peaks: VecDeque<f64>,
+    ibis_ms: VecDeque<f64>,
+    dc_est: Option<f64>,
+    last_timestamp_ms: Option<u32>,
+}
+
+impl BcgTracker {
+    pub fn new(initial_fs: f64) -> Self {
+        let fs = initial_fs.clamp(50.0, 2000.0);
+        let ma_len = ((0.45 * fs).round() as usize).max(4);
+        let stat_len = ((4.0 * fs).round() as usize).max(32);
+        Self {
+            fs,
+            hp: Biquad::highpass(fs, 0.65, 0.7071),
+            lp: Biquad::lowpass(fs, 1.95, 0.7071),
+            ma_buf: VecDeque::with_capacity(ma_len + 1),
+            ma_sum: 0.0,
+            ma_len,
+            stat_buf: VecDeque::with_capacity(stat_len + 1),
+            stat_sum: 0.0,
+            stat_sq: 0.0,
+            stat_len,
+            sample_idx: 0,
+            in_peak: false,
+            peak_val: f64::NEG_INFINITY,
+            peak_idx: 0,
+            last_beat_idx: None,
+            recent_peaks: VecDeque::with_capacity(12),
+            ibis_ms: VecDeque::with_capacity(16),
+            dc_est: None,
+            last_timestamp_ms: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new(self.fs);
+    }
+
+    fn reconfigure_fs(&mut self, new_fs: f64) {
+        let clamped = new_fs.clamp(50.0, 2000.0);
+        if (clamped - self.fs).abs() / self.fs > 0.08 {
+            self.fs = clamped;
+            self.hp = Biquad::highpass(clamped, 0.65, 0.7071);
+            self.lp = Biquad::lowpass(clamped, 1.95, 0.7071);
+            self.ma_len = ((0.45 * clamped).round() as usize).max(4);
+            self.stat_len = ((4.0 * clamped).round() as usize).max(32);
+            self.ma_buf.clear();
+            self.ma_sum = 0.0;
+            self.stat_buf.clear();
+            self.stat_sum = 0.0;
+            self.stat_sq = 0.0;
+        }
+    }
+
+    pub fn push_batch(&mut self, samples: &[f64], timestamp_ms: Option<u32>) -> HeartMetrics {
+        if let (Some(prev), Some(curr)) = (self.last_timestamp_ms, timestamp_ms) {
+            let dt = curr.wrapping_sub(prev);
+            if dt >= 10 && dt <= 500 && !samples.is_empty() {
+                let measured_fs = (samples.len() as f64) * 1000.0 / f64::from(dt);
+                self.reconfigure_fs(0.9 * self.fs + 0.1 * measured_fs);
+            }
+        }
+        if timestamp_ms.is_some() {
+            self.last_timestamp_ms = timestamp_ms;
+        }
+
+        for &raw in samples {
+            self.push_sample(raw);
+        }
+        self.metrics()
+    }
+
+    fn push_sample(&mut self, raw: f64) {
+        self.sample_idx += 1;
+
+        // Remove huge DC offset (~32740) immediately in f64 before biquad to prevent startup ringing.
+        let dc = *self.dc_est.get_or_insert(raw);
+        let centered = raw - dc;
+        self.dc_est = Some(dc + 0.002 * centered);
+
+        let bp = self.lp.process(self.hp.process(centered));
+
+        // 450ms moving average smoothing merges BCG I/J/K sub-peaks into a single beat hump.
+        self.ma_buf.push_back(bp);
+        self.ma_sum += bp;
+        if self.ma_buf.len() > self.ma_len {
+            if let Some(old) = self.ma_buf.pop_front() {
+                self.ma_sum -= old;
+            }
+        }
+        let smoothed = self.ma_sum / (self.ma_buf.len() as f64);
+
+        // Sliding 4s variance window for adaptive threshold.
+        self.stat_buf.push_back(smoothed);
+        self.stat_sum += smoothed;
+        self.stat_sq += smoothed * smoothed;
+        if self.stat_buf.len() > self.stat_len {
+            if let Some(old) = self.stat_buf.pop_front() {
+                self.stat_sum -= old;
+                self.stat_sq -= old * old;
+            }
+        }
+        if self.stat_buf.len() < self.stat_len / 2 {
+            return;
+        }
+
+        let n = self.stat_buf.len() as f64;
+        let mean = self.stat_sum / n;
+        let var = (self.stat_sq / n - mean * mean).max(0.0);
+        let std = var.sqrt();
+        if std < 1e-4 {
+            return;
+        }
+
+        let sig = smoothed - mean;
+        let hi_thresh = 0.65 * std;
+        let lo_thresh = 0.25 * std;
+
+        if !self.in_peak {
+            if sig > hi_thresh {
+                self.in_peak = true;
+                self.peak_val = sig;
+                self.peak_idx = self.sample_idx;
+            }
+        } else if sig > self.peak_val {
+            self.peak_val = sig;
+            self.peak_idx = self.sample_idx;
+        } else if sig < lo_thresh {
+            self.in_peak = false;
+            self.accept_peak(self.peak_idx, self.peak_val);
+        }
+    }
+
+    fn accept_peak(&mut self, idx: u64, height: f64) {
+        let refractory_samples = (0.50 * self.fs) as u64;
+        let dicrotic_samples = (0.75 * self.fs) as u64;
+
+        if let Some(prev) = self.last_beat_idx {
+            let delta = idx.saturating_sub(prev);
+            if delta < refractory_samples {
+                return;
+            }
+            if delta < dicrotic_samples && !self.recent_peaks.is_empty() {
+                let avg_h = self.recent_peaks.iter().sum::<f64>() / (self.recent_peaks.len() as f64);
+                if height < 0.75 * avg_h {
+                    return;
+                }
+            }
+            let ibi_ms = (delta as f64) * 1000.0 / self.fs;
+            // Valid resting/sleeping heart rate range (~35–130 bpm).
+            if (460.0..=1700.0).contains(&ibi_ms) {
+                self.ibis_ms.push_back(ibi_ms);
+                if self.ibis_ms.len() > 14 {
+                    self.ibis_ms.pop_front();
+                }
+            } else if ibi_ms > 2500.0 {
+                self.ibis_ms.clear();
+            }
+        }
+
+        self.last_beat_idx = Some(idx);
+        self.recent_peaks.push_back(height);
+        if self.recent_peaks.len() > 8 {
+            self.recent_peaks.pop_front();
+        }
+    }
+
+    pub fn metrics(&self) -> HeartMetrics {
+        if let Some(last) = self.last_beat_idx {
+            let age_s = (self.sample_idx.saturating_sub(last) as f64) / self.fs;
+            if age_s > 3.5 {
+                return HeartMetrics::default();
+            }
+        }
+        if self.ibis_ms.len() < 4 {
+            return HeartMetrics::default();
+        }
+
+        // Metronome artifact guard: reject if ≥8 IBIs have zero spread (periodic frame artifact).
+        if self.ibis_ms.len() >= 8 {
+            let min = self.ibis_ms.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = self.ibis_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if (max - min) < (1000.0 / self.fs) * 0.5 {
+                return HeartMetrics::default();
+            }
+        }
+
+        let mut sorted: Vec<f64> = self.ibis_ms.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let median_ibi = sorted[sorted.len() / 2];
+        let bpm = (60_000.0 / median_ibi) as f32;
+
+        let mut diff_sq = 0.0;
+        let mut diff_n = 0usize;
+        for w in self.ibis_ms.iter().collect::<Vec<_>>().windows(2) {
+            let d = *w[1] - *w[0];
+            if d.abs() < 250.0 {
+                diff_sq += d * d;
+                diff_n += 1;
+            }
+        }
+        let rmssd_ms = if diff_n >= 3 {
+            Some((diff_sq / diff_n as f64).sqrt() as f32)
+        } else {
+            None
+        };
+
+        HeartMetrics {
+            bpm: Some((bpm * 10.0).round() / 10.0),
+            rmssd_ms: rmssd_ms.map(|v| (v * 10.0).round() / 10.0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_64bpm_bcg_signal_on_32740_dc_offset() {
+        let fs = 200.0;
+        let mut tracker = BcgTracker::new(fs);
+        let mut last = HeartMetrics::default();
+        // 15 seconds of synthetic 64 bpm BCG with slight physiological HRV jitter
+        let mut t = 0.0;
+        let mut phase = 0.0;
+        let dt = 1.0 / fs;
+        let mut batch = Vec::with_capacity(11);
+        for i in 0..(15 * 200) {
+            // Subtle respiratory modulation so metronome guard sees real HRV
+            let inst_freq = (64.0 / 60.0) + 0.03 * (2.0 * PI * 0.2 * t).sin();
+            phase += 2.0 * PI * inst_freq * dt;
+            let bcg = 2.0 * phase.sin() + 0.4 * (2.0 * phase).sin();
+            batch.push(32740.0 + bcg);
+            if batch.len() == 11 {
+                let ts = ((i as f64) * 1000.0 / fs) as u32;
+                last = tracker.push_batch(&batch, Some(ts));
+                batch.clear();
+            }
+            t += dt;
+        }
+        let bpm = last.bpm.expect("expected locked heart rate");
+        assert!((bpm - 64.0).abs() < 2.5, "got bpm={bpm}");
+    }
+}

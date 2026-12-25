@@ -1,0 +1,7 @@
+/target
+result
+result-*
+*.swp
+.DS_Store
+nocturne.local.toml
+state.local.json

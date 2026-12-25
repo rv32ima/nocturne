@@ -1,0 +1,346 @@
+//! Sensor MCU (piezo BCG, capacitance presence, vibration alarms, cover taps) USART protocol.
+//! SPDX-License-Identifier: GPL-3.0-only
+
+use crate::config::{AlarmPattern, Side};
+use crate::protocol::frame::encode_frame;
+use crate::protocol::frozen::McuMode;
+
+pub const PIEZO35_HEADER_LEN: usize = 16;
+
+pub fn ping() -> Vec<u8> {
+    encode_frame(&[0x01])
+}
+
+pub fn jump_to_firmware() -> Vec<u8> {
+    encode_frame(&[0x10])
+}
+
+pub fn enable_vibration() -> Vec<u8> {
+    encode_frame(&[0x2E])
+}
+
+pub fn set_piezo_gain(left: u16, right: u16) -> Vec<u8> {
+    encode_frame(&[
+        0x2B,
+        (left >> 8) as u8,
+        left as u8,
+        (right >> 8) as u8,
+        right as u8,
+    ])
+}
+
+pub fn enable_piezo() -> Vec<u8> {
+    encode_frame(&[0x28])
+}
+
+pub fn set_piezo_freq(freq_hz: u32) -> Vec<u8> {
+    let b = freq_hz.to_be_bytes();
+    encode_frame(&[0x21, b[0], b[1], b[2], b[3]])
+}
+
+pub fn set_alarm(side: Side, intensity_pct: u8, pattern: AlarmPattern, duration_secs: u32) -> Vec<u8> {
+    let d = duration_secs.to_be_bytes();
+    encode_frame(&[
+        0x2C,
+        side.wire_byte(),
+        intensity_pct.min(100),
+        pattern.wire_byte(),
+        d[0],
+        d[1],
+        d[2],
+        d[3],
+    ])
+}
+
+pub fn cancel_alarm(side: Side) -> Vec<u8> {
+    set_alarm(side, 0, AlarmPattern::Double, 0)
+}
+
+/// Stock Pod 4 native cover-tap haptic feedback (opcode `0x40`, zero ramp, 125ms on/125ms off).
+pub fn tap_feedback(side: Side, taps: u8) -> Vec<u8> {
+    let count = taps.clamp(1, 4);
+    encode_frame(&[0x40, side.wire_byte(), 30, count.max(2), count])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapacitanceZones {
+    pub sequence: u32,
+    /// Six zones ordered left-to-right across the mattress cover.
+    pub zones: [u16; 6],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PiezoBatch {
+    pub tag: u8,
+    pub timestamp_ms: u32,
+    pub nominal_freq_hz: u32,
+    pub left: Vec<f64>,
+    pub right: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmbientReading {
+    pub temp_c: f32,
+    pub humidity_pct: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverTap {
+    pub side: Side,
+    pub count: u8,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SensorPacket {
+    Pong(McuMode),
+    JumpAck,
+    VibrationEnabled,
+    PiezoGainAck(u16, u16),
+    PiezoEnabled,
+    PiezoFreqAck(u32),
+    AlarmAck(u8),
+    Capacitance(CapacitanceZones),
+    Piezo(PiezoBatch),
+    Tap(CoverTap),
+    Message {
+        raw: String,
+        ambient: Option<AmbientReading>,
+        tap: Option<CoverTap>,
+    },
+    Unknown(u8),
+}
+
+pub fn parse_packet(payload: &[u8]) -> Option<SensorPacket> {
+    let &tag = payload.first()?;
+    match tag {
+        0x81 if payload.len() >= 3 => match payload[2] {
+            0x46 => Some(SensorPacket::Pong(McuMode::Firmware)),
+            0x42 => Some(SensorPacket::Pong(McuMode::Bootloader)),
+            _ => Some(SensorPacket::Unknown(tag)),
+        },
+        0x90 => Some(SensorPacket::JumpAck),
+        0xAE => Some(SensorPacket::VibrationEnabled),
+        0xAB if payload.len() >= 5 => Some(SensorPacket::PiezoGainAck(
+            u16::from_be_bytes([payload[1], payload[2]]),
+            u16::from_be_bytes([payload[3], payload[4]]),
+        )),
+        0xA8 => Some(SensorPacket::PiezoEnabled),
+        0xA1 if payload.len() >= 5 => Some(SensorPacket::PiezoFreqAck(u32::from_be_bytes([
+            payload[1], payload[2], payload[3], payload[4],
+        ]))),
+        0xAC if payload.len() >= 2 => Some(SensorPacket::AlarmAck(payload[1])),
+        0x33 => parse_capacitance(payload).map(SensorPacket::Capacitance),
+        0x32 => parse_piezo32(payload).map(SensorPacket::Piezo),
+        0x35 => parse_piezo35(payload).map(SensorPacket::Piezo),
+        0x36 if payload.len() >= 3 => {
+            let side = Side::from_wire(payload[1])?;
+            let count = payload[2].clamp(1, 5);
+            Some(SensorPacket::Tap(CoverTap { side, count }))
+        }
+        0x07 if payload.len() >= 3 => {
+            let raw = std::str::from_utf8(&payload[2..])
+                .ok()?
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            let ambient = parse_ambient(&raw);
+            let tap = parse_tap_text(&raw);
+            Some(SensorPacket::Message { raw, ambient, tap })
+        }
+        other => Some(SensorPacket::Unknown(other)),
+    }
+}
+
+fn parse_capacitance(payload: &[u8]) -> Option<CapacitanceZones> {
+    if payload.len() != 27 || payload[0] != 0x33 {
+        return None;
+    }
+    let ok = payload[9] == 0
+        && payload[12] == 1
+        && payload[15] == 2
+        && payload[18] == 3
+        && payload[21] == 4
+        && payload[24] == 5;
+    if !ok {
+        return None;
+    }
+    Some(CapacitanceZones {
+        sequence: u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]),
+        zones: [
+            u16::from_be_bytes([payload[10], payload[11]]),
+            u16::from_be_bytes([payload[13], payload[14]]),
+            u16::from_be_bytes([payload[16], payload[17]]),
+            u16::from_be_bytes([payload[19], payload[20]]),
+            u16::from_be_bytes([payload[22], payload[23]]),
+            u16::from_be_bytes([payload[25], payload[26]]),
+        ],
+    })
+}
+
+fn parse_piezo32(payload: &[u8]) -> Option<PiezoBatch> {
+    if payload.len() < 18 || payload[0] != 0x32 {
+        return None;
+    }
+    let freq = u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    let seq = u32::from_be_bytes([payload[6], payload[7], payload[8], payload[9]]);
+    let n = (payload.len() - 14) / 4;
+    let mut left = Vec::with_capacity(n);
+    let mut right = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = 14 + i * 4;
+        left.push(f64::from(u16::from_be_bytes([payload[base], payload[base + 1]])));
+        right.push(f64::from(u16::from_be_bytes([payload[base + 2], payload[base + 3]])));
+    }
+    Some(PiezoBatch {
+        tag: 0x32,
+        timestamp_ms: seq,
+        nominal_freq_hz: if freq > 0 { freq } else { 1000 },
+        left,
+        right,
+    })
+}
+
+/// Pod 4/5 four-channel piezo frame (`0x35`), keeping dead-partner channels at full scale.
+fn parse_piezo35(payload: &[u8]) -> Option<PiezoBatch> {
+    if payload.len() < PIEZO35_HEADER_LEN + 16 || payload[0] != 0x35 {
+        return None;
+    }
+    let timestamp_ms = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
+    let groups = (payload.len() - PIEZO35_HEADER_LEN) / 16;
+
+    let read_ch = |g: usize, ch: usize| -> u32 {
+        let base = PIEZO35_HEADER_LEN + g * 16 + ch * 4;
+        u32::from_be_bytes([
+            payload[base],
+            payload[base + 1],
+            payload[base + 2],
+            payload[base + 3],
+        ])
+    };
+
+    let c2_live = (0..groups).any(|g| read_ch(g, 2) != 0);
+    let c3_live = (0..groups).any(|g| read_ch(g, 3) != 0);
+
+    let mut left = Vec::with_capacity(groups);
+    let mut right = Vec::with_capacity(groups);
+    for g in 0..groups {
+        let c0 = f64::from(read_ch(g, 0));
+        let c1 = f64::from(read_ch(g, 1));
+        let c2 = f64::from(read_ch(g, 2));
+        let c3 = f64::from(read_ch(g, 3));
+        // Hardware pairing: left = c1 (+ c3), right = c0 (+ c2)
+        let l = if c3_live { 0.5 * (c1 + c3) } else { c1 };
+        let r = if c2_live { 0.5 * (c0 + c2) } else { c0 };
+        left.push(l);
+        right.push(r);
+    }
+
+    Some(PiezoBatch {
+        tag: 0x35,
+        timestamp_ms,
+        nominal_freq_hz: 200,
+        left,
+        right,
+    })
+}
+
+pub fn parse_ambient(line: &str) -> Option<AmbientReading> {
+    let idx = line.find("[ambient]")?;
+    let sub = &line[idx + "[ambient]".len()..];
+    let temp_c = parse_labeled_f32(sub, "temp")?;
+    let humidity_pct = parse_labeled_f32(sub, "humidity")?;
+    Some(AmbientReading {
+        temp_c,
+        humidity_pct,
+    })
+}
+
+fn parse_labeled_f32(s: &str, label: &str) -> Option<f32> {
+    let idx = s.find(label)?;
+    let tail = s[idx + label.len()..].trim_start_matches(|c: char| c == ':' || c == '=' || c.is_whitespace());
+    let end = tail
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(tail.len());
+    tail[..end].parse().ok()
+}
+
+/// Parses lines like `FW: 20628 [lisR] dismissing alarm (2 taps)`.
+pub fn parse_tap_text(line: &str) -> Option<CoverTap> {
+    let pos_l = line.find("[lisL]");
+    let pos_r = line.find("[lisR]");
+    let (side, pos) = match (pos_l, pos_r) {
+        (Some(l), Some(r)) => {
+            if l <= r {
+                (Side::Left, l)
+            } else {
+                (Side::Right, r)
+            }
+        }
+        (Some(l), None) => (Side::Left, l),
+        (None, Some(r)) => (Side::Right, r),
+        (None, None) => return None,
+    };
+    let tail = &line[pos + 6..];
+    let open = tail.find('(')?;
+    let inner = tail[open + 1..].trim_start();
+    let digits_end = inner
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(inner.len());
+    if digits_end == 0 {
+        return None;
+    }
+    let count: u8 = inner[..digits_end].parse().ok()?;
+    let after = inner[digits_end..].trim_start().to_ascii_lowercase();
+    if !(after.starts_with("tap)") || after.starts_with("taps)")) {
+        return None;
+    }
+    if !(1..=5).contains(&count) {
+        return None;
+    }
+    Some(CoverTap { side, count })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tap_and_ambient_messages() {
+        assert_eq!(
+            parse_tap_text("FW: 20628 [lisR] dismissing alarm (3 taps)"),
+            Some(CoverTap {
+                side: Side::Right,
+                count: 3
+            })
+        );
+        assert_eq!(
+            parse_tap_text("FW: 123 [lisL] dismissing alarm (1 tap)"),
+            Some(CoverTap {
+                side: Side::Left,
+                count: 1
+            })
+        );
+        assert_eq!(
+            parse_ambient("FW: [ambient] temp 21.45 humidity 48.20"),
+            Some(AmbientReading {
+                temp_c: 21.45,
+                humidity_pct: 48.20
+            })
+        );
+    }
+
+    #[test]
+    fn parses_capacitance_zones() {
+        let mut p = [0u8; 27];
+        p[0] = 0x33;
+        p[1..5].copy_from_slice(&42u32.to_be_bytes());
+        for z in 0..6u8 {
+            let off = 9 + (z as usize) * 3;
+            p[off] = z;
+            p[off + 1..off + 3].copy_from_slice(&(1000u16 + u16::from(z) * 10).to_be_bytes());
+        }
+        let parsed = parse_capacitance(&p).unwrap();
+        assert_eq!(parsed.sequence, 42);
+        assert_eq!(parsed.zones, [1000, 1010, 1020, 1030, 1040, 1050]);
+    }
+}

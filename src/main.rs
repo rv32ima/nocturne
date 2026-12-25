@@ -1,0 +1,310 @@
+mod biometrics;
+mod config;
+mod hardware;
+mod mqtt;
+mod protocol;
+mod scheduler;
+mod state;
+mod web;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use clap::Parser;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tracing_subscriber::EnvFilter;
+
+use crate::biometrics::heart_rate::BcgTracker;
+use crate::biometrics::presence::PresenceDetector;
+use crate::config::{c_to_f, Config, LedMode};
+use crate::hardware::{HardwareCmd, HardwareEvent};
+use crate::state::{AppState, PersistedState};
+
+#[derive(Parser, Debug)]
+#[command(name = "nocturne", version, about = "Offline-first Rust daemon & OLED bedside UI for Eight Sleep Pod 4")]
+struct Cli {
+    /// Path to TOML configuration file
+    #[arg(short, long, default_value = "./nocturne.local.toml")]
+    config: PathBuf,
+
+    /// Run with simulated Pod 4 hardware (for local macOS dev & UI testing)
+    #[arg(long)]
+    mock: bool,
+
+    /// Override HTTP listen address (e.g. 127.0.0.1:3000)
+    #[arg(long)]
+    listen: Option<String>,
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("nocturne=info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    let mut cfg = if cli.config.exists() {
+        match Config::load(&cli.config) {
+            Ok(c) => {
+                tracing::info!(path = %cli.config.display(), "Loaded configuration");
+                c
+            }
+            Err(e) => {
+                tracing::error!(path = %cli.config.display(), error = %e, "Failed to parse config");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        let mut c = Config::default();
+        if cli.mock {
+            c.http_listen = "127.0.0.1:3000".into();
+        }
+        if let Err(e) = c.save_atomic(&cli.config) {
+            tracing::warn!(error = %e, "Could not persist default config");
+        } else {
+            tracing::info!(path = %cli.config.display(), "Created default configuration");
+        }
+        c
+    };
+
+    if let Some(listen) = cli.listen {
+        cfg.http_listen = listen;
+    }
+
+    let persisted = PersistedState::load(&cfg.state_path);
+    let (hw_tx, hw_rx) = mpsc::channel::<HardwareCmd>(128);
+    let (evt_tx, mut evt_rx) = mpsc::channel::<HardwareEvent>(256);
+    let (cal_tx, mut cal_rx) = mpsc::channel::<()>(8);
+
+    let state = AppState::new(
+        cfg.clone(),
+        cli.config.clone(),
+        cli.mock,
+        persisted.clone(),
+        hw_tx.clone(),
+        cal_tx,
+    );
+
+    // Spawn hardware backend
+    if cli.mock {
+        tracing::info!("Starting in MOCK Pod 4 simulation mode");
+        hardware::mock::spawn(hw_rx, evt_tx);
+    } else {
+        tracing::info!(
+            frozen = %cfg.hardware.frozen_port,
+            sensor = %cfg.hardware.sensor_port,
+            "Starting direct Pod 4 UART + I2C backend"
+        );
+        hardware::uart::spawn(cfg.hardware.clone(), hw_rx, evt_tx);
+    }
+
+    // Apply initial LED mode
+    match cfg.led.mode {
+        LedMode::Off => {
+            let _ = hw_tx
+                .send(HardwareCmd::SetLed {
+                    enabled: false,
+                    rgb: [0, 0, 0],
+                    brightness: 0,
+                })
+                .await;
+        }
+        LedMode::Manual | LedMode::Status => {
+            let _ = hw_tx
+                .send(HardwareCmd::SetLed {
+                    enabled: true,
+                    rgb: cfg.led.color,
+                    brightness: cfg.led.brightness,
+                })
+                .await;
+        }
+        LedMode::Startup => {
+            let tx = hw_tx.clone();
+            let br = cfg.led.brightness;
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(HardwareCmd::SetLed {
+                        enabled: true,
+                        rgb: [0, 200, 120],
+                        brightness: br.max(32),
+                    })
+                    .await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _ = tx
+                    .send(HardwareCmd::SetLed {
+                        enabled: false,
+                        rgb: [0, 0, 0],
+                        brightness: 0,
+                    })
+                    .await;
+            });
+        }
+    }
+
+    // Hardware event consumer + biometrics processor
+    let evt_state = state.clone();
+    let state_path = cfg.state_path.clone();
+    let mock_mode = cli.mock;
+    tokio::spawn(async move {
+        let mut presence = PresenceDetector::new(persisted.presence_baseline);
+        let mut hr_left = BcgTracker::new(200.0);
+        let mut hr_right = BcgTracker::new(200.0);
+        let mut last_broadcast = Instant::now() - Duration::from_secs(10);
+
+        loop {
+            tokio::select! {
+                Some(_) = cal_rx.recv() => {
+                    tracing::info!("Starting 10s empty-bed capacitance presence calibration");
+                    presence.start_calibration();
+                    {
+                        let mut g = evt_state.inner.write().await;
+                        g.hardware.cap_calibrating = true;
+                    }
+                    evt_state.broadcast().await;
+                }
+                Some(ev) = evt_rx.recv() => {
+                    let mut force_broadcast = false;
+                    match ev {
+                        HardwareEvent::FrozenLink(up) => {
+                            evt_state.inner.write().await.hardware.frozen_link = up;
+                            force_broadcast = true;
+                        }
+                        HardwareEvent::SensorLink(up) => {
+                            evt_state.inner.write().await.hardware.sensor_link = up;
+                            force_broadcast = true;
+                        }
+                        HardwareEvent::Temperatures(t) => {
+                            let mut g = evt_state.inner.write().await;
+                            g.left.current_temp_c = Some(t.left_c);
+                            g.left.current_temp_f = Some((c_to_f(t.left_c) * 10.0).round() / 10.0);
+                            g.right.current_temp_c = Some(t.right_c);
+                            g.right.current_temp_f = Some((c_to_f(t.right_c) * 10.0).round() / 10.0);
+                            g.hardware.heatsink_c = Some(t.heatsink_c);
+                        }
+                        HardwareEvent::WaterTankPresent(v) => {
+                            evt_state.inner.write().await.hardware.water_tank_present = Some(v);
+                            force_broadcast = true;
+                        }
+                        HardwareEvent::CapWater(cw) => {
+                            evt_state.inner.write().await.hardware.capwater = Some(cw.into());
+                            force_broadcast = true;
+                        }
+                        HardwareEvent::Condensation(c) => {
+                            evt_state.inner.write().await.hardware.condensation = Some(c.into());
+                        }
+                        HardwareEvent::TopFanRpm(rpm) => {
+                            evt_state.inner.write().await.hardware.top_fan_rpm = Some(rpm);
+                        }
+                        HardwareEvent::BottomFanRpm(rpm) => {
+                            evt_state.inner.write().await.hardware.bottom_fan_rpm = Some(rpm);
+                        }
+                        HardwareEvent::SolenoidAmps(a) => {
+                            evt_state.inner.write().await.hardware.solenoid_amps = Some(a);
+                        }
+                        HardwareEvent::PrimingState(p) => {
+                            evt_state.inner.write().await.hardware.priming = p;
+                            force_broadcast = true;
+                        }
+                        HardwareEvent::RawFrozenTemps(raw) => {
+                            evt_state.inner.write().await.hardware.raw_temps_c = Some(raw);
+                        }
+                        HardwareEvent::Ambient(a) => {
+                            evt_state.inner.write().await.hardware.ambient = Some(a.into());
+                        }
+                        HardwareEvent::Capacitance(c) => {
+                            let (pstate, new_bl) = if mock_mode && presence.baseline().is_none() {
+                                let l = c.zones[0..3].iter().any(|&z| z > 1080);
+                                let r = c.zones[3..6].iter().any(|&z| z > 1080);
+                                (presence.force_state(l, r, c.zones), None)
+                            } else {
+                                presence.update(c.zones)
+                            };
+                            if let Some(bl) = new_bl {
+                                tracing::info!(zones = ?bl.zones, "Presence calibration complete");
+                                PersistedState {
+                                    presence_baseline: Some(bl.clone()),
+                                }
+                                .save_atomic(&state_path);
+                                evt_state.inner.write().await.hardware.cap_baseline = Some(bl);
+                                force_broadcast = true;
+                            }
+                            let mut g = evt_state.inner.write().await;
+                            g.hardware.cap_zones = pstate.zones;
+                            g.hardware.cap_calibrating = pstate.calibrating;
+                            if g.left.present != pstate.left {
+                                g.left.present = pstate.left;
+                                if !pstate.left {
+                                    hr_left.reset();
+                                    g.left.heart_rate_bpm = None;
+                                    g.left.hrv_rmssd_ms = None;
+                                }
+                                force_broadcast = true;
+                            }
+                            if g.right.present != pstate.right {
+                                g.right.present = pstate.right;
+                                if !pstate.right {
+                                    hr_right.reset();
+                                    g.right.heart_rate_bpm = None;
+                                    g.right.hrv_rmssd_ms = None;
+                                }
+                                force_broadcast = true;
+                            }
+                        }
+                        HardwareEvent::Piezo(batch) => {
+                            let ts = if batch.tag == 0x35 { Some(batch.timestamp_ms) } else { None };
+                            let ml = hr_left.push_batch(&batch.left, ts);
+                            let mr = hr_right.push_batch(&batch.right, ts);
+                            let mut g = evt_state.inner.write().await;
+                            if g.left.present {
+                                g.left.heart_rate_bpm = ml.bpm;
+                                g.left.hrv_rmssd_ms = ml.rmssd_ms;
+                            }
+                            if g.right.present {
+                                g.right.heart_rate_bpm = mr.bpm;
+                                g.right.hrv_rmssd_ms = mr.rmssd_ms;
+                            }
+                        }
+                        HardwareEvent::Tap(tap) => {
+                            tracing::info!(side = tap.side.as_str(), count = tap.count, "Cover tap gesture");
+                            evt_state.handle_cover_tap(tap.side, tap.count).await;
+                            continue;
+                        }
+                        HardwareEvent::McuLog { source, line } => {
+                            evt_state.push_log(source, line).await;
+                        }
+                    }
+
+                    if force_broadcast || last_broadcast.elapsed() >= Duration::from_secs(1) {
+                        last_broadcast = Instant::now();
+                        evt_state.broadcast().await;
+                    }
+                }
+            }
+        }
+    });
+
+    // Spawn on-device scheduler & optional MQTT bridge
+    scheduler::spawn(state.clone());
+    mqtt::spawn(state.clone(), cfg.mqtt.clone());
+
+    // Start HTTP + WebSocket UI server
+    let app = web::router(state);
+    let listener = TcpListener::bind(&cfg.http_listen)
+        .await
+        .expect("failed to bind HTTP listen address");
+    tracing::info!(addr = %cfg.http_listen, "Nocturne bedside UI & API listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("HTTP server error");
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("Shutting down Nocturne gracefully");
+}

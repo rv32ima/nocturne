@@ -1,0 +1,210 @@
+# Nocturne configuration for Eight Sleep Pod 4
+pod_model = "pod4"
+timezone = "America/Los_Angeles"
+temperature_unit = "fahrenheit"
+http_listen = "0.0.0.0:3000"
+state_path = "/persistent/nocturne/state.json"
+
+[hardware]
+# Leave blank to auto-read /opt/eight/config/machine.json (/dev/ttyS1 & /dev/ttyS2 on Pod 4)
+frozen_port = "/dev/ttyS1"
+sensor_port = "/dev/ttyS2"
+i2c_led_bus = "/dev/i2c-1"
+frozen_baud = 38400
+sensor_baud = 921600
+piezo_freq_hz = 500
+piezo_gain = 400
+
+[led]
+mode = "off" # off | manual | status | startup
+color = [0, 180, 216]
+brightness = 24
+
+[prime]
+enabled = true
+time = "14:00"
+
+[mqtt]
+enabled = false
+host = "192.168.1.67"
+port = 1883
+discovery_prefix = "homeassistant"
+topic_prefix = "nocturne/pod4"
+device_id = "nocturne_pod4"
+device_name = "Eight Sleep Pod 4"
+# username = "mqtt"
+# password_file = "/persistent/nocturne/mqtt.pass"
+
+[left]
+name = "Haven"
+away = false
+tap_feedback = true
+
+[left.taps]
+double_tap = { action = "temp_delta", delta_f = -1 }
+triple_tap = { action = "temp_delta", delta_f = 1 }
+quad_tap = { action = "dismiss_or_toggle_power", snooze_minutes = 10 }
+
+[left.schedules.monday]
+enabled = true
+power_on = "22:00"
+power_off = "10:30"
+on_temp_f = 69
+points = [
+  { time = "06:00", temp_f = 85 },
+  { time = "07:30", temp_f = 109 },
+]
+alarm = { enabled = true, time = "07:30", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[left.schedules.tuesday]
+enabled = true
+power_on = "22:00"
+power_off = "10:30"
+on_temp_f = 69
+points = [
+  { time = "06:00", temp_f = 85 },
+  { time = "07:30", temp_f = 109 },
+]
+alarm = { enabled = true, time = "07:30", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[left.schedules.wednesday]
+enabled = true
+power_on = "22:00"
+power_off = "10:30"
+on_temp_f = 69
+points = [
+  { time = "06:00", temp_f = 85 },
+  { time = "07:30", temp_f = 109 },
+]
+alarm = { enabled = true, time = "07:30", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[left.schedules.thursday]
+enabled = true
+power_on = "22:00"
+power_off = "10:30"
+on_temp_f = 69
+points = [
+  { time = "06:00", temp_f = 85 },
+  { time = "07:30", temp_f = 109 },
+]
+alarm = { enabled = true, time = "07:30", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[left.schedules.friday]
+enabled = true
+power_on = "22:00"
+power_off = "10:30"
+on_temp_f = 69
+points = [
+  { time = "06:00", temp_f = 85 },
+  { time = "07:30", temp_f = 109 },
+]
+alarm = { enabled = true, time = "07:30", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[left.schedules.saturday]
+enabled = true
+power_on = "22:00"
+power_off = "10:30"
+on_temp_f = 69
+points = [
+  { time = "06:00", temp_f = 85 },
+  { time = "08:30", temp_f = 109 },
+]
+alarm = { enabled = true, time = "08:30", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[left.schedules.sunday]
+enabled = true
+power_on = "22:00"
+power_off = "10:30"
+on_temp_f = 69
+points = [
+  { time = "06:00", temp_f = 85 },
+  { time = "07:30", temp_f = 109 },
+]
+alarm = { enabled = true, time = "07:30", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[right]
+name = "Ellie"
+away = false
+tap_feedback = true
+
+[right.taps]
+double_tap = { action = "temp_delta", delta_f = -1 }
+triple_tap = { action = "temp_delta", delta_f = 1 }
+quad_tap = { action = "dismiss_or_toggle_power", snooze_minutes = 10 }
+
+[right.schedules.monday]
+enabled = true
+power_on = "22:00"
+power_off = "10:00"
+on_temp_f = 70
+points = [
+  { time = "06:30", temp_f = 80 },
+  { time = "08:00", temp_f = 110 },
+]
+alarm = { enabled = true, time = "08:00", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[right.schedules.tuesday]
+enabled = true
+power_on = "22:00"
+power_off = "10:00"
+on_temp_f = 70
+points = [
+  { time = "06:30", temp_f = 80 },
+  { time = "08:00", temp_f = 110 },
+]
+alarm = { enabled = true, time = "08:00", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[right.schedules.wednesday]
+enabled = true
+power_on = "22:00"
+power_off = "10:00"
+on_temp_f = 70
+points = [
+  { time = "06:30", temp_f = 80 },
+  { time = "08:00", temp_f = 110 },
+]
+alarm = { enabled = true, time = "08:00", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[right.schedules.thursday]
+enabled = true
+power_on = "22:00"
+power_off = "10:00"
+on_temp_f = 70
+points = [
+  { time = "06:30", temp_f = 80 },
+  { time = "08:00", temp_f = 110 },
+]
+alarm = { enabled = true, time = "08:00", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[right.schedules.friday]
+enabled = true
+power_on = "22:00"
+power_off = "10:00"
+on_temp_f = 70
+points = [
+  { time = "06:30", temp_f = 80 },
+  { time = "08:00", temp_f = 110 },
+]
+alarm = { enabled = true, time = "08:00", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[right.schedules.saturday]
+enabled = true
+power_on = "22:00"
+power_off = "10:00"
+on_temp_f = 70
+points = [
+  { time = "06:30", temp_f = 80 },
+  { time = "09:00", temp_f = 110 },
+]
+alarm = { enabled = true, time = "09:00", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
+
+[right.schedules.sunday]
+enabled = true
+power_on = "22:00"
+power_off = "10:00"
+on_temp_f = 70
+points = [
+  { time = "06:30", temp_f = 80 },
+  { time = "08:00", temp_f = 110 },
+]
+alarm = { enabled = true, time = "08:00", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }

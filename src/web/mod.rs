@@ -1,0 +1,402 @@
+//! Embedded OLED bedside UI + REST API + live WebSocket state stream (`axum`).
+//! SPDX-License-Identifier: GPL-3.0-only
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+
+use crate::config::{
+    AlarmPattern, DaySchedule, LedMode, PrimeConfig, Side, SideOverride, TapBindings, TempUnit,
+};
+use crate::hardware::HardwareCmd;
+use crate::state::AppState;
+
+const INDEX_HTML: &str = include_str!("../../ui/index.html");
+const STYLES_CSS: &str = include_str!("../../ui/styles.css");
+const APP_JS: &str = include_str!("../../ui/app.js");
+const MANIFEST_JSON: &str = include_str!("../../ui/manifest.json");
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/styles.css", get(serve_css))
+        .route("/app.js", get(serve_js))
+        .route("/manifest.json", get(serve_manifest))
+        .route("/ws", get(ws_handler))
+        .route("/api/state", get(get_state))
+        .route("/api/side/{side}/thermal", post(set_side_thermal))
+        .route("/api/side/{side}/away", post(set_side_away))
+        .route("/api/side/{side}/vibrate", post(vibrate_side))
+        .route("/api/side/{side}/alarm/dismiss", post(dismiss_alarm))
+        .route("/api/side/{side}/override", put(update_override))
+        .route("/api/side/{side}/schedule/{day}", put(update_day_schedule))
+        .route("/api/side/{side}/schedule/copy", post(copy_schedule))
+        .route("/api/side/{side}/taps", put(update_taps))
+        .route("/api/unit", post(set_unit))
+        .route("/api/prime", post(trigger_prime))
+        .route("/api/prime/config", put(update_prime_config))
+        .route("/api/led", post(update_led))
+        .route("/api/calibrate-presence", post(calibrate_presence))
+        .route("/api/mock/tap", post(mock_tap))
+        .route("/api/mock/presence", post(mock_presence))
+        .with_state(state)
+}
+
+async fn serve_index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn serve_css() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLES_CSS,
+    )
+        .into_response()
+}
+
+async fn serve_js() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        APP_JS,
+    )
+        .into_response()
+}
+
+async fn serve_manifest() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/manifest+json; charset=utf-8",
+        )],
+        MANIFEST_JSON,
+    )
+        .into_response()
+}
+
+async fn get_state(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.snapshot().await)
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, state))
+}
+
+async fn handle_ws(mut socket: WebSocket, state: AppState) {
+    let initial = state.snapshot().await;
+    if let Ok(txt) = serde_json::to_string(&initial) {
+        if socket.send(Message::Text(txt.into())).await.is_err() {
+            return;
+        }
+    }
+    let mut rx = state.events_tx.subscribe();
+    loop {
+        tokio::select! {
+            res = rx.recv() => {
+                match res {
+                    Ok(snap) => {
+                        if let Ok(txt) = serde_json::to_string(&snap) {
+                            if socket.send(Message::Text(txt.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = socket.send(Message::Pong(p)).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn parse_side(raw: &str) -> Result<Side, StatusCode> {
+    match raw {
+        "left" => Ok(Side::Left),
+        "right" => Ok(Side::Right),
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+#[derive(Deserialize)]
+struct ThermalReq {
+    is_on: Option<bool>,
+    target_temp_f: Option<f32>,
+}
+
+async fn set_side_thermal(
+    State(state): State<AppState>,
+    Path(side): Path<String>,
+    Json(req): Json<ThermalReq>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let side = parse_side(&side)?;
+    state
+        .set_side_thermal(side, req.is_on, req.target_temp_f)
+        .await;
+    Ok(Json(state.snapshot().await))
+}
+
+#[derive(Deserialize)]
+struct AwayReq {
+    away: bool,
+}
+
+async fn set_side_away(
+    State(state): State<AppState>,
+    Path(side): Path<String>,
+    Json(req): Json<AwayReq>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let side = parse_side(&side)?;
+    {
+        let mut g = state.inner.write().await;
+        g.config.side_mut(side).away = req.away;
+        let _ = g.config.save_atomic(&g.config_path);
+    }
+    if req.away {
+        state.set_side_thermal(side, Some(false), None).await;
+    } else {
+        state.broadcast().await;
+    }
+    Ok(Json(state.snapshot().await))
+}
+
+#[derive(Deserialize)]
+struct VibrateReq {
+    #[serde(default = "default_intensity")]
+    intensity: u8,
+    #[serde(default)]
+    pattern: AlarmPattern,
+    #[serde(default = "default_dur")]
+    duration_secs: u32,
+}
+
+fn default_intensity() -> u8 {
+    70
+}
+fn default_dur() -> u32 {
+    3
+}
+
+async fn vibrate_side(
+    State(state): State<AppState>,
+    Path(side): Path<String>,
+    Json(req): Json<VibrateReq>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let side = parse_side(&side)?;
+    state
+        .trigger_vibrate(side, req.intensity, req.pattern, req.duration_secs, false)
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn dismiss_alarm(
+    State(state): State<AppState>,
+    Path(side): Path<String>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let side = parse_side(&side)?;
+    state.dismiss_alarm(side).await;
+    Ok(Json(state.snapshot().await))
+}
+
+async fn update_override(
+    State(state): State<AppState>,
+    Path(side): Path<String>,
+    Json(ov): Json<SideOverride>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let side = parse_side(&side)?;
+    {
+        let mut g = state.inner.write().await;
+        g.config.side_mut(side).overrides = ov;
+        let _ = g.config.save_atomic(&g.config_path);
+    }
+    state.broadcast().await;
+    Ok(Json(state.snapshot().await))
+}
+
+async fn update_day_schedule(
+    State(state): State<AppState>,
+    Path((side, day)): Path<(String, String)>,
+    Json(mut sched): Json<DaySchedule>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let side = parse_side(&side)?;
+    sched.on_temp_f = sched.on_temp_f.clamp(55.0, 110.0);
+    for pt in &mut sched.points {
+        pt.temp_f = pt.temp_f.clamp(55.0, 110.0);
+    }
+    {
+        let mut g = state.inner.write().await;
+        g.config.side_mut(side).schedules.insert(day, sched);
+        let _ = g.config.save_atomic(&g.config_path);
+    }
+    state.broadcast().await;
+    Ok(Json(state.snapshot().await))
+}
+
+#[derive(Deserialize)]
+struct CopyScheduleReq {
+    source_day: String,
+    target_days: Vec<String>,
+}
+
+async fn copy_schedule(
+    State(state): State<AppState>,
+    Path(side): Path<String>,
+    Json(req): Json<CopyScheduleReq>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let side = parse_side(&side)?;
+    {
+        let mut g = state.inner.write().await;
+        let src = g
+            .config
+            .side(side)
+            .schedules
+            .get(&req.source_day)
+            .cloned()
+            .ok_or(StatusCode::NOT_FOUND)?;
+        for d in req.target_days {
+            g.config.side_mut(side).schedules.insert(d, src.clone());
+        }
+        let _ = g.config.save_atomic(&g.config_path);
+    }
+    state.broadcast().await;
+    Ok(Json(state.snapshot().await))
+}
+
+#[derive(Deserialize)]
+struct TapsReq {
+    tap_feedback: bool,
+    taps: TapBindings,
+}
+
+async fn update_taps(
+    State(state): State<AppState>,
+    Path(side): Path<String>,
+    Json(req): Json<TapsReq>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let side = parse_side(&side)?;
+    {
+        let mut g = state.inner.write().await;
+        let s = g.config.side_mut(side);
+        s.tap_feedback = req.tap_feedback;
+        s.taps = req.taps;
+        let _ = g.config.save_atomic(&g.config_path);
+    }
+    state.broadcast().await;
+    Ok(Json(state.snapshot().await))
+}
+
+#[derive(Deserialize)]
+struct UnitReq {
+    unit: TempUnit,
+}
+
+async fn set_unit(
+    State(state): State<AppState>,
+    Json(req): Json<UnitReq>,
+) -> impl IntoResponse {
+    {
+        let mut g = state.inner.write().await;
+        g.config.temperature_unit = req.unit;
+        let _ = g.config.save_atomic(&g.config_path);
+    }
+    state.broadcast().await;
+    Json(state.snapshot().await)
+}
+
+async fn trigger_prime(State(state): State<AppState>) -> impl IntoResponse {
+    state.trigger_prime().await;
+    Json(state.snapshot().await)
+}
+
+async fn update_prime_config(
+    State(state): State<AppState>,
+    Json(req): Json<PrimeConfig>,
+) -> impl IntoResponse {
+    {
+        let mut g = state.inner.write().await;
+        g.config.prime = req;
+        let _ = g.config.save_atomic(&g.config_path);
+    }
+    state.broadcast().await;
+    Json(state.snapshot().await)
+}
+
+#[derive(Deserialize)]
+struct LedReq {
+    mode: Option<LedMode>,
+    enabled: bool,
+    rgb: [u8; 3],
+    brightness: u8,
+}
+
+async fn update_led(State(state): State<AppState>, Json(req): Json<LedReq>) -> impl IntoResponse {
+    state
+        .set_led(req.mode, req.enabled, req.rgb, req.brightness)
+        .await;
+    Json(state.snapshot().await)
+}
+
+async fn calibrate_presence(State(state): State<AppState>) -> impl IntoResponse {
+    let _ = state.cal_tx.send(()).await;
+    StatusCode::ACCEPTED
+}
+
+#[derive(Deserialize)]
+struct MockTapReq {
+    side: Side,
+    taps: u8,
+}
+
+async fn mock_tap(
+    State(state): State<AppState>,
+    Json(req): Json<MockTapReq>,
+) -> Result<StatusCode, StatusCode> {
+    if !state.inner.read().await.mock_mode {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let _ = state
+        .hw_tx
+        .send(HardwareCmd::SimulateTap {
+            side: req.side,
+            taps: req.taps,
+        })
+        .await;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+struct MockPresenceReq {
+    side: Side,
+    present: bool,
+}
+
+async fn mock_presence(
+    State(state): State<AppState>,
+    Json(req): Json<MockPresenceReq>,
+) -> Result<StatusCode, StatusCode> {
+    if !state.inner.read().await.mock_mode {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let _ = state
+        .hw_tx
+        .send(HardwareCmd::SimulatePresence {
+            side: req.side,
+            present: req.present,
+        })
+        .await;
+    Ok(StatusCode::ACCEPTED)
+}

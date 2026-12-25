@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#000000" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/manifest.json" />
+  <title>Nocturne</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="moon-glyph" aria-hidden="true"></span>
+        <span class="brand-name">nocturne</span>
+        <span id="mock-pill" class="chip chip-mock hidden">mock</span>
+      </div>
+      <div class="status-strip">
+        <span class="link-dot" id="dot-frozen" title="Frozen MCU">F</span>
+        <span class="link-dot" id="dot-sensor" title="Sensor MCU">S</span>
+        <span class="link-dot" id="dot-mqtt" title="MQTT Bridge">M</span>
+        <span class="chip" id="chip-water">water --</span>
+        <span class="chip" id="chip-ambient">--°</span>
+        <button class="chip chip-btn" id="btn-unit" title="Toggle °F / °C">°F</button>
+      </div>
+    </header>
+
+    <main class="views">
+      <!-- BEDSIDE VIEW -->
+      <section id="view-bedside" class="view active">
+        <div class="mobile-side-tabs" id="mobile-side-tabs">
+          <button class="side-tab active" data-side="left" id="tab-left">Haven</button>
+          <button class="side-tab" data-side="right" id="tab-right">Ellie</button>
+        </div>
+        <div class="dual-grid" id="dual-grid">
+          <article class="zone-card" data-side="left" id="card-left"></article>
+          <article class="zone-card" data-side="right" id="card-right"></article>
+        </div>
+      </section>
+
+      <!-- SCHEDULES VIEW -->
+      <section id="view-schedules" class="view">
+        <div class="panel">
+          <div class="panel-head">
+            <div class="seg-group" id="sched-side-seg">
+              <button class="seg active" data-side="left" id="sched-side-left">Haven</button>
+              <button class="seg" data-side="right" id="sched-side-right">Ellie</button>
+            </div>
+            <div class="day-pills" id="sched-day-pills"></div>
+          </div>
+
+          <div class="curve-stage">
+            <svg id="sched-curve-svg" viewBox="0 0 640 210" preserveAspectRatio="xMidYMid meet"></svg>
+          </div>
+
+          <div class="sched-grid" id="sched-editor"></div>
+
+          <div class="panel-actions">
+            <div class="action-group">
+              <button class="btn btn-ghost" id="btn-copy-weekdays">Copy to Weekdays</button>
+              <button class="btn btn-ghost" id="btn-copy-all">Copy to All Days</button>
+            </div>
+            <button class="btn btn-primary" id="btn-save-sched">Save Schedule</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- HARDWARE & TELEMETRY VIEW -->
+      <section id="view-hardware" class="view">
+        <div class="hw-grid">
+          <section class="panel" id="panel-vitals"></section>
+          <section class="panel" id="panel-water"></section>
+          <section class="panel" id="panel-presence"></section>
+          <section class="panel" id="panel-led"></section>
+          <section class="panel" id="panel-taps"></section>
+          <section class="panel panel-wide" id="panel-logs"></section>
+        </div>
+      </section>
+    </main>
+
+    <nav class="bottom-nav" aria-label="Primary navigation">
+      <button class="nav-btn active" data-view="bedside">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.5 2.5"/></svg>
+        <span>Bedside</span>
+      </button>
+      <button class="nav-btn" data-view="schedules">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 17c3.5 0 4.5-10 9-10s5.5 10 9 10"/><circle cx="12" cy="7" r="2"/></svg>
+        <span>Curves</span>
+      </button>
+      <button class="nav-btn" data-view="hardware">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 14l2.5-3 2.5 2 3-4"/></svg>
+        <span>Pod</span>
+      </button>
+    </nav>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
