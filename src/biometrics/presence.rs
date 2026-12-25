@@ -24,11 +24,14 @@ const CROSSTALK_RATIO: f32 = 0.18;
 /// - Solo capacitance fallback handles an ultra-still deep sleeper whose piezo briefly dips.
 const PIEZO_ENTER_PTP: f64 = 200_000.0;
 const PIEZO_HOLD_PTP: f64 = 130_000.0;
+/// Empty Pod 4 piezo sits around 15k–70k; any living sleeper keeps raw piezo >= 100k.
+const PIEZO_ALIVE_RAW_PTP: f64 = 100_000.0;
+const PIEZO_QUIET_EMPTY_PTP: f64 = 80_000.0;
 const PIEZO_CROSSTALK_RATIO: f64 = 0.25;
 const CAP_FUSED_ENTER: f32 = 240.0;
 const CAP_FUSED_HOLD: f32 = 175.0;
-const CAP_SOLO_ENTER: f32 = 750.0;
-const CAP_SOLO_HOLD: f32 = 600.0;
+const CAP_SOLO_ENTER: f32 = 1100.0;
+const CAP_SOLO_HOLD: f32 = 900.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceBaseline {
@@ -234,18 +237,20 @@ impl PresenceDetector {
             let r_eff = (r_sum - CROSSTALK_RATIO * l_sum).max(0.0);
 
             let (l, r) = if use_piezo {
-                let eval_side = |currently_present: bool, cap_eff: f32, ptp: f64| -> bool {
-                    if currently_present {
-                        (ptp >= PIEZO_HOLD_PTP && cap_eff >= CAP_FUSED_HOLD)
-                            || cap_eff >= CAP_SOLO_HOLD
-                    } else {
-                        (ptp >= PIEZO_ENTER_PTP && cap_eff >= CAP_FUSED_ENTER)
-                            || cap_eff >= CAP_SOLO_ENTER
-                    }
-                };
+                let eval_side =
+                    |currently_present: bool, cap_eff: f32, ptp: f64, ptp_raw: f64| -> bool {
+                        let alive = ptp_raw >= PIEZO_ALIVE_RAW_PTP;
+                        if currently_present {
+                            (ptp >= PIEZO_HOLD_PTP && cap_eff >= CAP_FUSED_HOLD)
+                                || (alive && cap_eff >= CAP_SOLO_HOLD)
+                        } else {
+                            (ptp >= PIEZO_ENTER_PTP && cap_eff >= CAP_FUSED_ENTER)
+                                || (alive && cap_eff >= CAP_SOLO_ENTER)
+                        }
+                    };
                 (
-                    eval_side(self.left_present, l_eff, l_ptp),
-                    eval_side(self.right_present, r_eff, r_ptp),
+                    eval_side(self.left_present, l_eff, l_ptp, l_ptp_raw),
+                    eval_side(self.right_present, r_eff, r_ptp, r_ptp_raw),
                 )
             } else {
                 let enter = bl.delta_threshold;
@@ -264,8 +269,9 @@ impl PresenceDetector {
             };
 
             // Gently adapt baseline to slow thermal/blanket drift only when the entire bed is
-            // truly empty (both occupancy flags false AND both piezos quiet if present).
-            let piezos_quiet = !use_piezo || (l_ptp_raw < PIEZO_HOLD_PTP && r_ptp_raw < PIEZO_HOLD_PTP);
+            // truly empty (both occupancy flags false AND both piezos dead-quiet < 80k).
+            let piezos_quiet = !use_piezo
+                || (l_ptp_raw < PIEZO_QUIET_EMPTY_PTP && r_ptp_raw < PIEZO_QUIET_EMPTY_PTP);
             if self.calibrating_since.is_none()
                 && !self.left_present
                 && !self.right_present
@@ -276,7 +282,7 @@ impl PresenceDetector {
                 const DRIFT_ALPHA: f32 = 0.002;
                 for i in 0..6 {
                     let diff = f32::from(zones[i]) - bl.zones[i];
-                    if (-200.0..=120.0).contains(&diff) {
+                    if (-600.0..=600.0).contains(&diff) {
                         bl.zones[i] += DRIFT_ALPHA * diff;
                     }
                 }
@@ -428,12 +434,13 @@ mod tests {
         assert!(st.left, "left should enter when user switches to left");
         assert!(!st.right, "right must clear despite +123 cap drift and 492k piezo rattle");
 
-        // User leaves bed completely: piezo drops quiet (80k) even if blanket drift remains (+350),
-        // so both sides clear after EXIT_HOLD.
-        feed_piezo_ptp(&mut det, 80_000.0, 85_000.0);
-        let _ = det.update(drifted_zones);
+        // User leaves bed completely: piezo drops dead-quiet (20k) even if stale cap baseline
+        // leaves +630 on Left, so both sides clear after EXIT_HOLD.
+        feed_piezo_ptp(&mut det, 20_000.0, 25_000.0);
+        let stale_empty = [1164, 1242, 1130, 1062, 1296, 1064];
+        let _ = det.update(stale_empty);
         det.left_candidate_since = Some((false, Instant::now() - EXIT_HOLD - Duration::from_secs(1)));
-        let (st, _) = det.update(drifted_zones);
+        let (st, _) = det.update(stale_empty);
         assert!(!st.left && !st.right);
     }
 
