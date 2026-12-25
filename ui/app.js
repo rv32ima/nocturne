@@ -6,6 +6,14 @@ const MAX_F = 110;
 const ARC_START_DEG = 140;
 const ARC_SWEEP_DEG = 260;
 
+// Schedule curve SVG geometry (shared by renderer + drag handler)
+const CURVE_W = 680;
+const CURVE_H = 260;
+const CURVE_PAD_L = 48;
+const CURVE_PAD_R = 24;
+const CURVE_PAD_T = 46; // Dedicated top lane for alarm badge so nothing ever overlaps 109°/110°
+const CURVE_PAD_B = 34;
+
 let state = null;
 let activeView = "bedside";
 let mobileSide = "left";
@@ -13,6 +21,7 @@ let schedSide = "left";
 let schedDay = currentWeekdayKey();
 let schedDraft = null;
 let draggingSide = null;
+let draggingNode = null; // { kind: "on" | "pt" | "off", ptIdx?: number }
 let toastTimer = null;
 
 function currentWeekdayKey() {
@@ -22,7 +31,7 @@ function currentWeekdayKey() {
 
 function fToC(f) { return (f - 32) * 5 / 9; }
 function fmtTemp(f, decimals = 0) {
-  if (f == null || Number.isNaN(f)) return "--";
+  if (f == null || Number.isNaN(f)) return "—";
   const unit = state?.config?.temperature_unit || "fahrenheit";
   const val = unit === "celsius" ? fToC(f) : f;
   return `${val.toFixed(decimals)}°`;
@@ -34,15 +43,15 @@ function unitLabel() {
 function thermalColors(tempF) {
   const t = Math.max(0, Math.min(1, (tempF - MIN_F) / (MAX_F - MIN_F)));
   if (t < 0.42) {
-    return { accent: "#38bdf8", aura: "rgba(56, 189, 248, 0.22)", stroke: "#38bdf8" };
+    return { accent: "#6eb5ff", aura: "rgba(110, 181, 255, 0.20)", stroke: "#6eb5ff" };
   }
   if (t < 0.56) {
-    return { accent: "#94a3b8", aura: "rgba(148, 163, 184, 0.16)", stroke: "#cbd5e1" };
+    return { accent: "#b7c2d0", aura: "rgba(183, 194, 208, 0.14)", stroke: "#cfd7e3" };
   }
   if (t < 0.85) {
-    return { accent: "#f59e0b", aura: "rgba(245, 158, 11, 0.24)", stroke: "#f59e0b" };
+    return { accent: "#f2a65a", aura: "rgba(242, 166, 90, 0.21)", stroke: "#f2a65a" };
   }
-  return { accent: "#fb7185", aura: "rgba(251, 113, 133, 0.25)", stroke: "#fb7185" };
+  return { accent: "#e87a64", aura: "rgba(232, 122, 100, 0.22)", stroke: "#e87a64" };
 }
 
 function polar(cx, cy, r, deg) {
@@ -94,19 +103,27 @@ async function api(path, method = "POST", body = undefined) {
   return data;
 }
 
-// Convert HH:MM to overnight axis [20:00 .. 12:00] -> minutes from 20:00 (0..960)
+// Overnight axis: 20:00 (0m) -> 12:00 next day (960m)
 function hhmmToNightMin(hhmm) {
   const [h, m] = (hhmm || "22:00").split(":").map(Number);
   const mins = h * 60 + m;
   return mins >= 12 * 60 ? mins - 20 * 60 : mins + 4 * 60;
 }
 
+function nightMinToHhmm(nightMin) {
+  const clamped = Math.max(0, Math.min(960, Math.round(nightMin / 15) * 15));
+  const total = (20 * 60 + clamped) % (24 * 60);
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
 function buildOvernightPoints(sched) {
   if (!sched) return [];
   const pts = [{ time: sched.power_on, temp_f: sched.on_temp_f, kind: "on" }];
-  for (const p of sched.points || []) {
-    pts.push({ time: p.time, temp_f: p.temp_f, kind: "pt" });
-  }
+  (sched.points || []).forEach((p, idx) => {
+    pts.push({ time: p.time, temp_f: p.temp_f, kind: "pt", ptIdx: idx });
+  });
   pts.sort((a, b) => hhmmToNightMin(a.time) - hhmmToNightMin(b.time));
   const lastTemp = pts.length ? pts[pts.length - 1].temp_f : sched.on_temp_f;
   pts.push({ time: sched.power_off, temp_f: lastTemp, kind: "off" });
@@ -116,15 +133,9 @@ function buildOvernightPoints(sched) {
 function renderMiniCurveSvg(sched, accent) {
   const pts = buildOvernightPoints(sched);
   if (!pts.length) return "";
-  const w = 320, h = 58, padX = 10, padY = 8;
-  const mapX = (hhmm) => {
-    const m = Math.max(0, Math.min(960, hhmmToNightMin(hhmm)));
-    return padX + (m / 960) * (w - padX * 2);
-  };
-  const mapY = (f) => {
-    const t = Math.max(0, Math.min(1, (f - MIN_F) / (MAX_F - MIN_F)));
-    return (h - padY) - t * (h - padY * 2);
-  };
+  const w = 320, h = 54, padX = 8, padY = 8;
+  const mapX = (hhmm) => padX + (Math.max(0, Math.min(960, hhmmToNightMin(hhmm))) / 960) * (w - padX * 2);
+  const mapY = (f) => (h - padY) - (Math.max(0, Math.min(1, (f - MIN_F) / (MAX_F - MIN_F)))) * (h - padY * 2);
 
   let d = "";
   pts.forEach((p, i) => {
@@ -138,11 +149,11 @@ function renderMiniCurveSvg(sched, accent) {
   const nowStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
   const nowMin = hhmmToNightMin(nowStr);
   const nowLine = nowMin >= 0 && nowMin <= 960
-    ? `<line x1="${mapX(nowStr).toFixed(1)}" y1="2" x2="${mapX(nowStr).toFixed(1)}" y2="${h - 2}" stroke="rgba(255,255,255,0.45)" stroke-dasharray="2 3" stroke-width="1"/>`
+    ? `<line x1="${mapX(nowStr).toFixed(1)}" y1="2" x2="${mapX(nowStr).toFixed(1)}" y2="${h - 2}" stroke="rgba(255,255,255,0.4)" stroke-dasharray="2 3" stroke-width="1"/>`
     : "";
 
   const alarmMark = sched.alarm?.enabled
-    ? `<circle cx="${mapX(sched.alarm.time).toFixed(1)}" cy="${mapY(pts[pts.length - 1].temp_f).toFixed(1)}" r="3.5" fill="#fbbf24"/>`
+    ? `<circle cx="${mapX(sched.alarm.time).toFixed(1)}" cy="${mapY(pts[pts.length - 1].temp_f).toFixed(1)}" r="3.2" fill="#eab65d"/>`
     : "";
 
   const dots = pts.slice(0, -1).map((p) =>
@@ -171,7 +182,7 @@ function renderZoneCard(side) {
   card.style.setProperty("--aura", colors.aura);
   card.style.setProperty("--accent", colors.accent);
 
-  const cx = 124, cy = 124, r = 98;
+  const cx = 128, cy = 128, r = 102;
   const targetAng = tempToAngle(rt.target_temp_f);
   const knob = polar(cx, cy, r, targetAng);
   const trackD = arcPath(cx, cy, r, ARC_START_DEG, ARC_START_DEG + ARC_SWEEP_DEG);
@@ -180,9 +191,9 @@ function renderZoneCard(side) {
   let currMarker = "";
   if (rt.current_temp_f != null) {
     const cAng = tempToAngle(rt.current_temp_f);
-    const p1 = polar(cx, cy, r - 11, cAng);
-    const p2 = polar(cx, cy, r + 11, cAng);
-    currMarker = `<line x1="${p1.x.toFixed(1)}" y1="${p1.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}" stroke="rgba(221,228,238,0.65)" stroke-width="2" stroke-linecap="round"/>`;
+    const p1 = polar(cx, cy, r - 10, cAng);
+    const p2 = polar(cx, cy, r + 10, cAng);
+    currMarker = `<line x1="${p1.x.toFixed(1)}" y1="${p1.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}" stroke="rgba(228,233,240,0.6)" stroke-width="2" stroke-linecap="round"/>`;
   }
 
   let ticks = "";
@@ -191,36 +202,36 @@ function renderZoneCard(side) {
     const major = f % 10 === 0;
     const p1 = polar(cx, cy, r - (major ? 16 : 13), a);
     const p2 = polar(cx, cy, r - 10, a);
-    ticks += `<line x1="${p1.x.toFixed(1)}" y1="${p1.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}" stroke="rgba(255,255,255,${major ? 0.18 : 0.08})" stroke-width="1"/>`;
+    ticks += `<line x1="${p1.x.toFixed(1)}" y1="${p1.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}" stroke="rgba(255,255,255,${major ? 0.16 : 0.06})" stroke-width="1"/>`;
   }
 
-  let statusWord = "Standby";
+  let statusWord = "Off";
   if (rt.is_on) {
     if (rt.current_temp_f != null) {
       const diff = rt.target_temp_f - rt.current_temp_f;
       statusWord = diff > 1.2 ? "Warming" : diff < -1.2 ? "Cooling" : "Holding";
     } else {
-      statusWord = "Active";
+      statusWord = "On";
     }
   }
 
   const waterSub = rt.current_temp_f != null
-    ? `water ${fmtTemp(rt.current_temp_f, 1)}`
-    : "water --";
+    ? `Water ${fmtTemp(rt.current_temp_f, 1)}`
+    : "Water —";
 
   const dayKey = currentWeekdayKey();
   const todaySched = cfg.schedules?.[dayKey];
-  const alarmStr = todaySched?.alarm?.enabled ? `alarm ${todaySched.alarm.time}` : "no alarm";
+  const alarmStr = todaySched?.alarm?.enabled ? `Alarm ${todaySched.alarm.time}` : "No alarm";
   const hrHtml = rt.present && rt.heart_rate_bpm
     ? `<span class="hr-readout">${Math.round(rt.heart_rate_bpm)} bpm</span>`
     : "";
 
   const mockHtml = state.mock_mode ? `
     <div class="mock-bar">
-      <button class="pill-btn" data-act="mock-pres" data-side="${side}">${rt.present ? "Sim Leave Bed" : "Sim Get In Bed"}</button>
-      <button class="pill-btn" data-act="mock-tap" data-side="${side}" data-taps="2">2× Tap</button>
-      <button class="pill-btn" data-act="mock-tap" data-side="${side}" data-taps="3">3× Tap</button>
-      <button class="pill-btn" data-act="mock-tap" data-side="${side}" data-taps="4">4× Tap</button>
+      <button class="pill-btn" data-act="mock-pres" data-side="${side}">${rt.present ? "Leave bed" : "Get in bed"}</button>
+      <button class="pill-btn" data-act="mock-tap" data-side="${side}" data-taps="2">2× tap</button>
+      <button class="pill-btn" data-act="mock-tap" data-side="${side}" data-taps="3">3× tap</button>
+      <button class="pill-btn" data-act="mock-tap" data-side="${side}" data-taps="4">4× tap</button>
     </div>` : "";
 
   card.innerHTML = `
@@ -239,12 +250,12 @@ function renderZoneCard(side) {
     </div>
 
     <div class="dial-wrap" data-dial-side="${side}">
-      <svg class="dial-svg" viewBox="0 0 248 248">
+      <svg class="dial-svg" viewBox="0 0 256 256">
         ${ticks}
-        <path d="${trackD}" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="10" stroke-linecap="round"/>
-        <path d="${activeD}" fill="none" stroke="${rt.is_on ? colors.stroke : "rgba(148,163,184,0.28)"}" stroke-width="10" stroke-linecap="round"/>
+        <path d="${trackD}" fill="none" stroke="rgba(255,255,255,0.075)" stroke-width="9" stroke-linecap="round"/>
+        <path d="${activeD}" fill="none" stroke="${rt.is_on ? colors.stroke : "rgba(151,161,176,0.24)"}" stroke-width="9" stroke-linecap="round"/>
         ${currMarker}
-        <circle cx="${knob.x.toFixed(1)}" cy="${knob.y.toFixed(1)}" r="12" fill="#090b0f" stroke="${rt.is_on ? colors.stroke : "#6f7a8a"}" stroke-width="3"/>
+        <circle cx="${knob.x.toFixed(1)}" cy="${knob.y.toFixed(1)}" r="12" fill="#0b0c0f" stroke="${rt.is_on ? colors.stroke : "#5c6573"}" stroke-width="3"/>
       </svg>
       <div class="dial-center">
         <div class="dial-state">${statusWord}</div>
@@ -256,7 +267,7 @@ function renderZoneCard(side) {
     <div class="dial-controls">
       <button class="step-btn" data-act="step" data-side="${side}" data-delta="-1" aria-label="Cooler">−</button>
       <button class="power-btn ${rt.is_on ? "on" : ""}" data-act="power" data-side="${side}" aria-label="Toggle power">
-        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
           <path d="M12 3v9"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
         </svg>
       </button>
@@ -266,16 +277,16 @@ function renderZoneCard(side) {
     <div class="preset-row">
       <button class="pill-btn" data-act="preset" data-side="${side}" data-temp="66">Cool ${fmtTemp(66)}</button>
       <button class="pill-btn" data-act="preset" data-side="${side}" data-temp="82">Neutral ${fmtTemp(82)}</button>
-      <button class="pill-btn" data-act="preset" data-side="${side}" data-temp="108">Toast ${fmtTemp(108)}</button>
+      <button class="pill-btn" data-act="preset" data-side="${side}" data-temp="108">Warm ${fmtTemp(108)}</button>
       ${rt.alarm_ringing
-        ? `<button class="pill-btn alarm-hot" data-act="dismiss" data-side="${side}">Dismiss Alarm</button>`
+        ? `<button class="pill-btn alarm-hot" data-act="dismiss" data-side="${side}">Dismiss alarm</button>`
         : `<button class="pill-btn" data-act="vibrate" data-side="${side}">Pulse</button>`
       }
     </div>
 
     <div class="mini-curve">
       <div class="mini-curve-head">
-        <span>tonight · ${todaySched?.enabled ? `${todaySched.power_on} → ${todaySched.power_off}` : "schedule off"}</span>
+        <span>Tonight · ${todaySched?.enabled ? `${todaySched.power_on} – ${todaySched.power_off}` : "Schedule off"}</span>
         <span>${alarmStr}</span>
       </div>
       ${renderMiniCurveSvg(todaySched, colors.stroke)}
@@ -345,55 +356,54 @@ function renderScheduleView() {
     <div class="point-row">
       <input type="time" value="${p.time}" data-pt-time="${idx}" />
       <input type="number" min="55" max="110" step="1" value="${Math.round(p.temp_f)}" data-pt-temp="${idx}" />
-      <span style="color:var(--ink-muted);font-size:12px;">°F</span>
-      <button class="btn btn-ghost btn-sm" data-del-pt="${idx}">×</button>
+      <span style="color:var(--ink-dim);font-size:12.5px;">°F</span>
+      <button class="btn btn-quiet btn-sm" data-del-pt="${idx}" aria-label="Remove step">×</button>
     </div>
   `).join("");
 
   ed.innerHTML = `
     <div class="subcard">
       <div class="subcard-title">
-        <span>Thermal Window</span>
-        <label style="display:flex;align-items:center;gap:6px;text-transform:none;">
-          <input type="checkbox" id="ed-enabled" ${schedDraft.enabled ? "checked" : ""}/> Enabled
+        <span>Thermal Schedule</span>
+        <label class="toggle-label">
+          <input type="checkbox" id="ed-enabled" ${schedDraft.enabled ? "checked" : ""}/> Active
         </label>
       </div>
-      <div class="field-row"><label>Bedtime Power On</label><input type="time" id="ed-on" value="${schedDraft.power_on}"/></div>
-      <div class="field-row"><label>Bedtime Temp (°F)</label><input type="number" id="ed-on-temp" min="55" max="110" value="${Math.round(schedDraft.on_temp_f)}"/></div>
-      <div class="field-row"><label>Morning Power Off</label><input type="time" id="ed-off" value="${schedDraft.power_off}"/></div>
-      <div class="subcard-title" style="margin-top:6px;">
-        <span>Curve Steps</span>
-        <button class="btn btn-ghost btn-sm" id="btn-add-pt">+ Step</button>
+      <div class="field-row"><label>Bedtime on</label><input type="time" id="ed-on" value="${schedDraft.power_on}"/></div>
+      <div class="field-row"><label>Bedtime temp (°F)</label><input type="number" id="ed-on-temp" min="55" max="110" value="${Math.round(schedDraft.on_temp_f)}"/></div>
+      <div class="field-row"><label>Morning off</label><input type="time" id="ed-off" value="${schedDraft.power_off}"/></div>
+      <div class="subcard-sub">
+        <span>Overnight steps</span>
+        <button class="btn btn-quiet btn-sm" id="btn-add-pt">+ Add step</button>
       </div>
-      ${ptsHtml || `<div style="color:var(--ink-dim);font-size:12px;">No intermediate steps</div>`}
+      ${ptsHtml || `<div style="color:var(--ink-dim);font-size:12.5px;">No intermediate steps</div>`}
     </div>
 
     <div class="subcard">
       <div class="subcard-title">
-        <span>Vibration Wake Alarm</span>
-        <label style="display:flex;align-items:center;gap:6px;text-transform:none;">
-          <input type="checkbox" id="ed-alarm-en" ${schedDraft.alarm.enabled ? "checked" : ""}/> Enabled
+        <span>Wake Alarm</span>
+        <label class="toggle-label">
+          <input type="checkbox" id="ed-alarm-en" ${schedDraft.alarm.enabled ? "checked" : ""}/> Active
         </label>
       </div>
-      <div class="field-row"><label>Alarm Time</label><input type="time" id="ed-alarm-time" value="${schedDraft.alarm.time}"/></div>
+      <div class="field-row"><label>Alarm time</label><input type="time" id="ed-alarm-time" value="${schedDraft.alarm.time}"/></div>
       <div class="field-row">
-        <label>Intensity (<span id="ed-int-val">${schedDraft.alarm.intensity}%</span>)</label>
+        <label>Intensity · <span id="ed-int-val">${schedDraft.alarm.intensity}%</span></label>
         <input type="range" id="ed-alarm-int" min="10" max="100" value="${schedDraft.alarm.intensity}"/>
       </div>
       <div class="field-row">
         <label>Pattern</label>
         <select id="ed-alarm-pat">
-          <option value="single" ${schedDraft.alarm.pattern === "single" ? "selected" : ""}>Single</option>
-          <option value="double" ${schedDraft.alarm.pattern === "double" ? "selected" : ""}>Double</option>
+          <option value="single" ${schedDraft.alarm.pattern === "single" ? "selected" : ""}>Single pulse</option>
+          <option value="double" ${schedDraft.alarm.pattern === "double" ? "selected" : ""}>Double pulse</option>
         </select>
       </div>
       <div class="field-row"><label>Duration (sec)</label><input type="number" id="ed-alarm-dur" min="5" max="300" value="${schedDraft.alarm.duration_secs}"/></div>
-      <div class="field-row"><label>Warm-up Temp (°F)</label><input type="number" id="ed-alarm-temp" min="55" max="110" value="${Math.round(schedDraft.alarm.temp_f ?? 82)}"/></div>
-      <button class="btn btn-ghost btn-sm" id="btn-test-alarm" style="align-self:flex-start;margin-top:4px;">Test Vibration (3s)</button>
+      <div class="field-row"><label>Warm-up temp (°F)</label><input type="number" id="ed-alarm-temp" min="55" max="110" value="${Math.round(schedDraft.alarm.temp_f ?? 82)}"/></div>
+      <button class="btn btn-quiet btn-sm" id="btn-test-alarm" style="align-self:flex-start;margin-top:4px;">Test vibration</button>
     </div>
   `;
 
-  // Bind live edits to schedDraft + SVG redraw
   const sync = () => {
     schedDraft.enabled = document.getElementById("ed-enabled").checked;
     schedDraft.power_on = document.getElementById("ed-on").value;
@@ -434,134 +444,217 @@ function renderScheduleView() {
   };
 }
 
+function curveMapX(hhmm) {
+  return CURVE_PAD_L + (Math.max(0, Math.min(960, hhmmToNightMin(hhmm))) / 960) * (CURVE_W - CURVE_PAD_L - CURVE_PAD_R);
+}
+
+function curveMapY(f) {
+  return (CURVE_H - CURVE_PAD_B) - ((Math.max(MIN_F, Math.min(MAX_F, f)) - MIN_F) / (MAX_F - MIN_F)) * (CURVE_H - CURVE_PAD_T - CURVE_PAD_B);
+}
+
+function curveUnmap(svgX, svgY) {
+  const fracX = Math.max(0, Math.min(1, (svgX - CURVE_PAD_L) / (CURVE_W - CURVE_PAD_L - CURVE_PAD_R)));
+  const fracY = Math.max(0, Math.min(1, ((CURVE_H - CURVE_PAD_B) - svgY) / (CURVE_H - CURVE_PAD_T - CURVE_PAD_B)));
+  return {
+    time: nightMinToHhmm(fracX * 960),
+    temp_f: Math.round(MIN_F + fracY * (MAX_F - MIN_F)),
+  };
+}
+
 function renderScheduleCurveSvg(sched) {
   const svg = document.getElementById("sched-curve-svg");
   const pts = buildOvernightPoints(sched);
-  const w = 640, h = 210, padL = 44, padR = 20, padT = 22, padB = 30;
-  const mapX = (hhmm) => padL + (Math.max(0, Math.min(960, hhmmToNightMin(hhmm))) / 960) * (w - padL - padR);
-  const mapY = (f) => (h - padB) - ((Math.max(MIN_F, Math.min(MAX_F, f)) - MIN_F) / (MAX_F - MIN_F)) * (h - padT - padB);
 
   const gridTemps = [60, 75, 90, 105];
   const hGrid = gridTemps.map((f) => {
-    const y = mapY(f).toFixed(1);
+    const y = curveMapY(f).toFixed(1);
     return `
-      <line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="rgba(255,255,255,0.06)"/>
-      <text x="${padL - 8}" y="${Number(y) + 4}" text-anchor="end" fill="#6f7a8a" font-family="var(--font-mono)" font-size="10">${fmtTemp(f)}</text>
+      <line x1="${CURVE_PAD_L}" y1="${y}" x2="${CURVE_W - CURVE_PAD_R}" y2="${y}" stroke="rgba(255,255,255,0.055)"/>
+      <text x="${CURVE_PAD_L - 10}" y="${(Number(y) + 4).toFixed(1)}" text-anchor="end" fill="#5c6573" font-size="11">${fmtTemp(f)}</text>
     `;
   }).join("");
 
   const gridTimes = ["20:00", "22:00", "00:00", "02:00", "04:00", "06:00", "08:00", "10:00", "12:00"];
   const vGrid = gridTimes.map((t) => {
-    const x = mapX(t).toFixed(1);
+    const x = curveMapX(t).toFixed(1);
     return `
-      <line x1="${x}" y1="${padT}" x2="${x}" y2="${h - padB}" stroke="rgba(255,255,255,0.04)"/>
-      <text x="${x}" y="${h - 10}" text-anchor="middle" fill="#6f7a8a" font-family="var(--font-mono)" font-size="10">${t}</text>
+      <line x1="${x}" y1="${CURVE_PAD_T}" x2="${x}" y2="${CURVE_H - CURVE_PAD_B}" stroke="rgba(255,255,255,0.035)"/>
+      <text x="${x}" y="${CURVE_H - 10}" text-anchor="middle" fill="#5c6573" font-size="11">${t}</text>
     `;
   }).join("");
 
+  // Smooth step path with gentle 8px vertical transitions so it feels organic yet accurate
   let lineD = "";
   let fillD = "";
   pts.forEach((p, i) => {
-    const x = mapX(p.time);
-    const y = mapY(p.temp_f);
+    const x = curveMapX(p.time);
+    const y = curveMapY(p.temp_f);
     if (i === 0) {
       lineD += `M ${x.toFixed(1)} ${y.toFixed(1)}`;
-      fillD += `M ${x.toFixed(1)} ${(h - padB).toFixed(1)} L ${x.toFixed(1)} ${y.toFixed(1)}`;
+      fillD += `M ${x.toFixed(1)} ${(CURVE_H - CURVE_PAD_B).toFixed(1)} L ${x.toFixed(1)} ${y.toFixed(1)}`;
     } else {
-      const py = mapY(pts[i - 1].temp_f);
-      lineD += ` L ${x.toFixed(1)} ${py.toFixed(1)} L ${x.toFixed(1)} ${y.toFixed(1)}`;
-      fillD += ` L ${x.toFixed(1)} ${py.toFixed(1)} L ${x.toFixed(1)} ${y.toFixed(1)}`;
+      const px = curveMapX(pts[i - 1].time);
+      const py = curveMapY(pts[i - 1].temp_f);
+      const span = Math.max(0, x - px);
+      const bend = Math.min(18, span * 0.25);
+      lineD += ` L ${(x - bend).toFixed(1)} ${py.toFixed(1)} C ${(x - bend * 0.3).toFixed(1)} ${py.toFixed(1)}, ${(x - bend * 0.2).toFixed(1)} ${y.toFixed(1)}, ${x.toFixed(1)} ${y.toFixed(1)}`;
+      fillD += ` L ${(x - bend).toFixed(1)} ${py.toFixed(1)} C ${(x - bend * 0.3).toFixed(1)} ${py.toFixed(1)}, ${(x - bend * 0.2).toFixed(1)} ${y.toFixed(1)}, ${x.toFixed(1)} ${y.toFixed(1)}`;
     }
     if (i === pts.length - 1) {
-      fillD += ` L ${x.toFixed(1)} ${(h - padB).toFixed(1)} Z`;
+      fillD += ` L ${x.toFixed(1)} ${(CURVE_H - CURVE_PAD_B).toFixed(1)} Z`;
     }
   });
 
-  const nodes = pts.slice(0, -1).map((p) => {
-    const x = mapX(p.time);
-    const y = mapY(p.temp_f);
-    const col = thermalColors(p.temp_f).stroke;
-    return `
-      <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="5" fill="#040507" stroke="${col}" stroke-width="2.5"/>
-      <text x="${x.toFixed(1)}" y="${(y - 10).toFixed(1)}" text-anchor="middle" fill="#dde4ee" font-family="var(--font-mono)" font-size="10">${fmtTemp(p.temp_f)}</text>
-    `;
-  }).join("");
-
+  // Dedicated top alarm lane (y = 14) so it NEVER collides with high-temp node labels
   const alarmEl = sched.alarm?.enabled ? (() => {
-    const ax = mapX(sched.alarm.time).toFixed(1);
+    const ax = curveMapX(sched.alarm.time);
+    const pillW = 92;
+    const pillX = Math.max(CURVE_PAD_L, Math.min(CURVE_W - CURVE_PAD_R - pillW, ax - pillW / 2));
     return `
-      <line x1="${ax}" y1="${padT}" x2="${ax}" y2="${h - padB}" stroke="#fbbf24" stroke-dasharray="3 3" stroke-width="1.2"/>
-      <text x="${ax}" y="${padT - 6}" text-anchor="middle" fill="#fbbf24" font-family="var(--font-mono)" font-size="10">alarm ${sched.alarm.time}</text>
+      <line x1="${ax.toFixed(1)}" y1="28" x2="${ax.toFixed(1)}" y2="${CURVE_H - CURVE_PAD_B}" stroke="rgba(234,182,93,0.55)" stroke-dasharray="3 4" stroke-width="1.25"/>
+      <rect x="${pillX.toFixed(1)}" y="5" width="${pillW}" height="21" rx="10.5" fill="rgba(234,182,93,0.16)" stroke="rgba(234,182,93,0.45)" stroke-width="1"/>
+      <text x="${(pillX + pillW / 2).toFixed(1)}" y="19" text-anchor="middle" fill="#f3cd85" font-size="11" font-weight="500">Alarm ${sched.alarm.time}</text>
     `;
   })() : "";
+
+  // Interactive draggable nodes with collision-safe pill labels
+  const nodes = pts.map((p) => {
+    const x = curveMapX(p.time);
+    const y = curveMapY(p.temp_f);
+    const col = p.kind === "off" ? "#6e7785" : thermalColors(p.temp_f).stroke;
+    // Place label below node if near the top rail (>= 98°F) so it stays crisp and clear of the alarm lane
+    const placeBelow = p.temp_f >= 98 && p.kind !== "off";
+    const labelY = placeBelow ? y + 23 : y - 13;
+    const labelText = p.kind === "off" ? `Off ${p.time}` : fmtTemp(p.temp_f);
+    const dataAttrs = p.kind === "pt"
+      ? `data-node-kind="pt" data-pt-idx="${p.ptIdx}"`
+      : `data-node-kind="${p.kind}"`;
+    return `
+      <g class="curve-node" ${dataAttrs}>
+        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="16" fill="transparent"/>
+        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="6" fill="#050608" stroke="${col}" stroke-width="2.6"/>
+        <text x="${x.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" fill="${p.kind === "off" ? "#7e8796" : "#e4e9f0"}" font-size="11.5" font-weight="500">${labelText}</text>
+      </g>
+    `;
+  }).join("");
 
   svg.innerHTML = `
     <defs>
       <linearGradient id="curveGrad" x1="0" y1="1" x2="0" y2="0">
-        <stop offset="0%" stop-color="#38bdf8"/>
-        <stop offset="52%" stop-color="#94a3b8"/>
-        <stop offset="80%" stop-color="#f59e0b"/>
-        <stop offset="100%" stop-color="#fb7185"/>
+        <stop offset="0%" stop-color="#6eb5ff"/>
+        <stop offset="50%" stop-color="#b7c2d0"/>
+        <stop offset="80%" stop-color="#f2a65a"/>
+        <stop offset="100%" stop-color="#e87a64"/>
       </linearGradient>
       <linearGradient id="curveFill" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="rgba(245,158,11,0.16)"/>
-        <stop offset="100%" stop-color="rgba(56,189,248,0.02)"/>
+        <stop offset="0%" stop-color="rgba(242,166,90,0.14)"/>
+        <stop offset="100%" stop-color="rgba(110,181,255,0.015)"/>
       </linearGradient>
     </defs>
     ${hGrid}
     ${vGrid}
     <path d="${fillD}" fill="url(#curveFill)"/>
-    <path d="${lineD}" fill="none" stroke="url(#curveGrad)" stroke-width="2.6" stroke-linejoin="round"/>
+    <path d="${lineD}" fill="none" stroke="url(#curveGrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
     ${alarmEl}
     ${nodes}
   `;
+
+  attachCurveDrag(svg);
+}
+
+function attachCurveDrag(svg) {
+  const toSvgCoords = (e) => {
+    const rect = svg.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * CURVE_W,
+      y: ((e.clientY - rect.top) / rect.height) * CURVE_H,
+    };
+  };
+
+  svg.onpointerdown = (e) => {
+    const g = e.target.closest(".curve-node");
+    if (!g || !schedDraft) return;
+    draggingNode = {
+      kind: g.dataset.nodeKind,
+      ptIdx: g.dataset.ptIdx != null ? Number(g.dataset.ptIdx) : undefined,
+    };
+    svg.setPointerCapture(e.pointerId);
+  };
+
+  svg.onpointermove = (e) => {
+    if (!draggingNode || !schedDraft) return;
+    const { x, y } = toSvgCoords(e);
+    const { time, temp_f } = curveUnmap(x, y);
+    if (draggingNode.kind === "on") {
+      schedDraft.power_on = time;
+      schedDraft.on_temp_f = temp_f;
+    } else if (draggingNode.kind === "off") {
+      schedDraft.power_off = time;
+    } else if (draggingNode.kind === "pt" && schedDraft.points[draggingNode.ptIdx]) {
+      schedDraft.points[draggingNode.ptIdx].time = time;
+      schedDraft.points[draggingNode.ptIdx].temp_f = temp_f;
+    }
+    const hint = document.getElementById("curve-hint");
+    if (hint) {
+      hint.textContent = draggingNode.kind === "off"
+        ? `Morning off · ${time}`
+        : `${time} · ${fmtTemp(temp_f)}`;
+    }
+    renderScheduleCurveSvg(schedDraft);
+  };
+
+  svg.onpointerup = () => {
+    if (!draggingNode) return;
+    draggingNode = null;
+    const hint = document.getElementById("curve-hint");
+    if (hint) hint.textContent = "Drag any point to adjust time or temperature";
+    renderScheduleView();
+  };
 }
 
 function renderHardwareView() {
   if (!state) return;
   const hw = state.hardware;
 
-  // Vitals
   document.getElementById("panel-vitals").innerHTML = `
-    <div class="panel-title"><span>Thermal & Hub Vitals</span><span>uptime ${Math.floor(state.uptime_secs / 60)}m</span></div>
+    <div class="panel-title"><span>Thermal & Hub Vitals</span><span class="panel-title-meta">Uptime ${Math.floor(state.uptime_secs / 60)}m</span></div>
     <div class="metrics-grid">
-      <div class="metric-box"><div class="metric-label">${state.config.left.name} Loop</div><div class="metric-val">${state.left.current_temp_c != null ? state.left.current_temp_c.toFixed(2) + " °C" : "--"}</div></div>
-      <div class="metric-box"><div class="metric-label">${state.config.right.name} Loop</div><div class="metric-val">${state.right.current_temp_c != null ? state.right.current_temp_c.toFixed(2) + " °C" : "--"}</div></div>
-      <div class="metric-box"><div class="metric-label">Heatsink</div><div class="metric-val">${hw.heatsink_c != null ? hw.heatsink_c.toFixed(1) + " °C" : "--"}</div></div>
-      <div class="metric-box"><div class="metric-label">Hub Dew Point</div><div class="metric-val">${hw.condensation ? hw.condensation.dew_point_c.toFixed(1) + " °C" : "--"}</div></div>
-      <div class="metric-box"><div class="metric-label">Top / Bottom Fan</div><div class="metric-val">${hw.top_fan_rpm ?? "--"} / ${hw.bottom_fan_rpm ?? "--"}</div></div>
-      <div class="metric-box"><div class="metric-label">Solenoid</div><div class="metric-val">${hw.solenoid_amps != null ? (hw.solenoid_amps * 1000).toFixed(2) + " mA" : "--"}</div></div>
+      <div class="metric-box"><div class="metric-label">${state.config.left.name} water loop</div><div class="metric-val">${state.left.current_temp_c != null ? state.left.current_temp_c.toFixed(2) + " °C" : "—"}</div></div>
+      <div class="metric-box"><div class="metric-label">${state.config.right.name} water loop</div><div class="metric-val">${state.right.current_temp_c != null ? state.right.current_temp_c.toFixed(2) + " °C" : "—"}</div></div>
+      <div class="metric-box"><div class="metric-label">Heatsink</div><div class="metric-val">${hw.heatsink_c != null ? hw.heatsink_c.toFixed(1) + " °C" : "—"}</div></div>
+      <div class="metric-box"><div class="metric-label">Hub dew point</div><div class="metric-val">${hw.condensation ? hw.condensation.dew_point_c.toFixed(1) + " °C" : "—"}</div></div>
+      <div class="metric-box"><div class="metric-label">Top / bottom fan</div><div class="metric-val">${hw.top_fan_rpm ?? "—"} / ${hw.bottom_fan_rpm ?? "—"} rpm</div></div>
+      <div class="metric-box"><div class="metric-label">Solenoid current</div><div class="metric-val">${hw.solenoid_amps != null ? (hw.solenoid_amps * 1000).toFixed(2) + " mA" : "—"}</div></div>
     </div>
   `;
 
-  // Water & Priming
   const cw = hw.capwater;
   let cwPct = 50;
   if (cw && cw.empty != null && cw.full != null && cw.empty !== cw.full) {
     cwPct = Math.max(0, Math.min(100, ((cw.empty - cw.raw) / (cw.empty - cw.full)) * 100));
   }
   document.getElementById("panel-water").innerHTML = `
-    <div class="panel-title"><span>Water & Priming</span><span>${hw.priming ? "PRIMING" : hw.water_tank_present === false ? "LOW / REMOVED" : "OK"}</span></div>
+    <div class="panel-title"><span>Water & Priming</span><span class="panel-title-meta">${hw.priming ? "Priming…" : hw.water_tank_present === false ? "Low / removed" : "Ready"}</span></div>
     <div class="metric-box">
-      <div class="metric-label">[capwater] raw capacitive sensor</div>
-      <div class="metric-val">${cw ? cw.raw.toFixed(4) : "waiting for MCU sample…"}</div>
+      <div class="metric-label">Capacitive water sensor</div>
+      <div class="metric-val">${cw ? cw.raw.toFixed(4) : "Waiting for MCU sample…"}</div>
       ${cw ? `
         <div class="capwater-bar"><div class="capwater-marker" style="left:${cwPct.toFixed(1)}%"></div></div>
-        <div style="display:flex;justify-content:space-between;font-family:var(--font-mono);font-size:10px;color:var(--ink-muted);">
-          <span>empty ${cw.empty?.toFixed(2) ?? "--"}</span><span>full ${cw.full?.toFixed(2) ?? "--"}</span>
+        <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--ink-dim);">
+          <span>Empty ${cw.empty?.toFixed(2) ?? "—"}</span><span>Full ${cw.full?.toFixed(2) ?? "—"}</span>
         </div>` : ""}
     </div>
     <div class="field-row">
-      <label>Daily Prime</label>
+      <label>Daily prime</label>
       <div style="display:flex;gap:8px;align-items:center;">
         <input type="checkbox" id="hw-prime-en" ${state.config.prime.enabled ? "checked" : ""}/>
         <input type="time" id="hw-prime-time" value="${state.config.prime.time}"/>
-        <button class="btn btn-ghost btn-sm" id="btn-save-prime">Save</button>
+        <button class="btn btn-quiet btn-sm" id="btn-save-prime">Save</button>
       </div>
     </div>
-    <button class="btn btn-primary" id="btn-prime-now" ${hw.priming ? "disabled" : ""}>${hw.priming ? "Priming in Progress…" : "Prime Pod Now"}</button>
+    <button class="btn btn-primary" id="btn-prime-now" ${hw.priming ? "disabled" : ""}>${hw.priming ? "Priming in progress…" : "Prime pod now"}</button>
   `;
-  document.getElementById("btn-prime-now").onclick = () => api("/api/prime").then(() => toast("Prime started"));
+  document.getElementById("btn-prime-now").onclick = () => api("/api/prime").then(() => toast("Priming started"));
   document.getElementById("btn-save-prime").onclick = () => {
     api("/api/prime/config", "PUT", {
       enabled: document.getElementById("hw-prime-en").checked,
@@ -569,7 +662,6 @@ function renderHardwareView() {
     }).then(() => toast("Daily prime updated"));
   };
 
-  // 6-Zone Capacitance
   const maxZone = Math.max(1300, ...hw.cap_zones);
   const minZone = 850;
   const bars = hw.cap_zones.map((z, i) => {
@@ -583,33 +675,30 @@ function renderHardwareView() {
       </div>`;
   }).join("");
   document.getElementById("panel-presence").innerHTML = `
-    <div class="panel-title"><span>6-Zone Capacitance</span><span>${hw.cap_calibrating ? "CALIBRATING 10s…" : "LIVE"}</span></div>
+    <div class="panel-title"><span>6-Zone Presence</span><span class="panel-title-meta">${hw.cap_calibrating ? "Calibrating…" : "Live"}</span></div>
     <div class="cap-bars">${bars}</div>
-    <button class="btn btn-ghost" id="btn-cal-pres" ${hw.cap_calibrating ? "disabled" : ""}>
-      ${hw.cap_calibrating ? "Keep Bed Empty…" : "Calibrate Empty Bed Baseline (10s)"}
+    <button class="btn btn-quiet" id="btn-cal-pres" ${hw.cap_calibrating ? "disabled" : ""}>
+      ${hw.cap_calibrating ? "Keep bed empty for 10s…" : "Calibrate empty bed (10s)"}
     </button>
   `;
   document.getElementById("btn-cal-pres").onclick = () => {
     api("/api/calibrate-presence").then(() => toast("Calibrating empty bed for 10s"));
   };
 
-  // LED
-  const rgb = hw.led_rgb || [0, 180, 216];
+  const rgb = hw.led_rgb || [110, 181, 255];
   const hex = "#" + rgb.map((c) => c.toString(16).padStart(2, "0")).join("");
   document.getElementById("panel-led").innerHTML = `
-    <div class="panel-title"><span>Hub RGB LED (IS31FL3194)</span><span>${hw.led_enabled ? "ON" : "OFF"}</span></div>
+    <div class="panel-title"><span>Hub Light</span><span class="panel-title-meta">${hw.led_enabled ? "On" : "Off"}</span></div>
     <div class="swatch-row">
-      ${[["#38bdf8", [56, 189, 248]], ["#f59e0b", [245, 158, 11]], ["#a78bfa", [167, 139, 250]], ["#34d399", [52, 211, 153]], ["#fb7185", [251, 113, 133]]]
+      ${[["#6eb5ff", [110, 181, 255]], ["#f2a65a", [242, 166, 90]], ["#b69df8", [182, 157, 248]], ["#5cd6a0", [92, 214, 160]], ["#e87a64", [232, 122, 100]]]
         .map(([c, arr]) => `<button class="swatch" style="background:${c}" data-led-rgb="${arr.join(",")}"></button>`).join("")}
-      <input type="color" id="hw-led-color" value="${hex}" style="width:32px;height:32px;border:none;background:none;cursor:pointer;"/>
+      <input type="color" id="hw-led-color" value="${hex}" style="width:30px;height:30px;border:none;background:none;cursor:pointer;"/>
     </div>
     <div class="field-row">
-      <label>Brightness (${hw.led_brightness})</label>
+      <label>Brightness · ${Math.round((hw.led_brightness / 255) * 100)}%</label>
       <input type="range" id="hw-led-br" min="1" max="255" value="${hw.led_brightness}"/>
     </div>
-    <div style="display:flex;gap:8px;">
-      <button class="btn btn-ghost" id="btn-led-toggle">${hw.led_enabled ? "Turn LED Off" : "Turn LED On"}</button>
-    </div>
+    <button class="btn btn-quiet" id="btn-led-toggle" style="align-self:flex-start;">${hw.led_enabled ? "Turn off" : "Turn on"}</button>
   `;
   const sendLed = (enabled, cArr, br) => api("/api/led", "POST", { mode: enabled ? "manual" : "off", enabled, rgb: cArr, brightness: br });
   document.querySelectorAll("[data-led-rgb]").forEach((b) => {
@@ -623,36 +712,34 @@ function renderHardwareView() {
   document.getElementById("hw-led-br").onchange = (e) => sendLed(true, rgb, Number(e.target.value));
   document.getElementById("btn-led-toggle").onclick = () => sendLed(!hw.led_enabled, rgb, Number(document.getElementById("hw-led-br").value));
 
-  // Tap Gestures summary
   const fmtAct = (a) => {
     if (!a) return "None";
     if (a.action === "temp_delta") return `${a.delta_f > 0 ? "+" : ""}${a.delta_f}°F`;
-    if (a.action === "dismiss_or_toggle_power") return "Dismiss / Power";
+    if (a.action === "dismiss_or_toggle_power") return "Dismiss / power";
     return a.action;
   };
   document.getElementById("panel-taps").innerHTML = `
-    <div class="panel-title"><span>Cover Tap Gestures (0x40 Haptics)</span></div>
+    <div class="panel-title"><span>Cover Tap Gestures</span><span class="panel-title-meta">Native haptics</span></div>
     <div class="metrics-grid">
       ${["left", "right"].map((s) => `
         <div class="metric-box">
           <div class="metric-label">${state.config[s].name}</div>
-          <div style="font-family:var(--font-mono);font-size:12px;margin-top:6px;line-height:1.7;color:var(--ink);">
-            2× ${fmtAct(state.config[s].taps.double_tap)}<br/>
-            3× ${fmtAct(state.config[s].taps.triple_tap)}<br/>
-            4× ${fmtAct(state.config[s].taps.quad_tap)}
+          <div style="font-size:13px;margin-top:6px;line-height:1.75;color:var(--ink);">
+            Double · ${fmtAct(state.config[s].taps.double_tap)}<br/>
+            Triple · ${fmtAct(state.config[s].taps.triple_tap)}<br/>
+            Quad · ${fmtAct(state.config[s].taps.quad_tap)}
           </div>
         </div>
       `).join("")}
     </div>
   `;
 
-  // Live MCU Logs
   const logHtml = (state.logs || []).slice().reverse().map((l) => {
     const ts = l.ts.slice(11, 19);
     return `<div class="log-line"><span class="log-ts">${ts}</span><span class="log-src">[${l.source}]</span>${escapeHtml(l.line)}</div>`;
   }).join("");
   document.getElementById("panel-logs").innerHTML = `
-    <div class="panel-title"><span>MCU Diagnostic Feed</span><span>${(state.logs || []).length} lines</span></div>
+    <div class="panel-title"><span>MCU Diagnostic Feed</span><span class="panel-title-meta">${(state.logs || []).length} events</span></div>
     <div class="log-box">${logHtml || "Waiting for MCU frames…"}</div>
   `;
 }
@@ -670,21 +757,21 @@ function renderHeader() {
 
   const water = document.getElementById("chip-water");
   if (state.hardware.priming) {
-    water.textContent = "priming…";
-    water.className = "chip chip-mock";
+    water.textContent = "Priming…";
+    water.className = "status-pill warn";
   } else if (state.hardware.water_tank_present === false) {
-    water.textContent = "water low";
-    water.className = "chip chip-err";
+    water.textContent = "Water low";
+    water.className = "status-pill err";
   } else if (state.hardware.water_tank_present === true) {
-    water.textContent = "water ok";
-    water.className = "chip chip-ok";
+    water.textContent = "Water ok";
+    water.className = "status-pill ok";
   } else {
-    water.textContent = "water --";
-    water.className = "chip";
+    water.textContent = "Water —";
+    water.className = "status-pill";
   }
 
   const amb = document.getElementById("chip-ambient");
-  amb.textContent = state.hardware.ambient ? `room ${fmtTemp(state.hardware.ambient.temp_f, 0)}` : "room --";
+  amb.textContent = state.hardware.ambient ? `Room ${fmtTemp(state.hardware.ambient.temp_f, 0)}` : "Room —";
   document.getElementById("btn-unit").textContent = unitLabel();
   document.getElementById("tab-left").textContent = state.config.left.name;
   document.getElementById("tab-right").textContent = state.config.right.name;
@@ -703,7 +790,6 @@ function render() {
   }
 }
 
-// Global delegated click handlers
 document.addEventListener("click", (e) => {
   const btn = e.target.closest("button");
   if (!btn) return;
@@ -815,7 +901,6 @@ document.addEventListener("click", (e) => {
   }
 });
 
-// Live WebSocket with auto-reconnect
 function connectWs() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws`);

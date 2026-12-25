@@ -15,16 +15,18 @@
     <header class="topbar">
       <div class="brand">
         <span class="moon-glyph" aria-hidden="true"></span>
-        <span class="brand-name">nocturne</span>
-        <span id="mock-pill" class="chip chip-mock hidden">mock</span>
+        <span class="brand-name">Nocturne</span>
+        <span id="mock-pill" class="badge badge-warn hidden">Simulated</span>
       </div>
       <div class="status-strip">
-        <span class="link-dot" id="dot-frozen" title="Frozen MCU">F</span>
-        <span class="link-dot" id="dot-sensor" title="Sensor MCU">S</span>
-        <span class="link-dot" id="dot-mqtt" title="MQTT Bridge">M</span>
-        <span class="chip" id="chip-water">water --</span>
-        <span class="chip" id="chip-ambient">--°</span>
-        <button class="chip chip-btn" id="btn-unit" title="Toggle °F / °C">°F</button>
+        <span class="status-pill" id="pill-links" title="Hardware links">
+          <span class="dot" id="dot-frozen"></span>
+          <span class="dot" id="dot-sensor"></span>
+          <span class="dot" id="dot-mqtt"></span>
+        </span>
+        <span class="status-pill" id="chip-water">Water —</span>
+        <span class="status-pill" id="chip-ambient">Room —</span>
+        <button class="status-pill status-btn" id="btn-unit" title="Switch temperature unit">°F</button>
       </div>
     </header>
 
@@ -53,15 +55,16 @@
           </div>
 
           <div class="curve-stage">
-            <svg id="sched-curve-svg" viewBox="0 0 640 210" preserveAspectRatio="xMidYMid meet"></svg>
+            <div class="curve-hint" id="curve-hint">Drag any point to adjust time or temperature</div>
+            <svg id="sched-curve-svg" viewBox="0 0 680 260" preserveAspectRatio="xMidYMid meet"></svg>
           </div>
 
           <div class="sched-grid" id="sched-editor"></div>
 
           <div class="panel-actions">
             <div class="action-group">
-              <button class="btn btn-ghost" id="btn-copy-weekdays">Copy to Weekdays</button>
-              <button class="btn btn-ghost" id="btn-copy-all">Copy to All Days</button>
+              <button class="btn btn-quiet" id="btn-copy-weekdays">Copy to Weekdays</button>
+              <button class="btn btn-quiet" id="btn-copy-all">Copy to All Days</button>
             </div>
             <button class="btn btn-primary" id="btn-save-sched">Save Schedule</button>
           </div>
@@ -83,15 +86,15 @@
 
     <nav class="bottom-nav" aria-label="Primary navigation">
       <button class="nav-btn active" data-view="bedside">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.5 2.5"/></svg>
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.5 2.5"/></svg>
         <span>Bedside</span>
       </button>
       <button class="nav-btn" data-view="schedules">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 17c3.5 0 4.5-10 9-10s5.5 10 9 10"/><circle cx="12" cy="7" r="2"/></svg>
-        <span>Curves</span>
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M3 17c4 0 5-10 9-10s5 10 9 10"/><circle cx="12" cy="7" r="2"/></svg>
+        <span>Schedules</span>
       </button>
       <button class="nav-btn" data-view="hardware">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 14l2.5-3 2.5 2 3-4"/></svg>
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M8 14l2.5-3 2.5 2 3-4"/></svg>
         <span>Pod</span>
       </button>
     </nav>
