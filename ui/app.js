@@ -438,7 +438,10 @@ function renderScheduleView() {
       </div>
       <div class="field-row"><label>Duration (sec)</label><input type="number" id="ed-alarm-dur" min="5" max="300" value="${schedDraft.alarm.duration_secs}"/></div>
       <div class="field-row"><label>Warm-up temp (°F)</label><input type="number" id="ed-alarm-temp" min="55" max="110" value="${Math.round(schedDraft.alarm.temp_f ?? 82)}"/></div>
-      <button class="btn btn-quiet btn-sm" id="btn-test-alarm" style="align-self:flex-start;margin-top:4px;">Test vibration</button>
+      <div style="display:flex;gap:8px;margin-top:4px;">
+        <button class="btn btn-quiet btn-sm" id="btn-test-alarm">Test alarm (10s)</button>
+        <button class="btn btn-quiet btn-sm" id="btn-stop-alarm">Stop</button>
+      </div>
     </div>
   `;
 
@@ -480,8 +483,11 @@ function renderScheduleView() {
     api(`/api/side/${schedSide}/vibrate`, "POST", {
       intensity: schedDraft.alarm.intensity,
       pattern: schedDraft.alarm.pattern,
-      duration_secs: 3,
-    }).then(() => toast("Vibration pulse sent"));
+      duration_secs: 10,
+    }).then(() => toast("Testing wake alarm (ramps in ~2.5s)"));
+  };
+  document.getElementById("btn-stop-alarm").onclick = () => {
+    api(`/api/side/${schedSide}/alarm/dismiss`, "POST").then(() => toast("Vibration stopped"));
   };
 }
 
@@ -968,7 +974,7 @@ document.addEventListener("click", (e) => {
     const next = !state.config[side].away;
     api(`/api/side/${side}/away`, "POST", { away: next }).then(() => toast(next ? "Away mode on" : "Welcome back"));
   } else if (act === "vibrate") {
-    api(`/api/side/${side}/vibrate`, "POST", { intensity: 70, pattern: "double", duration_secs: 2 })
+    api(`/api/side/${side}/vibrate`, "POST", { intensity: 85, pattern: "double", duration_secs: 2 })
       .then(() => toast(`Pulsed ${state.config[side].name}'s side`));
   } else if (act === "dismiss") {
     api(`/api/side/${side}/alarm/dismiss`, "POST").then(() => toast("Alarm dismissed"));

@@ -71,6 +71,13 @@ pub fn tap_feedback(side: Side, taps: u8) -> Vec<u8> {
     encode_frame(&[0x40, side.wire_byte(), 30, count.max(2), count])
 }
 
+/// Instant zero-ramp haptic pulse via opcode `0x40` (unlike `0x2C` wake alarm, which has a 2.5s
+/// silent ramp-in before its first motor pulse).
+pub fn haptic_pulse(side: Side, intensity_pct: u8, pulses: u8) -> Vec<u8> {
+    let count = pulses.clamp(1, 5);
+    encode_frame(&[0x40, side.wire_byte(), intensity_pct.clamp(15, 100), 3, count])
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapacitanceZones {
     pub sequence: u32,
@@ -216,11 +223,15 @@ fn parse_piezo32(payload: &[u8]) -> Option<PiezoBatch> {
     })
 }
 
-/// Pod 4/5 four-channel piezo frame (`0x35`), keeping dead-partner channels at full scale.
+/// Pod 4/5 four-channel piezo frame (`0x35`).
+/// On Pod 4/5 G0 (`platform I05`), `c0` (right) and `c1` (left) are the primary 200Hz piezo ADC
+/// channels centered near `0x7FFF` (32767), while `c2`/`c3` carry lower-rate secondary signals
+/// with step jumps that would pollute BCG if averaged directly into `c0`/`c1`.
 fn parse_piezo35(payload: &[u8]) -> Option<PiezoBatch> {
     if payload.len() < PIEZO35_HEADER_LEN + 16 || payload[0] != 0x35 {
         return None;
     }
+    let header_freq = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
     let timestamp_ms = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
     let groups = (payload.len() - PIEZO35_HEADER_LEN) / 16;
 
@@ -234,27 +245,23 @@ fn parse_piezo35(payload: &[u8]) -> Option<PiezoBatch> {
         ])
     };
 
-    let c2_live = (0..groups).any(|g| read_ch(g, 2) != 0);
-    let c3_live = (0..groups).any(|g| read_ch(g, 3) != 0);
-
     let mut left = Vec::with_capacity(groups);
     let mut right = Vec::with_capacity(groups);
     for g in 0..groups {
         let c0 = f64::from(read_ch(g, 0));
         let c1 = f64::from(read_ch(g, 1));
-        let c2 = f64::from(read_ch(g, 2));
-        let c3 = f64::from(read_ch(g, 3));
-        // Hardware pairing: left = c1 (+ c3), right = c0 (+ c2)
-        let l = if c3_live { 0.5 * (c1 + c3) } else { c1 };
-        let r = if c2_live { 0.5 * (c0 + c2) } else { c0 };
-        left.push(l);
-        right.push(r);
+        left.push(c1);
+        right.push(c0);
     }
 
     Some(PiezoBatch {
         tag: 0x35,
         timestamp_ms,
-        nominal_freq_hz: 200,
+        nominal_freq_hz: if (50..=2000).contains(&header_freq) {
+            header_freq
+        } else {
+            200
+        },
         left,
         right,
     })

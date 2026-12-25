@@ -652,15 +652,21 @@ async fn run_sensor_loop(
                 Some(action) = action_rx.recv() => {
                     let res = match action {
                         SensorAction::Vibrate { side, intensity_pct, pattern, duration_secs } => {
-                            let _ = port.write_all(&sensor::cancel_alarm(side)).await;
-                            let _ = port.flush().await;
-                            time::sleep(Duration::from_millis(120)).await;
                             if !vib_armed.load(Ordering::SeqCst) {
                                 let _ = port.write_all(&sensor::enable_vibration()).await;
                                 let _ = port.flush().await;
-                                time::sleep(Duration::from_millis(200)).await;
+                                time::sleep(Duration::from_millis(120)).await;
                             }
-                            port.write_all(&sensor::set_alarm(side, intensity_pct, pattern, duration_secs)).await
+                            if duration_secs <= 3 {
+                                // Short pulse (e.g. Bedside "Pulse"): use instant zero-ramp 0x40 haptic,
+                                // since 0x2C wake alarms wait 2.5s before their first motor pulse.
+                                port.write_all(&sensor::haptic_pulse(side, intensity_pct, 3)).await
+                            } else {
+                                let _ = port.write_all(&sensor::cancel_alarm(side)).await;
+                                let _ = port.flush().await;
+                                time::sleep(Duration::from_millis(120)).await;
+                                port.write_all(&sensor::set_alarm(side, intensity_pct, pattern, duration_secs)).await
+                            }
                         }
                         SensorAction::Cancel { side } => {
                             port.write_all(&sensor::cancel_alarm(side)).await

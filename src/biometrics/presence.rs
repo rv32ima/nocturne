@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 const CALIBRATION_WINDOW: Duration = Duration::from_secs(10);
-const ENTRY_HOLD: Duration = Duration::from_secs(4);
-const EXIT_HOLD: Duration = Duration::from_secs(10);
+const ENTRY_HOLD: Duration = Duration::from_secs(3);
+const EXIT_HOLD: Duration = Duration::from_secs(5);
+const DEFAULT_DELTA_THRESHOLD: f32 = 75.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceBaseline {
@@ -19,7 +20,7 @@ impl Default for PresenceBaseline {
     fn default() -> Self {
         Self {
             zones: [1000.0; 6],
-            delta_threshold: 45.0,
+            delta_threshold: DEFAULT_DELTA_THRESHOLD,
         }
     }
 }
@@ -50,12 +51,16 @@ impl PresenceDetector {
     pub fn new(baseline: Option<PresenceBaseline>) -> Self {
         let delta = baseline
             .as_ref()
-            .map(|b| b.delta_threshold)
-            .unwrap_or(45.0);
+            .map(|b| b.delta_threshold.max(DEFAULT_DELTA_THRESHOLD))
+            .unwrap_or(DEFAULT_DELTA_THRESHOLD);
+        let baseline = baseline.map(|mut b| {
+            b.delta_threshold = b.delta_threshold.max(DEFAULT_DELTA_THRESHOLD);
+            b
+        });
         Self {
             baseline,
             delta_threshold: delta,
-            raw_threshold: 1200,
+            raw_threshold: 1350,
             calibrating_since: None,
             cal_sum: [0.0; 6],
             cal_count: 0,
@@ -99,18 +104,25 @@ impl PresenceDetector {
                 };
                 self.baseline = Some(bl.clone());
                 self.calibrating_since = None;
+                // Bed was just calibrated empty — clear any stale occupancy immediately.
+                self.left_present = false;
+                self.right_present = false;
+                self.left_candidate_since = None;
+                self.right_candidate_since = None;
                 completed_baseline = Some(bl);
             }
         }
 
-        let (raw_left, raw_right) = if let Some(bl) = &self.baseline {
+        let (raw_left, raw_right) = if let Some(bl) = &mut self.baseline {
             let enter = bl.delta_threshold;
-            let exit = enter * 0.65;
+            let exit = enter * 0.60;
+            // Body presence INCREASES capacitive sensor counts; cooling/humidity drift can lower
+            // empty-bed readings, so only positive rise above baseline counts as occupancy.
             let l_max = (0..3)
-                .map(|i| (f32::from(zones[i]) - bl.zones[i]).abs())
+                .map(|i| (f32::from(zones[i]) - bl.zones[i]).max(0.0))
                 .fold(0.0f32, f32::max);
             let r_max = (3..6)
-                .map(|i| (f32::from(zones[i]) - bl.zones[i]).abs())
+                .map(|i| (f32::from(zones[i]) - bl.zones[i]).max(0.0))
                 .fold(0.0f32, f32::max);
             let l = if self.left_present {
                 l_max >= exit
@@ -122,6 +134,27 @@ impl PresenceDetector {
             } else {
                 r_max >= enter
             };
+
+            // Gently track slow empty-bed thermal/humidity drift in memory when unoccupied.
+            if self.calibrating_since.is_none() {
+                const DRIFT_ALPHA: f32 = 0.002;
+                if !self.left_present && !l {
+                    for i in 0..3 {
+                        let diff = f32::from(zones[i]) - bl.zones[i];
+                        if (-200.0..=45.0).contains(&diff) {
+                            bl.zones[i] += DRIFT_ALPHA * diff;
+                        }
+                    }
+                }
+                if !self.right_present && !r {
+                    for i in 3..6 {
+                        let diff = f32::from(zones[i]) - bl.zones[i];
+                        if (-200.0..=45.0).contains(&diff) {
+                            bl.zones[i] += DRIFT_ALPHA * diff;
+                        }
+                    }
+                }
+            }
             (l, r)
         } else {
             let l = (0..3).any(|i| zones[i] >= self.raw_threshold);
@@ -188,5 +221,46 @@ fn debounce(
         _ => {
             *candidate = Some((raw, now));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_thermal_drift_never_triggers_presence() {
+        // Real Pod 4 baseline & empty-bed cooling drift (-133 on R1, +41 on L3)
+        let bl = PresenceBaseline {
+            zones: [997.2, 795.8, 1094.7, 1775.1, 1211.6, 1044.5],
+            delta_threshold: 45.0, // legacy saved threshold should clamp up to 75.0
+        };
+        let mut det = PresenceDetector::new(Some(bl));
+        let empty_drifted = [975, 791, 1136, 1642, 1209, 998];
+        let (st, _) = det.update(empty_drifted);
+        assert!(!st.left && !st.right);
+        assert!(det.left_candidate_since.is_none());
+        assert!(det.right_candidate_since.is_none());
+
+        // Positive rise >= 75 starts entry candidate and transitions once ENTRY_HOLD elapses.
+        let occupied_right = [975, 791, 1136, 1775, 1310, 998];
+        let _ = det.update(occupied_right);
+        det.right_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
+        let (st, _) = det.update(occupied_right);
+        assert!(!st.left);
+        assert!(st.right);
+    }
+
+    #[test]
+    fn calibration_completion_clears_stale_occupancy_immediately() {
+        let mut det = PresenceDetector::new(None);
+        det.force_state(true, true, [1500; 6]);
+        det.start_calibration();
+        let _ = det.update([980, 790, 1130, 1640, 1210, 1000]);
+        det.calibrating_since = Some(Instant::now() - CALIBRATION_WINDOW - Duration::from_secs(1));
+        let (st, completed) = det.update([980, 790, 1130, 1640, 1210, 1000]);
+        assert!(completed.is_some());
+        assert!(!st.calibrating);
+        assert!(!st.left && !st.right);
     }
 }

@@ -88,12 +88,12 @@ pub struct BcgTracker {
 impl BcgTracker {
     pub fn new(initial_fs: f64) -> Self {
         let fs = initial_fs.clamp(50.0, 2000.0);
-        let ma_len = ((0.45 * fs).round() as usize).max(4);
+        let ma_len = ((0.18 * fs).round() as usize).max(4);
         let stat_len = ((4.0 * fs).round() as usize).max(32);
         Self {
             fs,
-            hp: Biquad::highpass(fs, 0.65, 0.7071),
-            lp: Biquad::lowpass(fs, 1.95, 0.7071),
+            hp: Biquad::highpass(fs, 0.70, 0.7071),
+            lp: Biquad::lowpass(fs, 2.20, 0.7071),
             ma_buf: VecDeque::with_capacity(ma_len + 1),
             ma_sum: 0.0,
             ma_len,
@@ -121,9 +121,9 @@ impl BcgTracker {
         let clamped = new_fs.clamp(50.0, 2000.0);
         if (clamped - self.fs).abs() / self.fs > 0.08 {
             self.fs = clamped;
-            self.hp = Biquad::highpass(clamped, 0.65, 0.7071);
-            self.lp = Biquad::lowpass(clamped, 1.95, 0.7071);
-            self.ma_len = ((0.45 * clamped).round() as usize).max(4);
+            self.hp = Biquad::highpass(clamped, 0.70, 0.7071);
+            self.lp = Biquad::lowpass(clamped, 2.20, 0.7071);
+            self.ma_len = ((0.18 * clamped).round() as usize).max(4);
             self.stat_len = ((4.0 * clamped).round() as usize).max(32);
             self.ma_buf.clear();
             self.ma_sum = 0.0;
@@ -161,7 +161,7 @@ impl BcgTracker {
 
         let bp = self.lp.process(self.hp.process(centered));
 
-        // 450ms moving average smoothing merges BCG I/J/K sub-peaks into a single beat hump.
+        // 180ms moving average smoothing merges BCG I/J/K sub-peaks into a single beat hump.
         self.ma_buf.push_back(bp);
         self.ma_sum += bp;
         if self.ma_buf.len() > self.ma_len {
@@ -189,7 +189,8 @@ impl BcgTracker {
         let mean = self.stat_sum / n;
         let var = (self.stat_sq / n - mean * mean).max(0.0);
         let std = var.sqrt();
-        if std < 1e-4 {
+        // Reject empty-bed ±1 LSB quantization noise floor.
+        if std < 0.35 {
             return;
         }
 
@@ -269,6 +270,13 @@ impl BcgTracker {
         let mut sorted: Vec<f64> = self.ibis_ms.iter().copied().collect();
         sorted.sort_by(|a, b| a.total_cmp(b));
         let median_ibi = sorted[sorted.len() / 2];
+
+        // Coherence guard: reject erratic non-periodic noise (IQR > 30% of median IBI).
+        let q1 = sorted[sorted.len() / 4];
+        let q3 = sorted[(sorted.len() * 3) / 4];
+        if (q3 - q1) > median_ibi * 0.30 {
+            return HeartMetrics::default();
+        }
         let bpm = (60_000.0 / median_ibi) as f32;
 
         let mut diff_sq = 0.0;

@@ -287,16 +287,34 @@ async fn main() {
                         }
                         HardwareEvent::Piezo(batch) => {
                             let ts = if batch.tag == 0x35 { Some(batch.timestamp_ms) } else { None };
-                            let ml = hr_left.push_batch(&batch.left, ts);
-                            let mr = hr_right.push_batch(&batch.right, ts);
-                            let mut g = evt_state.inner.write().await;
-                            if g.left.present {
-                                g.left.heart_rate_bpm = ml.bpm;
-                                g.left.hrv_rmssd_ms = ml.rmssd_ms;
-                            }
-                            if g.right.present {
-                                g.right.heart_rate_bpm = mr.bpm;
-                                g.right.hrv_rmssd_ms = mr.rmssd_ms;
+                            let (left_present, right_present) = {
+                                let g = evt_state.inner.read().await;
+                                (g.left.present, g.right.present)
+                            };
+                            let ml = if left_present {
+                                Some(hr_left.push_batch(&batch.left, ts))
+                            } else {
+                                None
+                            };
+                            let mr = if right_present {
+                                Some(hr_right.push_batch(&batch.right, ts))
+                            } else {
+                                None
+                            };
+                            if ml.is_some() || mr.is_some() {
+                                let mut g = evt_state.inner.write().await;
+                                if let Some(m) = ml {
+                                    if g.left.present {
+                                        g.left.heart_rate_bpm = m.bpm;
+                                        g.left.hrv_rmssd_ms = m.rmssd_ms;
+                                    }
+                                }
+                                if let Some(m) = mr {
+                                    if g.right.present {
+                                        g.right.heart_rate_bpm = m.bpm;
+                                        g.right.hrv_rmssd_ms = m.rmssd_ms;
+                                    }
+                                }
                             }
                         }
                         HardwareEvent::Tap(tap) => {
