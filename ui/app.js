@@ -10,7 +10,7 @@ const ARC_SWEEP_DEG = 260;
 function curveMetrics() {
   const compact = window.innerWidth <= 760;
   return compact
-    ? { w: 420, h: 210, padL: 38, padR: 20, padT: 40, padB: 28, compact: true }
+    ? { w: 400, h: 215, padL: 36, padR: 22, padT: 42, padB: 28, compact: true }
     : { w: 680, h: 212, padL: 46, padR: 26, padT: 40, padB: 28, compact: false };
 }
 
@@ -535,7 +535,11 @@ function renderScheduleCurveSvg(sched) {
     let labelX = x;
     let labelY = y - 13;
     let anchor = "middle";
-    if (p.kind !== "off" && p.temp_f >= 98) {
+    if (p.kind === "off") {
+      // Place "Off HH:MM" below its node so it stays completely clear of the top alarm pill
+      labelY = y + 20;
+      if (x > m.w - 62) anchor = "end";
+    } else if (p.temp_f >= 98) {
       labelX = x - 13;
       labelY = y + 4;
       anchor = "end";
