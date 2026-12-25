@@ -44,10 +44,13 @@ pub fn spawn(
         run_frozen_loop(frozen_port, frozen_baud, frozen_rx, frozen_evt).await;
     });
 
+    let i2c_bus = PathBuf::from(hw_cfg.i2c_led_bus);
+
     let sensor_port = hw_cfg.sensor_port.clone();
     let sensor_baud = hw_cfg.sensor_baud;
     let piezo_freq = hw_cfg.piezo_freq_hz;
     let piezo_gain = hw_cfg.piezo_gain;
+    let sensor_i2c = i2c_bus.clone();
     let sensor_evt = evt_tx.clone();
     tokio::spawn(async move {
         run_sensor_loop(
@@ -55,13 +58,13 @@ pub fn spawn(
             sensor_baud,
             piezo_freq,
             piezo_gain,
+            sensor_i2c,
             sensor_rx,
             sensor_evt,
         )
         .await;
     });
 
-    let i2c_bus = PathBuf::from(hw_cfg.i2c_led_bus);
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
@@ -291,19 +294,110 @@ async fn run_frozen_loop(
     }
 }
 
+async fn run_bootloader_handshake(
+    port: &mut tokio_serial::SerialStream,
+    read_buf: &mut [u8],
+) -> bool {
+    let _ = port.clear(ClearBuffer::All);
+    let mut decoder = FrameDecoder::new();
+    let mut bootloader_answered = false;
+    for _ in 0..4 {
+        let _ = port.write_all(&sensor::ping()).await;
+        let _ = port.flush().await;
+        let bl_deadline = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < bl_deadline {
+            let rem = bl_deadline.saturating_duration_since(Instant::now());
+            match time::timeout(rem, port.read(read_buf)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    decoder.push(&read_buf[..n]);
+                    while let Some(payload) = decoder.next_payload() {
+                        if matches!(
+                            sensor::parse_packet(&payload),
+                            Some(SensorPacket::Pong(_))
+                        ) {
+                            bootloader_answered = true;
+                        }
+                    }
+                    if bootloader_answered {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if bootloader_answered {
+            break;
+        }
+    }
+
+    if !bootloader_answered {
+        return false;
+    }
+
+    tracing::info!(
+        "Sensor MCU answered in bootloader @ 38400; querying hwinfo & sending JumpToFirmware"
+    );
+    let _ = port.write_all(&sensor::get_hardware_info()).await;
+    let _ = port.flush().await;
+    let hw_deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < hw_deadline {
+        let rem = hw_deadline.saturating_duration_since(Instant::now());
+        match time::timeout(rem, port.read(read_buf)).await {
+            Ok(Ok(n)) if n > 0 => {
+                decoder.push(&read_buf[..n]);
+                if decoder.next_payload().is_some() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    for _ in 0..3 {
+        let _ = port.write_all(&sensor::jump_to_firmware()).await;
+        let _ = port.flush().await;
+        let mut jumped = false;
+        let j_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < j_deadline {
+            let rem = j_deadline.saturating_duration_since(Instant::now());
+            match time::timeout(rem, port.read(read_buf)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    decoder.push(&read_buf[..n]);
+                    while let Some(payload) = decoder.next_payload() {
+                        if matches!(
+                            sensor::parse_packet(&payload),
+                            Some(SensorPacket::JumpAck)
+                        ) {
+                            jumped = true;
+                        }
+                    }
+                    if jumped {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if jumped {
+            break;
+        }
+    }
+    true
+}
+
 async fn run_sensor_loop(
     port_path: String,
     fw_baud: u32,
     piezo_freq: u32,
     piezo_gain: u16,
+    i2c_bus: PathBuf,
     mut action_rx: mpsc::Receiver<SensorAction>,
     evt_tx: mpsc::Sender<HardwareEvent>,
 ) {
     let mut backoff = Duration::from_secs(2);
+    let mut last_power_cycle: Option<Instant> = None;
     loop {
         // 1. Open at FIRMWARE baud (921600) FIRST and listen PASSIVELY before sending a single byte!
-        // Sending 38400-baud bytes or redundant init commands into a live Pod 4/5 G0 Sensor MCU
-        // can wedge it until power-cycled.
         let opened = tokio_serial::new(&port_path, fw_baud)
             .timeout(Duration::from_millis(500))
             .open_native_async();
@@ -362,128 +456,65 @@ async fn run_sensor_loop(
             }
         }
 
-        // 2. If completely silent at firmware baud, probe firmware baud with a ping,
-        // and only if still silent switch in-place to 38400 bootloader handshake.
+        // 2. If completely silent at firmware baud, close & reopen cleanly at 38400
+        // (matching frankenfirmware 0x118ae0 — never blast 921600 bytes into a 38400 bootloader!).
         if !link_up {
-            let _ = port.write_all(&sensor::ping()).await;
-            let _ = port.flush().await;
-            let fw_deadline = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < fw_deadline {
-                let rem = fw_deadline.saturating_duration_since(Instant::now());
-                match time::timeout(rem, port.read(&mut read_buf)).await {
-                    Ok(Ok(n)) if n > 0 => {
-                        decoder.push(&read_buf[..n]);
-                        if decoder.next_payload().is_some() {
-                            last_rx = Instant::now();
-                            link_up = true;
-                            fw_ready = true;
-                            tracing::info!(port = %port_path, baud = fw_baud, "Sensor: MCU answered ping at firmware baud");
-                            break;
-                        }
+            drop(port);
+            let mut bootloader_answered = false;
+            if let Ok(mut bl_port) = tokio_serial::new(&port_path, BOOTLOADER_BAUD)
+                .timeout(Duration::from_millis(500))
+                .open_native_async()
+            {
+                bootloader_answered = run_bootloader_handshake(&mut bl_port, &mut read_buf).await;
+            }
+
+            // 3. If still completely silent (e.g. wedged after 60s watchdog reset), power-cycle
+            // the SensorPower rail via PCAL6416A (0x20 Port 1 Pin 1, 10.5s discharge — matching
+            // Eight.Capybara Pod3Hardware.RebootSensorSubsystem), without touching Frozen.
+            if !bootloader_answered
+                && last_power_cycle
+                    .map(|t| t.elapsed() > Duration::from_secs(90))
+                    .unwrap_or(true)
+            {
+                last_power_cycle = Some(Instant::now());
+                tracing::warn!(
+                    i2c = %i2c_bus.display(),
+                    "Sensor unresponsive at 921600 & 38400; power-cycling SensorPower rail (10.5s)"
+                );
+                if let Err(e) = led::set_sensor_power(&i2c_bus, false) {
+                    tracing::warn!(error = %e, "Failed to power off SensorPower rail via PCAL6416A");
+                } else {
+                    time::sleep(Duration::from_millis(10_500)).await;
+                    let bl_open = tokio_serial::new(&port_path, BOOTLOADER_BAUD)
+                        .timeout(Duration::from_millis(500))
+                        .open_native_async();
+                    if let Err(e) = led::set_sensor_power(&i2c_bus, true) {
+                        tracing::warn!(error = %e, "Failed to power on SensorPower rail via PCAL6416A");
+                    } else if let Ok(mut bl_port) = bl_open {
+                        time::sleep(Duration::from_millis(250)).await;
+                        bootloader_answered =
+                            run_bootloader_handshake(&mut bl_port, &mut read_buf).await;
                     }
-                    _ => break,
                 }
             }
-        }
 
-        if !link_up {
-            // Drop in-place to 38400 bootloader baud without closing/reopening fd.
-            if port.set_baud_rate(BOOTLOADER_BAUD).is_ok() {
-                let _ = port.clear(ClearBuffer::All);
-                decoder = FrameDecoder::new();
-                let mut bootloader_answered = false;
-                for _ in 0..3 {
-                    let _ = port.write_all(&sensor::ping()).await;
-                    let _ = port.flush().await;
-                    let bl_deadline = Instant::now() + Duration::from_millis(450);
-                    while Instant::now() < bl_deadline {
-                        let rem = bl_deadline.saturating_duration_since(Instant::now());
-                        match time::timeout(rem, port.read(&mut read_buf)).await {
-                            Ok(Ok(n)) if n > 0 => {
-                                decoder.push(&read_buf[..n]);
-                                while let Some(payload) = decoder.next_payload() {
-                                    if matches!(
-                                        sensor::parse_packet(&payload),
-                                        Some(SensorPacket::Pong(_))
-                                    ) {
-                                        bootloader_answered = true;
-                                    }
-                                }
-                                if bootloader_answered {
-                                    break;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                    if bootloader_answered {
-                        break;
-                    }
-                }
-
-                if bootloader_answered {
-                    tracing::info!("Sensor MCU answered in bootloader @ 38400; querying hwinfo & sending JumpToFirmware");
-                    let _ = port.write_all(&sensor::get_hardware_info()).await;
-                    let _ = port.flush().await;
-                    let hw_deadline = Instant::now() + Duration::from_millis(300);
-                    while Instant::now() < hw_deadline {
-                        let rem = hw_deadline.saturating_duration_since(Instant::now());
-                        match time::timeout(rem, port.read(&mut read_buf)).await {
-                            Ok(Ok(n)) if n > 0 => {
-                                decoder.push(&read_buf[..n]);
-                                if decoder.next_payload().is_some() {
-                                    break;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-
-                    for _ in 0..3 {
-                        let _ = port.write_all(&sensor::jump_to_firmware()).await;
-                        let _ = port.flush().await;
-                        let mut jumped = false;
-                        let j_deadline = Instant::now() + Duration::from_millis(700);
-                        while Instant::now() < j_deadline {
-                            let rem = j_deadline.saturating_duration_since(Instant::now());
-                            match time::timeout(rem, port.read(&mut read_buf)).await {
-                                Ok(Ok(n)) if n > 0 => {
-                                    decoder.push(&read_buf[..n]);
-                                    while let Some(payload) = decoder.next_payload() {
-                                        if matches!(
-                                            sensor::parse_packet(&payload),
-                                            Some(SensorPacket::JumpAck)
-                                        ) {
-                                            jumped = true;
-                                        }
-                                    }
-                                    if jumped {
-                                        break;
-                                    }
-                                }
-                                _ => break,
-                            }
-                        }
-                        if jumped {
-                            break;
-                        }
-                    }
-                }
-
-                // Switch SAME open fd back to firmware baud and flush stale bootloader bytes.
-                if let Err(e) = port.set_baud_rate(fw_baud) {
-                    tracing::warn!(error = %e, fw_baud, "Sensor UART set_baud_rate failed");
+            // Reopen cleanly at firmware baud (921600) just like frankenfirmware.
+            port = match tokio_serial::new(&port_path, fw_baud)
+                .timeout(Duration::from_millis(500))
+                .open_native_async()
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(port = %port_path, error = %e, fw_baud, "Sensor UART reopen at firmware baud failed");
                     time::sleep(backoff).await;
                     continue;
                 }
-                let _ = port.clear(ClearBuffer::All);
-                decoder = FrameDecoder::new();
-                tracing::info!(port = %port_path, baud = fw_baud, bootloader_answered, "Sensor UART ready at firmware baud");
-                if bootloader_answered {
-                    // G0 sensor self-test takes ~2.5s before it answers firmware pings;
-                    // the main loop will read its boot logs and send periodic 0x01 pings.
-                    last_rx = Instant::now();
-                }
+            };
+            let _ = port.clear(ClearBuffer::All);
+            decoder = FrameDecoder::new();
+            tracing::info!(port = %port_path, baud = fw_baud, bootloader_answered, "Sensor UART ready at firmware baud");
+            if bootloader_answered {
+                last_rx = Instant::now();
             }
         }
 

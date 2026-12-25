@@ -1,4 +1,6 @@
-//! IS31FL3194 3-channel I2C RGB LED driver (addr 0x53, BRG channel wiring on Pod 3/4).
+//! Pod 3/4 I2C bus (`/dev/i2c-1`) drivers:
+//! - IS31FL3194 3-channel RGB LED at `0x53` (BRG channel wiring).
+//! - PCAL6416A 16-bit GPIO expander at `0x20` (`Port 1 Pin 1` = `SensorPower` rail).
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use std::path::Path;
@@ -9,6 +11,12 @@ pub fn set_rgb(bus_path: &Path, enabled: bool, rgb: [u8; 3], brightness: u8) -> 
     let g = (f32::from(rgb[1]) * scale).round() as u8;
     let b = (f32::from(rgb[2]) * scale).round() as u8;
     set_rgb_impl(bus_path, enabled, r, g, b)
+}
+
+/// Control the cover Sensor MCU power rail via PCAL6416A (`0x20`, Port 1 Pin 1, active-high).
+/// Leaves all other expander pins (including Frozen reset/comm) completely untouched.
+pub fn set_sensor_power(bus_path: &Path, enabled: bool) -> Result<(), String> {
+    set_sensor_power_impl(bus_path, enabled)
 }
 
 #[cfg(target_os = "linux")]
@@ -49,6 +57,38 @@ fn set_rgb_impl(bus_path: &Path, enabled: bool, r: u8, g: u8, b: u8) -> Result<(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn set_sensor_power_impl(bus_path: &Path, enabled: bool) -> Result<(), String> {
+    use i2cdev::core::I2CDevice;
+    use i2cdev::linux::LinuxI2CDevice;
+
+    const PCAL6416A_ADDR: u16 = 0x20;
+    const REG_OUTPUT_PORT_1: u8 = 0x03;
+    const REG_CONFIG_PORT_1: u8 = 0x07;
+    const SENSOR_POWER_BIT: u8 = 1 << 1;
+
+    let mut dev = LinuxI2CDevice::new(bus_path, PCAL6416A_ADDR).map_err(|e| e.to_string())?;
+    // Ensure Port 1 Pin 1 is configured as output (0 = output).
+    let cfg = dev
+        .smbus_read_byte_data(REG_CONFIG_PORT_1)
+        .map_err(|e| e.to_string())?;
+    if cfg & SENSOR_POWER_BIT != 0 {
+        dev.smbus_write_byte_data(REG_CONFIG_PORT_1, cfg & !SENSOR_POWER_BIT)
+            .map_err(|e| e.to_string())?;
+    }
+    let out = dev
+        .smbus_read_byte_data(REG_OUTPUT_PORT_1)
+        .map_err(|e| e.to_string())?;
+    let next = if enabled {
+        out | SENSOR_POWER_BIT
+    } else {
+        out & !SENSOR_POWER_BIT
+    };
+    dev.smbus_write_byte_data(REG_OUTPUT_PORT_1, next)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(not(target_os = "linux"))]
 fn set_rgb_impl(bus_path: &Path, enabled: bool, r: u8, g: u8, b: u8) -> Result<(), String> {
     tracing::debug!(
@@ -58,6 +98,16 @@ fn set_rgb_impl(bus_path: &Path, enabled: bool, r: u8, g: u8, b: u8) -> Result<(
         g,
         b,
         "I2C LED stub (non-Linux host)"
+    );
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_sensor_power_impl(bus_path: &Path, enabled: bool) -> Result<(), String> {
+    tracing::debug!(
+        path = %bus_path.display(),
+        enabled,
+        "I2C SensorPower stub (non-Linux host)"
     );
     Ok(())
 }
