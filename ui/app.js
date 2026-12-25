@@ -715,21 +715,22 @@ function renderHardwareView() {
     </div>
     <div class="field-row">
       <label>Daily prime</label>
-      <div style="display:flex;gap:8px;align-items:center;">
+      <div style="display:flex;gap:10px;align-items:center;">
         <input type="checkbox" id="hw-prime-en" ${state.config.prime.enabled ? "checked" : ""}/>
         <input type="time" id="hw-prime-time" value="${state.config.prime.time}"/>
-        <button class="btn btn-quiet btn-sm" id="btn-save-prime">Save</button>
       </div>
     </div>
     <button class="btn btn-primary" id="btn-prime-now" ${hw.priming ? "disabled" : ""}>${hw.priming ? "Priming in progress…" : "Prime pod now"}</button>
   `;
   document.getElementById("btn-prime-now").onclick = () => api("/api/prime").then(() => toast("Priming started"));
-  document.getElementById("btn-save-prime").onclick = () => {
+  const savePrime = () => {
     api("/api/prime/config", "PUT", {
       enabled: document.getElementById("hw-prime-en").checked,
       time: document.getElementById("hw-prime-time").value,
     }).then(() => toast("Daily prime updated"));
   };
+  document.getElementById("hw-prime-en").onchange = savePrime;
+  document.getElementById("hw-prime-time").onchange = savePrime;
 
   const maxZone = Math.max(1300, ...hw.cap_zones);
   const minZone = 850;
