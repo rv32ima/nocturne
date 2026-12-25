@@ -65,7 +65,8 @@ pub struct HeartMetrics {
 
 pub struct BcgTracker {
     fs: f64,
-    hp: Biquad,
+    hp1: Biquad,
+    hp2: Biquad,
     lp: Biquad,
     ma_buf: VecDeque<f64>,
     ma_sum: f64,
@@ -92,7 +93,9 @@ impl BcgTracker {
         let stat_len = ((4.0 * fs).round() as usize).max(32);
         Self {
             fs,
-            hp: Biquad::highpass(fs, 0.70, 0.7071),
+            // 4th-order Butterworth highpass @ 0.80 Hz crushes giant 0.2-0.3 Hz breathing waves (~-40 dB).
+            hp1: Biquad::highpass(fs, 0.80, 0.5412),
+            hp2: Biquad::highpass(fs, 0.80, 1.3066),
             lp: Biquad::lowpass(fs, 2.20, 0.7071),
             ma_buf: VecDeque::with_capacity(ma_len + 1),
             ma_sum: 0.0,
@@ -125,7 +128,8 @@ impl BcgTracker {
         let clamped = new_fs.clamp(50.0, 2000.0);
         if (clamped - self.fs).abs() / self.fs > 0.08 {
             self.fs = clamped;
-            self.hp = Biquad::highpass(clamped, 0.70, 0.7071);
+            self.hp1 = Biquad::highpass(clamped, 0.80, 0.5412);
+            self.hp2 = Biquad::highpass(clamped, 0.80, 1.3066);
             self.lp = Biquad::lowpass(clamped, 2.20, 0.7071);
             self.ma_len = ((0.18 * clamped).round() as usize).max(4);
             self.stat_len = ((4.0 * clamped).round() as usize).max(32);
@@ -163,7 +167,7 @@ impl BcgTracker {
         let centered = raw - dc;
         self.dc_est = Some(dc + 0.002 * centered);
 
-        let bp = self.lp.process(self.hp.process(centered));
+        let bp = self.lp.process(self.hp2.process(self.hp1.process(centered)));
 
         // 180ms moving average smoothing merges BCG I/J/K sub-peaks into a single beat hump.
         self.ma_buf.push_back(bp);
@@ -334,5 +338,36 @@ mod tests {
         }
         let bpm = last.bpm.expect("expected locked heart rate");
         assert!((bpm - 64.0).abs() < 2.5, "got bpm={bpm}");
+    }
+
+    #[test]
+    fn detects_68bpm_pod4_24bit_bcg_under_heavy_breathing() {
+        let fs = 200.0;
+        let mut tracker = BcgTracker::new(fs);
+        let mut last = HeartMetrics::default();
+        let mut t = 0.0;
+        let mut phase = 0.0;
+        let dt = 1.0 / fs;
+        let mut batch = Vec::with_capacity(10);
+        let mut held = 1_000_000.0;
+        for i in 0..(18 * 200) {
+            let inst_freq = (68.0 / 60.0) + 0.025 * (2.0 * PI * 0.22 * t).sin();
+            phase += 2.0 * PI * inst_freq * dt;
+            // Pod 4 c2/c3 updates at ~50 Hz (zero-order hold every 4 samples in 200 Hz stream)
+            if i % 4 == 0 {
+                let breathing = 500_000.0 * (2.0 * PI * 0.25 * t).sin();
+                let bcg = 15_000.0 * phase.sin() + 3_000.0 * (2.0 * phase).sin();
+                held = 1_000_000.0 + breathing + bcg;
+            }
+            batch.push(held);
+            if batch.len() == 10 {
+                let ts = ((i as f64) * 1000.0 / fs) as u32;
+                last = tracker.push_batch(&batch, Some(ts));
+                batch.clear();
+            }
+            t += dt;
+        }
+        let bpm = last.bpm.expect("expected locked heart rate on 24-bit Pod 4 waveform");
+        assert!((bpm - 68.0).abs() < 3.0, "got bpm={bpm}");
     }
 }

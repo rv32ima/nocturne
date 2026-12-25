@@ -5,7 +5,7 @@ use crate::config::{AlarmPattern, Side};
 use crate::protocol::frame::encode_frame;
 use crate::protocol::frozen::McuMode;
 
-pub const PIEZO35_HEADER_LEN: usize = 14;
+pub const PIEZO35_HEADER_LEN: usize = 16;
 
 pub fn ping() -> Vec<u8> {
     encode_frame(&[0x01])
@@ -223,19 +223,22 @@ fn parse_piezo32(payload: &[u8]) -> Option<PiezoBatch> {
     })
 }
 
-/// Pod 4/5 piezo-dual frame (`0x35`), matching `frankenfirmware` (`0x10c250` / `0x10c2c0` / `0xdd420`):
-/// Header (14 bytes): `[0x35, flags, freq_hz(u32 BE), timestamp_ms(u32 BE), gain(u32 BE)]`.
-/// `mode = flags >> 6`:
-/// - `0`: 4 signed `i32` BE channels per 16B group = `[right2, left2, right1, left1]`
-/// - `1` or `2`: 2 signed `i32` BE channels per 8B group = `[right, left]`
+/// Pod 4/5 piezo-dual frame (`0x35`), verified against live Pod 4 G0 (`platform I05`) captures:
+/// Header (16 bytes): `[0x35, version(0x02), 6B reserved/flags, freq_hz(u32 BE), timestamp_ms(u32 BE)]`.
+/// Body: N × 16-byte groups of 4 signed `i32` BE channels = `[right2, left2, right1, left1]`.
+/// `right2`/`left2` sit near `0x7FFF` on single-piezo-per-side covers; `right1` (`ch2`) and
+/// `left1` (`ch3`) carry the live 24-bit signed ADS131M04 BCG waveforms.
 fn parse_piezo35(payload: &[u8]) -> Option<PiezoBatch> {
-    if payload.len() < PIEZO35_HEADER_LEN + 8 || payload[0] != 0x35 {
+    if payload.len() < PIEZO35_HEADER_LEN + 16 || payload[0] != 0x35 {
         return None;
     }
-    let mode = payload[1] >> 6;
-    let header_freq = u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]);
-    let timestamp_ms = u32::from_be_bytes([payload[6], payload[7], payload[8], payload[9]]);
+    let header_freq = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
+    let timestamp_ms = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
     let body = &payload[PIEZO35_HEADER_LEN..];
+    let groups = body.len() / 16;
+    if groups == 0 {
+        return None;
+    }
 
     let read_i32 = |off: usize| -> f64 {
         f64::from(i32::from_be_bytes([
@@ -246,34 +249,14 @@ fn parse_piezo35(payload: &[u8]) -> Option<PiezoBatch> {
         ]))
     };
 
-    let (left, right) = if mode == 0 {
-        let groups = body.len() / 16;
-        if groups == 0 {
-            return None;
-        }
-        let mut l = Vec::with_capacity(groups);
-        let mut r = Vec::with_capacity(groups);
-        for g in 0..groups {
-            let base = g * 16;
-            // [right2, left2, right1, left1] -> primary BCG channels are left1 (ch3) and right1 (ch2)
-            r.push(read_i32(base + 8));
-            l.push(read_i32(base + 12));
-        }
-        (l, r)
-    } else {
-        let groups = body.len() / 8;
-        if groups == 0 {
-            return None;
-        }
-        let mut l = Vec::with_capacity(groups);
-        let mut r = Vec::with_capacity(groups);
-        for g in 0..groups {
-            let base = g * 8;
-            r.push(read_i32(base));
-            l.push(read_i32(base + 4));
-        }
-        (l, r)
-    };
+    let mut left = Vec::with_capacity(groups);
+    let mut right = Vec::with_capacity(groups);
+    for g in 0..groups {
+        let base = g * 16;
+        // [right2, left2, right1, left1] -> primary BCG channels are right1 (ch2) and left1 (ch3)
+        right.push(read_i32(base + 8));
+        left.push(read_i32(base + 12));
+    }
 
     Some(PiezoBatch {
         tag: 0x35,
@@ -390,22 +373,21 @@ mod tests {
 
     #[test]
     fn parses_pod4_piezo35_header_and_channels() {
+        // Real Pod 4 G0 0x35 frame header + 1 sample group
         let mut p = Vec::new();
-        p.push(0x35);
-        p.push(0x00); // mode 0: 4 channels [right2, left2, right1, left1]
-        p.extend_from_slice(&500u32.to_be_bytes()); // freq_hz
-        p.extend_from_slice(&123_456u32.to_be_bytes()); // timestamp_ms
-        p.extend_from_slice(&400u32.to_be_bytes()); // gain
-        // Group 0: right2=1, left2=2, right1=-50000, left1=123456
-        p.extend_from_slice(&1i32.to_be_bytes());
-        p.extend_from_slice(&2i32.to_be_bytes());
-        p.extend_from_slice(&(-50_000i32).to_be_bytes());
-        p.extend_from_slice(&123_456i32.to_be_bytes());
+        p.extend_from_slice(&[0x35, 0x02, 0, 0, 0, 0, 0, 0]);
+        p.extend_from_slice(&200u32.to_be_bytes()); // freq_hz
+        p.extend_from_slice(&2_215_478u32.to_be_bytes()); // timestamp_ms
+        // Group 0: right2=32766, left2=32767, right1=2_188_507, left1=1_103_863
+        p.extend_from_slice(&32_766i32.to_be_bytes());
+        p.extend_from_slice(&32_767i32.to_be_bytes());
+        p.extend_from_slice(&2_188_507i32.to_be_bytes());
+        p.extend_from_slice(&1_103_863i32.to_be_bytes());
 
         let parsed = parse_piezo35(&p).unwrap();
-        assert_eq!(parsed.nominal_freq_hz, 500);
-        assert_eq!(parsed.timestamp_ms, 123_456);
-        assert_eq!(parsed.left, vec![123_456.0]);
-        assert_eq!(parsed.right, vec![-50_000.0]);
+        assert_eq!(parsed.nominal_freq_hz, 200);
+        assert_eq!(parsed.timestamp_ms, 2_215_478);
+        assert_eq!(parsed.right, vec![2_188_507.0]);
+        assert_eq!(parsed.left, vec![1_103_863.0]);
     }
 }
