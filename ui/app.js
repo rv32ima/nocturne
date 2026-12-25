@@ -23,7 +23,37 @@ let schedMobileTab = "thermal"; // "thermal" | "alarm" on <=760px
 let schedDraft = null;
 let draggingSide = null;
 let draggingNode = null; // { kind: "on" | "pt" | "off", ptIdx?: number }
+let schedSaveTimer = null;
 let toastTimer = null;
+
+function persistScheduleDraft(immediate = false) {
+  if (!schedDraft) return;
+  const side = schedSide;
+  const day = schedDay;
+  const payload = structuredClone(schedDraft);
+  const statusEl = document.getElementById("sched-save-status");
+  if (statusEl) {
+    statusEl.textContent = "Saving…";
+    statusEl.classList.remove("saved");
+  }
+  clearTimeout(schedSaveTimer);
+  const run = () => {
+    api(`/api/side/${side}/schedule/${day}`, "PUT", payload)
+      .then(() => {
+        const el = document.getElementById("sched-save-status");
+        if (el) {
+          el.textContent = `Saved ${DAY_SHORT[day]}`;
+          el.classList.add("saved");
+        }
+      })
+      .catch(() => {
+        const el = document.getElementById("sched-save-status");
+        if (el) el.textContent = "Save failed";
+      });
+  };
+  if (immediate) run();
+  else schedSaveTimer = setTimeout(run, 380);
+}
 
 function currentWeekdayKey() {
   const map = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
@@ -431,16 +461,19 @@ function renderScheduleView() {
       schedDraft.points[Number(inp.dataset.ptTemp)].temp_f = Number(inp.value) || 82;
     });
     renderScheduleCurveSvg(schedDraft);
+    persistScheduleDraft(false);
   };
   ed.querySelectorAll("input, select").forEach((el) => el.addEventListener("input", sync));
   document.getElementById("btn-add-pt").onclick = () => {
     schedDraft.points.push({ time: "04:00", temp_f: 76 });
     renderScheduleView();
+    persistScheduleDraft(true);
   };
   ed.querySelectorAll("[data-del-pt]").forEach((btn) => {
     btn.onclick = () => {
       schedDraft.points.splice(Number(btn.dataset.delPt), 1);
       renderScheduleView();
+      persistScheduleDraft(true);
     };
   });
   document.getElementById("btn-test-alarm").onclick = () => {
@@ -638,6 +671,7 @@ function attachCurveDrag(svg) {
     const hint = document.getElementById("curve-hint");
     if (hint) hint.textContent = "Drag any point to adjust time or temperature";
     renderScheduleView();
+    persistScheduleDraft(true);
   };
 }
 
@@ -872,12 +906,6 @@ document.addEventListener("click", (e) => {
     schedDay = btn.dataset.day;
     schedDraft = null;
     renderScheduleView();
-    return;
-  }
-
-  if (btn.id === "btn-save-sched" && schedDraft) {
-    api(`/api/side/${schedSide}/schedule/${schedDay}`, "PUT", schedDraft)
-      .then(() => toast(`Saved ${DAY_SHORT[schedDay]} schedule`));
     return;
   }
 
