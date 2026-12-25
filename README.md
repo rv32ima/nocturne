@@ -36,6 +36,10 @@ systemctl enable --now nocturne.service
 
 To reduce eMMC wear on the Pod 4 hub, configure `systemd-journald` with `Storage=volatile` in `/etc/systemd/journald.conf.d/volatile.conf`.
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for planned work on native thermal wake alarms, bedtime-relative adaptive schedules (local Autopilot), breathing rate, and Home Assistant controls.
+
 ## License
 
 GPL-3.0-only
