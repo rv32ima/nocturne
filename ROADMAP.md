@@ -45,7 +45,18 @@ Small, bounded adjustments layered on top of the active phase target:
 - **Overnight validation:** Tune BCG HR/HRV coherence and dual-occupancy capacitance cross-talk subtraction across real full-night and two-person sessions.
 - **One-write nightly summary:** Keep session metrics in RAM all night and flush a single ~1 KB JSON summary to `/persistent/nocturne/sessions/` on morning exit (bedtime, wake time, duration, avg/min HR, avg HRV, breathing rate, adaptive target trace) — negligible eMMC wear.
 
-## Phase 4: Home Assistant Controls & Packaging
+## Phase 4: Self-Hosted Companion ML Brain (External CPU Inference)
+
+Keep `nocturne` on the Pod 4 tiny, deterministic, and 100% safe offline while offloading heavy history storage and neural-net inference to a separate home-lab / personal infra box (e.g., a NixOS host on the LAN):
+
+- **Raw sensor tap (`GET /ws/raw`):** Zero-overhead-when-idle WebSocket streaming 50 Hz-decimated 24-bit `0x35` piezo channels (`right1`/`left1`), 6-zone `0x33` capacitance, ambient temp/humidity, water loop temps, and cover tap events (~3 KB/s) for off-device archiving (Parquet / compressed NDJSON) with zero Pod eMMC wear.
+- **TTL-bounded autopilot nudge API:** Expose `POST /api/side/{side}/autopilot` (and matching MQTT topic) accepting `{ offset_f, ttl_secs, stage, reason }`. The Pod remains authoritative: hard-clamping offsets (e.g., +/- 4 F), enforcing dew-point/min/max safety, and automatically decaying back to the local deterministic schedule if the external ML box reboots or drops off the network.
+- **Wearable-calibrated training data:** Pair archived raw Pod 4 nights against consumer wearable exports (e.g., Pixel Watch / Fitbit / Health Connect PPG heart rate, respiration, HRV, and 4-stage Awake/Light/Deep/REM sleep labels) to solve cold-start labeling without clinical PSG hardware.
+- **Tiny CPU-only models:**
+  - **BCG waveform -> vitals & sleep staging:** Lightweight 1D-CNN / TCN / GRU over 10-30s epochs running in < 1 ms on CPU (ONNX Runtime / PyTorch / Burn) for posture-robust HR, breathing rate, and Wake/Light/Deep/REM classification.
+  - **Personalized thermal preference model:** Contextual bandit / small MLP trained per-side directly on cover tap feedback (`-1 F` / `+1 F` taps at night) and restlessness bursts to learn each sleeper's individual thermal curve.
+
+## Phase 5: Home Assistant Controls & Packaging
 
 - **Richer HA MQTT controls:** Expose per-side Away switch, Schedule/Alarm skip switches, Adaptive mode select, and thermal wake temperature controls in MQTT auto-discovery.
 - **Pre-built static releases:** Publish `aarch64-unknown-linux-musl` binaries via GitHub Releases alongside a simple systemd install/upgrade script for users without Nix.
