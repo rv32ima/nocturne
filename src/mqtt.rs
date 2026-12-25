@@ -1,10 +1,12 @@
 //! Native Home Assistant MQTT auto-discovery bridge (pure-Rust TCP via rumqttc, zero OpenSSL).
 //! SPDX-License-Identifier: GPL-3.0-only
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use rumqttc::{AsyncClient, Event, Incoming, LastWill, MqttOptions, QoS};
 use serde_json::json;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::time;
 
 use crate::config::{AlarmPattern, LedMode, MqttConfig, Side};
@@ -18,6 +20,7 @@ pub fn spawn(state: AppState, cfg: MqttConfig) {
 
     tokio::spawn(async move {
         let avail_topic = format!("{}/status", cfg.topic_prefix);
+        let ha_birth_topic = format!("{}/status", cfg.discovery_prefix);
         let mut opts = MqttOptions::new(&cfg.device_id, &cfg.host, cfg.port);
         opts.set_keep_alive(Duration::from_secs(30));
         opts.set_last_will(LastWill::new(
@@ -33,26 +36,38 @@ pub fn spawn(state: AppState, cfg: MqttConfig) {
         let (client, mut eventloop) = AsyncClient::new(opts, 128);
         let mut rx = state.events_tx.subscribe();
 
-        // Publisher task
+        // Publisher task: publishes changed values immediately and refreshes all every 60s.
         let pub_client = client.clone();
         let pub_cfg = cfg.clone();
         let pub_state = state.clone();
         tokio::spawn(async move {
-            let mut periodic = time::interval(Duration::from_secs(15));
+            let mut periodic = time::interval(Duration::from_secs(60));
+            let mut last_sent: HashMap<String, String> = HashMap::new();
             loop {
                 tokio::select! {
-                    Ok(snap) = rx.recv() => {
-                        publish_states(&pub_client, &pub_cfg, &snap).await;
+                    res = rx.recv() => {
+                        match res {
+                            Ok(snap) => {
+                                if snap.hardware.mqtt_connected {
+                                    publish_states(&pub_client, &pub_cfg, &snap, &mut last_sent, false).await;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => break,
+                        }
                     }
                     _ = periodic.tick() => {
                         let snap = pub_state.snapshot().await;
-                        publish_states(&pub_client, &pub_cfg, &snap).await;
+                        if snap.hardware.mqtt_connected {
+                            publish_states(&pub_client, &pub_cfg, &snap, &mut last_sent, true).await;
+                        }
                     }
                 }
             }
         });
 
         // Eventloop + incoming command handler
+        let mut forced_cache: HashMap<String, String> = HashMap::new();
         loop {
             match eventloop.poll().await {
                 Ok(Event::Incoming(Incoming::ConnAck(_))) => {
@@ -67,11 +82,21 @@ pub fn spawn(state: AppState, cfg: MqttConfig) {
                     subscribe_commands(&client, &cfg).await;
                     let snap = state.snapshot().await;
                     publish_discovery(&client, &cfg, &snap).await;
-                    publish_states(&client, &cfg, &snap).await;
+                    publish_states(&client, &cfg, &snap, &mut forced_cache, true).await;
                 }
                 Ok(Event::Incoming(Incoming::Publish(p))) => {
                     let payload = String::from_utf8_lossy(&p.payload).trim().to_string();
-                    handle_command(&state, &cfg, &p.topic, &payload).await;
+                    if p.topic == ha_birth_topic && payload.eq_ignore_ascii_case("online") {
+                        tracing::info!("Home Assistant birth message received; republishing MQTT discovery");
+                        let _ = client
+                            .publish(&avail_topic, QoS::AtLeastOnce, true, "online")
+                            .await;
+                        let snap = state.snapshot().await;
+                        publish_discovery(&client, &cfg, &snap).await;
+                        publish_states(&client, &cfg, &snap, &mut forced_cache, true).await;
+                    } else {
+                        handle_command(&state, &cfg, &p.topic, &payload).await;
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -89,7 +114,9 @@ pub fn spawn(state: AppState, cfg: MqttConfig) {
 
 async fn subscribe_commands(client: &AsyncClient, cfg: &MqttConfig) {
     let p = &cfg.topic_prefix;
+    let dp = &cfg.discovery_prefix;
     let topics = [
+        format!("{dp}/status"),
         format!("{p}/left/mode/set"),
         format!("{p}/left/target_temp/set"),
         format!("{p}/right/mode/set"),
@@ -133,12 +160,12 @@ async fn handle_command(state: &AppState, cfg: &MqttConfig, topic: &str, payload
         "prime/press" => state.trigger_prime().await,
         "left/vibrate/press" => {
             state
-                .trigger_vibrate(Side::Left, 80, AlarmPattern::Double, 5, false)
+                .trigger_vibrate(Side::Left, 85, AlarmPattern::Double, 2, false)
                 .await;
         }
         "right/vibrate/press" => {
             state
-                .trigger_vibrate(Side::Right, 80, AlarmPattern::Double, 5, false)
+                .trigger_vibrate(Side::Right, 85, AlarmPattern::Double, 2, false)
                 .await;
         }
         "calibrate_presence/press" => {
@@ -243,6 +270,7 @@ async fn publish_discovery(client: &AsyncClient, cfg: &MqttConfig, snap: &StateS
             "unit_of_measurement": "bpm",
             "state_class": "measurement",
             "icon": "mdi:heart-pulse",
+            "value_template": "{{ None if value == 'null' else value }}",
             "state_topic": format!("{tp}/{side_key}/heart_rate"),
         });
         let _ = client
@@ -254,12 +282,34 @@ async fn publish_discovery(client: &AsyncClient, cfg: &MqttConfig, snap: &StateS
             )
             .await;
 
+        // HRV RMSSD sensor
+        let hrv = json!({
+            "name": format!("{side_name} HRV"),
+            "unique_id": format!("{id}_hrv_{side_key}"),
+            "device": dev,
+            "availability_topic": avail,
+            "unit_of_measurement": "ms",
+            "state_class": "measurement",
+            "icon": "mdi:pulse",
+            "value_template": "{{ None if value == 'null' else value }}",
+            "state_topic": format!("{tp}/{side_key}/hrv_ms"),
+        });
+        let _ = client
+            .publish(
+                format!("{dp}/sensor/{id}/hrv_{side_key}/config"),
+                QoS::AtLeastOnce,
+                true,
+                hrv.to_string(),
+            )
+            .await;
+
         // Vibrate button
         let vib = json!({
             "name": format!("Vibrate {side_name}"),
             "unique_id": format!("{id}_vibrate_{side_key}"),
             "device": dev,
             "availability_topic": avail,
+            "icon": "mdi:vibrate",
             "command_topic": format!("{tp}/{side_key}/vibrate/press"),
         });
         let _ = client
@@ -272,7 +322,7 @@ async fn publish_discovery(client: &AsyncClient, cfg: &MqttConfig, snap: &StateS
             .await;
     }
 
-    // Water tank, priming, prime button, hub LED, capwater raw, dew point, fans
+    // Water tank, priming, prime button, hub LED, capwater raw, dew point, fans, ambient
     let simple_sensors = [
         ("binary_sensor", "water_tank", "Water Tank", Some("moisture"), None, None, format!("{tp}/water_tank")),
         ("binary_sensor", "priming", "Priming", Some("running"), None, None, format!("{tp}/priming")),
@@ -280,7 +330,9 @@ async fn publish_discovery(client: &AsyncClient, cfg: &MqttConfig, snap: &StateS
         ("sensor", "dew_point", "Hub Dew Point", Some("temperature"), Some("°C"), Some("measurement"), format!("{tp}/dew_point_c")),
         ("sensor", "capwater_raw", "Capwater Raw", None, None, Some("measurement"), format!("{tp}/capwater_raw")),
         ("sensor", "top_fan_rpm", "Top Fan RPM", None, Some("RPM"), Some("measurement"), format!("{tp}/top_fan_rpm")),
+        ("sensor", "bottom_fan_rpm", "Bottom Fan RPM", None, Some("RPM"), Some("measurement"), format!("{tp}/bottom_fan_rpm")),
         ("sensor", "ambient_temp", "Ambient Temperature", Some("temperature"), Some("°F"), Some("measurement"), format!("{tp}/ambient_f")),
+        ("sensor", "ambient_humidity", "Ambient Humidity", Some("humidity"), Some("%"), Some("measurement"), format!("{tp}/ambient_humidity")),
     ];
     for (kind, key, name, dc, unit, sc, state_topic) in simple_sensors {
         let mut obj = json!({
@@ -314,6 +366,7 @@ async fn publish_discovery(client: &AsyncClient, cfg: &MqttConfig, snap: &StateS
         "unique_id": format!("{id}_prime"),
         "device": dev,
         "availability_topic": avail,
+        "icon": "mdi:water-pump",
         "command_topic": format!("{tp}/prime/press"),
     });
     let _ = client
@@ -322,6 +375,23 @@ async fn publish_discovery(client: &AsyncClient, cfg: &MqttConfig, snap: &StateS
             QoS::AtLeastOnce,
             true,
             prime_btn.to_string(),
+        )
+        .await;
+
+    let cal_btn = json!({
+        "name": "Calibrate Presence",
+        "unique_id": format!("{id}_calibrate_presence"),
+        "device": dev,
+        "availability_topic": avail,
+        "icon": "mdi:scale-balance",
+        "command_topic": format!("{tp}/calibrate_presence/press"),
+    });
+    let _ = client
+        .publish(
+            format!("{dp}/button/{id}/calibrate_presence/config"),
+            QoS::AtLeastOnce,
+            true,
+            cal_btn.to_string(),
         )
         .await;
 
@@ -346,100 +416,133 @@ async fn publish_discovery(client: &AsyncClient, cfg: &MqttConfig, snap: &StateS
         .await;
 }
 
-async fn publish_states(client: &AsyncClient, cfg: &MqttConfig, snap: &StateSnapshot) {
+async fn publish_if_changed(
+    client: &AsyncClient,
+    cache: &mut HashMap<String, String>,
+    topic: String,
+    payload: String,
+    force: bool,
+) {
+    if !force && cache.get(&topic).map(String::as_str) == Some(payload.as_str()) {
+        return;
+    }
+    cache.insert(topic.clone(), payload.clone());
+    let _ = client.publish(topic, QoS::AtMostOnce, false, payload).await;
+}
+
+async fn publish_states(
+    client: &AsyncClient,
+    cfg: &MqttConfig,
+    snap: &StateSnapshot,
+    cache: &mut HashMap<String, String>,
+    force: bool,
+) {
     let tp = &cfg.topic_prefix;
     for (key, rt) in [("left", &snap.left), ("right", &snap.right)] {
         let mode = if rt.is_on { "heat_cool" } else { "off" };
-        let _ = client.publish(format!("{tp}/{key}/mode"), QoS::AtMostOnce, false, mode).await;
-        let _ = client
-            .publish(
-                format!("{tp}/{key}/target_temp"),
-                QoS::AtMostOnce,
-                false,
-                format!("{:.1}", rt.target_temp_f),
+        publish_if_changed(client, cache, format!("{tp}/{key}/mode"), mode.into(), force).await;
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/{key}/target_temp"),
+            format!("{:.1}", rt.target_temp_f),
+            force,
+        )
+        .await;
+        if let Some(curr) = rt.current_temp_f {
+            publish_if_changed(
+                client,
+                cache,
+                format!("{tp}/{key}/current_temp"),
+                format!("{curr:.1}"),
+                force,
             )
             .await;
-        if let Some(curr) = rt.current_temp_f {
-            let _ = client
-                .publish(
-                    format!("{tp}/{key}/current_temp"),
-                    QoS::AtMostOnce,
-                    false,
-                    format!("{curr:.1}"),
-                )
-                .await;
         }
         let pres = if rt.present { "ON" } else { "OFF" };
-        let _ = client
-            .publish(format!("{tp}/{key}/presence"), QoS::AtMostOnce, false, pres)
-            .await;
+        publish_if_changed(client, cache, format!("{tp}/{key}/presence"), pres.into(), force).await;
         let hr = if rt.present {
-            rt.heart_rate_bpm.map(|b| format!("{b:.0}")).unwrap_or_default()
+            rt.heart_rate_bpm
+                .map(|b| format!("{b:.0}"))
+                .unwrap_or_else(|| "null".into())
         } else {
-            String::new()
+            "null".into()
         };
-        let _ = client
-            .publish(format!("{tp}/{key}/heart_rate"), QoS::AtMostOnce, false, hr)
-            .await;
+        publish_if_changed(client, cache, format!("{tp}/{key}/heart_rate"), hr, force).await;
+        let hrv = if rt.present {
+            rt.hrv_rmssd_ms
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "null".into())
+        } else {
+            "null".into()
+        };
+        publish_if_changed(client, cache, format!("{tp}/{key}/hrv_ms"), hrv, force).await;
     }
 
     if let Some(wt) = snap.hardware.water_tank_present {
-        let _ = client
-            .publish(
-                format!("{tp}/water_tank"),
-                QoS::AtMostOnce,
-                false,
-                if wt { "ON" } else { "OFF" },
-            )
-            .await;
-    }
-    let _ = client
-        .publish(
-            format!("{tp}/priming"),
-            QoS::AtMostOnce,
-            false,
-            if snap.hardware.priming { "ON" } else { "OFF" },
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/water_tank"),
+            if wt { "ON" } else { "OFF" }.into(),
+            force,
         )
         .await;
+    }
+    publish_if_changed(
+        client,
+        cache,
+        format!("{tp}/priming"),
+        if snap.hardware.priming { "ON" } else { "OFF" }.into(),
+        force,
+    )
+    .await;
     if let Some(hs) = snap.hardware.heatsink_c {
-        let _ = client
-            .publish(format!("{tp}/heatsink_c"), QoS::AtMostOnce, false, format!("{hs:.2}"))
-            .await;
+        publish_if_changed(client, cache, format!("{tp}/heatsink_c"), format!("{hs:.2}"), force).await;
     }
     if let Some(cond) = &snap.hardware.condensation {
-        let _ = client
-            .publish(
-                format!("{tp}/dew_point_c"),
-                QoS::AtMostOnce,
-                false,
-                format!("{:.2}", cond.dew_point_c),
-            )
-            .await;
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/dew_point_c"),
+            format!("{:.2}", cond.dew_point_c),
+            force,
+        )
+        .await;
     }
     if let Some(cw) = &snap.hardware.capwater {
-        let _ = client
-            .publish(
-                format!("{tp}/capwater_raw"),
-                QoS::AtMostOnce,
-                false,
-                format!("{:.4}", cw.raw),
-            )
-            .await;
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/capwater_raw"),
+            format!("{:.4}", cw.raw),
+            force,
+        )
+        .await;
     }
     if let Some(rpm) = snap.hardware.top_fan_rpm {
-        let _ = client
-            .publish(format!("{tp}/top_fan_rpm"), QoS::AtMostOnce, false, rpm.to_string())
-            .await;
+        publish_if_changed(client, cache, format!("{tp}/top_fan_rpm"), rpm.to_string(), force).await;
+    }
+    if let Some(rpm) = snap.hardware.bottom_fan_rpm {
+        publish_if_changed(client, cache, format!("{tp}/bottom_fan_rpm"), rpm.to_string(), force).await;
     }
     if let Some(amb) = &snap.hardware.ambient {
-        let _ = client
-            .publish(
-                format!("{tp}/ambient_f"),
-                QoS::AtMostOnce,
-                false,
-                format!("{:.1}", amb.temp_f),
-            )
-            .await;
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/ambient_f"),
+            format!("{:.1}", amb.temp_f),
+            force,
+        )
+        .await;
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/ambient_humidity"),
+            format!("{:.1}", amb.humidity_pct),
+            force,
+        )
+        .await;
     }
     let led_payload = json!({
         "state": if snap.hardware.led_enabled { "ON" } else { "OFF" },
@@ -450,12 +553,5 @@ async fn publish_states(client: &AsyncClient, cfg: &MqttConfig, snap: &StateSnap
             "b": snap.hardware.led_rgb[2],
         }
     });
-    let _ = client
-        .publish(
-            format!("{tp}/led/state"),
-            QoS::AtMostOnce,
-            false,
-            led_payload.to_string(),
-        )
-        .await;
+    publish_if_changed(client, cache, format!("{tp}/led/state"), led_payload.to_string(), force).await;
 }
