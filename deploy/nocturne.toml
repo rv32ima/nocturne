@@ -26,17 +26,17 @@ time = "14:00"
 
 [mqtt]
 enabled = false
-host = "192.168.1.67"
+host = "127.0.0.1"
 port = 1883
 discovery_prefix = "homeassistant"
 topic_prefix = "nocturne/pod4"
 device_id = "nocturne_pod4"
 device_name = "Eight Sleep Pod 4"
-# username = "mqtt"
+# username = "nocturne"
 # password_file = "/persistent/nocturne/mqtt.pass"
 
 [left]
-name = "Haven"
+name = "Left"
 away = false
 tap_feedback = true
 
@@ -123,7 +123,7 @@ points = [
 alarm = { enabled = true, time = "07:30", intensity = 100, pattern = "double", duration_secs = 60, temp_f = 82 }
 
 [right]
-name = "Ellie"
+name = "Right"
 away = false
 tap_feedback = true
 

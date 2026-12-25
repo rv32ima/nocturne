@@ -578,7 +578,7 @@ impl Default for Config {
             prime: PrimeConfig::default(),
             mqtt: MqttConfig::default(),
             left: SideConfig {
-                name: "Haven".into(),
+                name: "Left".into(),
                 away: false,
                 tap_feedback: true,
                 taps: TapBindings::default(),
@@ -586,7 +586,7 @@ impl Default for Config {
                 overrides: SideOverride::default(),
             },
             right: SideConfig {
-                name: "Ellie".into(),
+                name: "Right".into(),
                 away: false,
                 tap_feedback: true,
                 taps: TapBindings::default(),
@@ -663,8 +663,8 @@ mod tests {
         let cfg = Config::default();
         let encoded = toml::to_string_pretty(&cfg).unwrap();
         let decoded: Config = toml::from_str(&encoded).unwrap();
-        assert_eq!(decoded.left.name, "Haven");
-        assert_eq!(decoded.right.name, "Ellie");
+        assert_eq!(decoded.left.name, "Left");
+        assert_eq!(decoded.right.name, "Right");
         assert_eq!(decoded.left.schedules.len(), 7);
     }
 
