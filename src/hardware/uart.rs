@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serialport::SerialPort;
+use serialport::{ClearBuffer, SerialPort};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time;
@@ -265,8 +265,10 @@ async fn run_sensor_loop(
 ) {
     let mut backoff = Duration::from_secs(2);
     loop {
-        // 1. Open at bootloader baud (38400) first; never close/reopen when switching to fw_baud.
-        let opened = tokio_serial::new(&port_path, BOOTLOADER_BAUD)
+        // 1. Open at FIRMWARE baud (921600) FIRST and listen PASSIVELY before sending a single byte!
+        // Sending 38400-baud bytes or redundant init commands into a live Pod 4/5 G0 Sensor MCU
+        // can wedge it until power-cycled.
+        let opened = tokio_serial::new(&port_path, fw_baud)
             .timeout(Duration::from_millis(500))
             .open_native_async();
         let mut port = match opened {
@@ -283,96 +285,154 @@ async fn run_sensor_loop(
         let started = Instant::now();
         let mut decoder = FrameDecoder::new();
         let mut read_buf = [0u8; 2048];
-        let mut bootloader_answered = false;
-
-        // Bootloader probe at 38400 (3 pings, 400ms each).
-        for _ in 0..3 {
-            let _ = port.write_all(&sensor::ping()).await;
-            if let Ok(Ok(n)) = time::timeout(Duration::from_millis(400), port.read(&mut read_buf)).await {
-                if n > 0 {
-                    decoder.push(&read_buf[..n]);
-                    while let Some(payload) = decoder.next_payload() {
-                        if matches!(
-                            sensor::parse_packet(&payload),
-                            Some(SensorPacket::Pong(McuMode::Bootloader))
-                        ) {
-                            bootloader_answered = true;
-                        }
-                    }
-                }
-            }
-            if bootloader_answered {
-                break;
-            }
-        }
-
-        if bootloader_answered {
-            tracing::info!("Sensor MCU answered in bootloader @ 38400; sending JumpToFirmware");
-            for _ in 0..3 {
-                let _ = port.write_all(&sensor::jump_to_firmware()).await;
-                let mut jumped = false;
-                if let Ok(Ok(n)) = time::timeout(Duration::from_millis(500), port.read(&mut read_buf)).await {
-                    if n > 0 {
-                        decoder.push(&read_buf[..n]);
-                        while let Some(payload) = decoder.next_payload() {
-                            if matches!(sensor::parse_packet(&payload), Some(SensorPacket::JumpAck)) {
-                                jumped = true;
-                            }
-                        }
-                    }
-                }
-                if jumped {
-                    break;
-                }
-            }
-        }
-
-        // Switch SAME open fd to firmware baud (921600 on Pod 4) without closing/reopening!
-        if let Err(e) = port.set_baud_rate(fw_baud) {
-            tracing::warn!(error = %e, fw_baud, "Sensor UART set_baud_rate failed");
-            time::sleep(backoff).await;
-            continue;
-        }
-        tracing::info!(port = %port_path, baud = fw_baud, "Sensor UART switched to firmware baud");
-
-        // Stream-alive gate: briefly listen before sending piezo init commands so we never
-        // re-configure an already-streaming MCU (which can wedge it until a wall power cycle).
         let vib_armed = Arc::new(AtomicBool::new(false));
         let piezo_gain_ok = Arc::new(AtomicBool::new(false));
         let piezo_enabled = Arc::new(AtomicBool::new(false));
         let piezo_freq_ok = Arc::new(AtomicBool::new(false));
-        let mut last_rx = Instant::now();
         let mut link_up = false;
+        let mut stream_already_live = false;
+        let mut last_rx = Instant::now();
+        let mut last_piezo: Option<Instant> = None;
 
-        let listen_deadline = Instant::now() + Duration::from_millis(600);
-        let _ = port.write_all(&sensor::ping()).await;
-        while Instant::now() < listen_deadline {
-            let rem = listen_deadline.saturating_duration_since(Instant::now());
+        // Passive listen at firmware baud for 600ms (zero TX!).
+        let passive_deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < passive_deadline {
+            let rem = passive_deadline.saturating_duration_since(Instant::now());
             match time::timeout(rem, port.read(&mut read_buf)).await {
                 Ok(Ok(n)) if n > 0 => {
                     decoder.push(&read_buf[..n]);
                     while let Some(payload) = decoder.next_payload() {
                         last_rx = Instant::now();
-                        if !link_up {
-                            link_up = true;
-                            let _ = evt_tx.send(HardwareEvent::SensorLink(true)).await;
-                        }
+                        link_up = true;
                         if matches!(sensor::parse_packet(&payload), Some(SensorPacket::Piezo(_))) {
-                            tracing::info!("Sensor: live piezo stream already flowing (skipping init)");
-                            vib_armed.store(true, Ordering::SeqCst);
-                            piezo_gain_ok.store(true, Ordering::SeqCst);
-                            piezo_enabled.store(true, Ordering::SeqCst);
-                            piezo_freq_ok.store(true, Ordering::SeqCst);
+                            last_piezo = Some(Instant::now());
+                            if !stream_already_live {
+                                stream_already_live = true;
+                                tracing::info!(port = %port_path, baud = fw_baud, "Sensor: live piezo stream detected passively (skipping init & bootloader probe)");
+                                vib_armed.store(true, Ordering::SeqCst);
+                                piezo_gain_ok.store(true, Ordering::SeqCst);
+                                piezo_enabled.store(true, Ordering::SeqCst);
+                                piezo_freq_ok.store(true, Ordering::SeqCst);
+                            }
                         }
+                    }
+                    if stream_already_live {
+                        break;
                     }
                 }
                 _ => break,
             }
         }
 
+        // 2. If completely silent at firmware baud, probe firmware baud with a ping,
+        // and only if still silent switch in-place to 38400 bootloader handshake.
+        if !link_up {
+            let _ = port.write_all(&sensor::ping()).await;
+            let _ = port.flush().await;
+            let fw_deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < fw_deadline {
+                let rem = fw_deadline.saturating_duration_since(Instant::now());
+                match time::timeout(rem, port.read(&mut read_buf)).await {
+                    Ok(Ok(n)) if n > 0 => {
+                        decoder.push(&read_buf[..n]);
+                        if decoder.next_payload().is_some() {
+                            last_rx = Instant::now();
+                            link_up = true;
+                            tracing::info!(port = %port_path, baud = fw_baud, "Sensor: MCU answered ping at firmware baud");
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        if !link_up {
+            // Drop in-place to 38400 bootloader baud without closing/reopening fd.
+            if port.set_baud_rate(BOOTLOADER_BAUD).is_ok() {
+                let _ = port.clear(ClearBuffer::All);
+                decoder = FrameDecoder::new();
+                let mut bootloader_answered = false;
+                for _ in 0..3 {
+                    let _ = port.write_all(&sensor::ping()).await;
+                    let _ = port.flush().await;
+                    let bl_deadline = Instant::now() + Duration::from_millis(450);
+                    while Instant::now() < bl_deadline {
+                        let rem = bl_deadline.saturating_duration_since(Instant::now());
+                        match time::timeout(rem, port.read(&mut read_buf)).await {
+                            Ok(Ok(n)) if n > 0 => {
+                                decoder.push(&read_buf[..n]);
+                                while let Some(payload) = decoder.next_payload() {
+                                    if matches!(
+                                        sensor::parse_packet(&payload),
+                                        Some(SensorPacket::Pong(_))
+                                    ) {
+                                        bootloader_answered = true;
+                                    }
+                                }
+                                if bootloader_answered {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if bootloader_answered {
+                        break;
+                    }
+                }
+
+                if bootloader_answered {
+                    tracing::info!("Sensor MCU answered in bootloader @ 38400; sending JumpToFirmware");
+                    for _ in 0..3 {
+                        let _ = port.write_all(&sensor::jump_to_firmware()).await;
+                        let _ = port.flush().await;
+                        let mut jumped = false;
+                        let j_deadline = Instant::now() + Duration::from_millis(700);
+                        while Instant::now() < j_deadline {
+                            let rem = j_deadline.saturating_duration_since(Instant::now());
+                            match time::timeout(rem, port.read(&mut read_buf)).await {
+                                Ok(Ok(n)) if n > 0 => {
+                                    decoder.push(&read_buf[..n]);
+                                    while let Some(payload) = decoder.next_payload() {
+                                        if matches!(
+                                            sensor::parse_packet(&payload),
+                                            Some(SensorPacket::JumpAck)
+                                        ) {
+                                            jumped = true;
+                                        }
+                                    }
+                                    if jumped {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        if jumped {
+                            break;
+                        }
+                    }
+                }
+
+                // Switch SAME open fd back to firmware baud and flush stale bootloader bytes.
+                if let Err(e) = port.set_baud_rate(fw_baud) {
+                    tracing::warn!(error = %e, fw_baud, "Sensor UART set_baud_rate failed");
+                    time::sleep(backoff).await;
+                    continue;
+                }
+                let _ = port.clear(ClearBuffer::All);
+                decoder = FrameDecoder::new();
+                tracing::info!(port = %port_path, baud = fw_baud, bootloader_answered, "Sensor UART ready at firmware baud");
+            }
+        }
+
+        if link_up {
+            let _ = evt_tx.send(HardwareEvent::SensorLink(true)).await;
+        }
+
         let mut init_tick = time::interval(Duration::from_millis(800));
         let mut keepalive_tick = time::interval(Duration::from_secs(15));
-        let mut last_piezo: Option<Instant> = None;
 
         loop {
             tokio::select! {
@@ -443,7 +503,11 @@ async fn run_sensor_loop(
                     }
                 }
                 _ = init_tick.tick() => {
-                    // Paced, ACK-driven sensor initialization (one command per 800ms tick).
+                    // Only send paced init commands once MCU is actually responsive (link_up)
+                    // and NOT already streaming piezo frames.
+                    if !link_up {
+                        continue;
+                    }
                     let next_cmd = if !vib_armed.load(Ordering::SeqCst) {
                         Some(sensor::enable_vibration())
                     } else if !piezo_gain_ok.load(Ordering::SeqCst) {
@@ -490,10 +554,14 @@ async fn run_sensor_loop(
                     }
                 }
                 _ = keepalive_tick.tick() => {
-                    let _ = port.write_all(&sensor::ping()).await;
+                    // Never inject 0x01 pings into an actively streaming Sensor MCU!
+                    // Only ping if RX has gone quiet for >12 seconds.
+                    if last_rx.elapsed() > Duration::from_secs(12) {
+                        let _ = port.write_all(&sensor::ping()).await;
+                    }
                     if let Some(t) = last_piezo {
-                        if t.elapsed() > Duration::from_secs(30) {
-                            tracing::warn!("Sensor piezo stream stalled >30s, requesting recovery");
+                        if t.elapsed() > Duration::from_secs(30) && last_rx.elapsed() < Duration::from_secs(10) {
+                            tracing::warn!("Sensor piezo stream stalled while MCU still responsive; requesting recovery");
                             piezo_enabled.store(false, Ordering::SeqCst);
                             piezo_freq_ok.store(false, Ordering::SeqCst);
                             last_piezo = None;
