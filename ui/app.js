@@ -6,13 +6,13 @@ const MAX_F = 110;
 const ARC_START_DEG = 140;
 const ARC_SWEEP_DEG = 260;
 
-// Schedule curve SVG geometry (shared by renderer + drag handler)
-const CURVE_W = 680;
-const CURVE_H = 212;
-const CURVE_PAD_L = 46;
-const CURVE_PAD_R = 26;
-const CURVE_PAD_T = 40; // Dedicated top lane for alarm badge
-const CURVE_PAD_B = 28;
+// Schedule curve SVG geometry (responsive viewBox so mobile labels stay crisp & readable)
+function curveMetrics() {
+  const compact = window.innerWidth <= 760;
+  return compact
+    ? { w: 420, h: 210, padL: 38, padR: 20, padT: 40, padB: 28, compact: true }
+    : { w: 680, h: 212, padL: 46, padR: 26, padT: 40, padB: 28, compact: false };
+}
 
 let state = null;
 let activeView = "bedside";
@@ -107,7 +107,7 @@ async function api(path, method = "POST", body = undefined) {
 function hhmmToNightMin(hhmm) {
   const [h, m] = (hhmm || "22:00").split(":").map(Number);
   const mins = h * 60 + m;
-  return mins >= 12 * 60 ? mins - 20 * 60 : mins + 4 * 60;
+  return mins > 12 * 60 ? mins - 20 * 60 : mins + 4 * 60;
 }
 
 function nightMinToHhmm(nightMin) {
@@ -444,17 +444,17 @@ function renderScheduleView() {
   };
 }
 
-function curveMapX(hhmm) {
-  return CURVE_PAD_L + (Math.max(0, Math.min(960, hhmmToNightMin(hhmm))) / 960) * (CURVE_W - CURVE_PAD_L - CURVE_PAD_R);
+function curveMapX(hhmm, m) {
+  return m.padL + (Math.max(0, Math.min(960, hhmmToNightMin(hhmm))) / 960) * (m.w - m.padL - m.padR);
 }
 
-function curveMapY(f) {
-  return (CURVE_H - CURVE_PAD_B) - ((Math.max(MIN_F, Math.min(MAX_F, f)) - MIN_F) / (MAX_F - MIN_F)) * (CURVE_H - CURVE_PAD_T - CURVE_PAD_B);
+function curveMapY(f, m) {
+  return (m.h - m.padB) - ((Math.max(MIN_F, Math.min(MAX_F, f)) - MIN_F) / (MAX_F - MIN_F)) * (m.h - m.padT - m.padB);
 }
 
-function curveUnmap(svgX, svgY) {
-  const fracX = Math.max(0, Math.min(1, (svgX - CURVE_PAD_L) / (CURVE_W - CURVE_PAD_L - CURVE_PAD_R)));
-  const fracY = Math.max(0, Math.min(1, ((CURVE_H - CURVE_PAD_B) - svgY) / (CURVE_H - CURVE_PAD_T - CURVE_PAD_B)));
+function curveUnmap(svgX, svgY, m) {
+  const fracX = Math.max(0, Math.min(1, (svgX - m.padL) / (m.w - m.padL - m.padR)));
+  const fracY = Math.max(0, Math.min(1, ((m.h - m.padB) - svgY) / (m.h - m.padT - m.padB)));
   return {
     time: nightMinToHhmm(fracX * 960),
     temp_f: Math.round(MIN_F + fracY * (MAX_F - MIN_F)),
@@ -463,70 +463,75 @@ function curveUnmap(svgX, svgY) {
 
 function renderScheduleCurveSvg(sched) {
   const svg = document.getElementById("sched-curve-svg");
+  const m = curveMetrics();
+  svg.setAttribute("viewBox", `0 0 ${m.w} ${m.h}`);
   const pts = buildOvernightPoints(sched);
+
+  const axisFont = m.compact ? 11.5 : 11;
+  const nodeFont = m.compact ? 12.5 : 11.5;
 
   const gridTemps = [60, 75, 90, 105];
   const hGrid = gridTemps.map((f) => {
-    const y = curveMapY(f).toFixed(1);
+    const y = curveMapY(f, m).toFixed(1);
     return `
-      <line x1="${CURVE_PAD_L}" y1="${y}" x2="${CURVE_W - CURVE_PAD_R}" y2="${y}" stroke="rgba(255,255,255,0.055)"/>
-      <text x="${CURVE_PAD_L - 10}" y="${(Number(y) + 4).toFixed(1)}" text-anchor="end" fill="#5c6573" font-size="11">${fmtTemp(f)}</text>
+      <line x1="${m.padL}" y1="${y}" x2="${m.w - m.padR}" y2="${y}" stroke="rgba(255,255,255,0.055)"/>
+      <text x="${m.padL - 8}" y="${(Number(y) + 4).toFixed(1)}" text-anchor="end" fill="#5c6573" font-size="${axisFont}">${fmtTemp(f)}</text>
     `;
   }).join("");
 
-  const gridTimes = [
-    ["20:00", "8 PM"], ["22:00", "10 PM"], ["00:00", "12 AM"], ["02:00", "2 AM"],
-    ["04:00", "4 AM"], ["06:00", "6 AM"], ["08:00", "8 AM"], ["10:00", "10 AM"], ["12:00", "12 PM"],
-  ];
+  const gridTimes = m.compact
+    ? [["20:00", "8 PM"], ["00:00", "12 AM"], ["04:00", "4 AM"], ["08:00", "8 AM"], ["12:00", "12 PM"]]
+    : [
+        ["20:00", "8 PM"], ["22:00", "10 PM"], ["00:00", "12 AM"], ["02:00", "2 AM"],
+        ["04:00", "4 AM"], ["06:00", "6 AM"], ["08:00", "8 AM"], ["10:00", "10 AM"], ["12:00", "12 PM"],
+      ];
   const vGrid = gridTimes.map(([t, lbl]) => {
-    const x = curveMapX(t).toFixed(1);
+    const x = curveMapX(t, m).toFixed(1);
     return `
-      <line x1="${x}" y1="${CURVE_PAD_T}" x2="${x}" y2="${CURVE_H - CURVE_PAD_B}" stroke="rgba(255,255,255,0.035)"/>
-      <text x="${x}" y="${CURVE_H - 8}" text-anchor="middle" fill="#5c6573" font-size="10.5">${lbl}</text>
+      <line x1="${x}" y1="${m.padT}" x2="${x}" y2="${m.h - m.padB}" stroke="rgba(255,255,255,0.035)"/>
+      <text x="${x}" y="${m.h - 8}" text-anchor="middle" fill="#5c6573" font-size="${axisFont}">${lbl}</text>
     `;
   }).join("");
 
-  // Smooth step path with gentle 8px vertical transitions so it feels organic yet accurate
+  // Smooth step path with gentle transitions
   let lineD = "";
   let fillD = "";
   pts.forEach((p, i) => {
-    const x = curveMapX(p.time);
-    const y = curveMapY(p.temp_f);
+    const x = curveMapX(p.time, m);
+    const y = curveMapY(p.temp_f, m);
     if (i === 0) {
       lineD += `M ${x.toFixed(1)} ${y.toFixed(1)}`;
-      fillD += `M ${x.toFixed(1)} ${(CURVE_H - CURVE_PAD_B).toFixed(1)} L ${x.toFixed(1)} ${y.toFixed(1)}`;
+      fillD += `M ${x.toFixed(1)} ${(m.h - m.padB).toFixed(1)} L ${x.toFixed(1)} ${y.toFixed(1)}`;
     } else {
-      const px = curveMapX(pts[i - 1].time);
-      const py = curveMapY(pts[i - 1].temp_f);
+      const px = curveMapX(pts[i - 1].time, m);
+      const py = curveMapY(pts[i - 1].temp_f, m);
       const span = Math.max(0, x - px);
       const bend = Math.min(18, span * 0.25);
       lineD += ` L ${(x - bend).toFixed(1)} ${py.toFixed(1)} C ${(x - bend * 0.3).toFixed(1)} ${py.toFixed(1)}, ${(x - bend * 0.2).toFixed(1)} ${y.toFixed(1)}, ${x.toFixed(1)} ${y.toFixed(1)}`;
       fillD += ` L ${(x - bend).toFixed(1)} ${py.toFixed(1)} C ${(x - bend * 0.3).toFixed(1)} ${py.toFixed(1)}, ${(x - bend * 0.2).toFixed(1)} ${y.toFixed(1)}, ${x.toFixed(1)} ${y.toFixed(1)}`;
     }
     if (i === pts.length - 1) {
-      fillD += ` L ${x.toFixed(1)} ${(CURVE_H - CURVE_PAD_B).toFixed(1)} Z`;
+      fillD += ` L ${x.toFixed(1)} ${(m.h - m.padB).toFixed(1)} Z`;
     }
   });
 
-  // Dedicated top alarm lane (y = 14) so it NEVER collides with high-temp node labels
+  // Dedicated top alarm lane
   const alarmEl = sched.alarm?.enabled ? (() => {
-    const ax = curveMapX(sched.alarm.time);
-    const pillW = 92;
-    const pillX = Math.max(CURVE_PAD_L, Math.min(CURVE_W - CURVE_PAD_R - pillW, ax - pillW / 2));
+    const ax = curveMapX(sched.alarm.time, m);
+    const pillW = m.compact ? 94 : 92;
+    const pillX = Math.max(m.padL, Math.min(m.w - m.padR - pillW, ax - pillW / 2));
     return `
-      <line x1="${ax.toFixed(1)}" y1="28" x2="${ax.toFixed(1)}" y2="${CURVE_H - CURVE_PAD_B}" stroke="rgba(234,182,93,0.55)" stroke-dasharray="3 4" stroke-width="1.25"/>
+      <line x1="${ax.toFixed(1)}" y1="28" x2="${ax.toFixed(1)}" y2="${m.h - m.padB}" stroke="rgba(234,182,93,0.55)" stroke-dasharray="3 4" stroke-width="1.25"/>
       <rect x="${pillX.toFixed(1)}" y="5" width="${pillW}" height="21" rx="10.5" fill="rgba(234,182,93,0.16)" stroke="rgba(234,182,93,0.45)" stroke-width="1"/>
-      <text x="${(pillX + pillW / 2).toFixed(1)}" y="19" text-anchor="middle" fill="#f3cd85" font-size="11" font-weight="500">Alarm ${sched.alarm.time}</text>
+      <text x="${(pillX + pillW / 2).toFixed(1)}" y="19" text-anchor="middle" fill="#f3cd85" font-size="${axisFont}" font-weight="500">Alarm ${sched.alarm.time}</text>
     `;
   })() : "";
 
   // Interactive draggable nodes with collision-safe placement + background halo
   const nodes = pts.map((p) => {
-    const x = curveMapX(p.time);
-    const y = curveMapY(p.temp_f);
+    const x = curveMapX(p.time, m);
+    const y = curveMapY(p.temp_f, m);
     const col = p.kind === "off" ? "#6e7785" : thermalColors(p.temp_f).stroke;
-    // Near the top rail (>= 98°F), place label to the left of the node in open space
-    // so it sits clear of both the top alarm badge AND the rising curve / dashed alarm line.
     let labelX = x;
     let labelY = y - 13;
     let anchor = "middle";
@@ -541,9 +546,9 @@ function renderScheduleCurveSvg(sched) {
       : `data-node-kind="${p.kind}"`;
     return `
       <g class="curve-node" ${dataAttrs}>
-        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="16" fill="transparent"/>
+        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="18" fill="transparent"/>
         <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="6" fill="#050608" stroke="${col}" stroke-width="2.6"/>
-        <text class="svg-label-halo" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" fill="${p.kind === "off" ? "#7e8796" : "#e4e9f0"}" font-size="11.5" font-weight="500">${labelText}</text>
+        <text class="svg-label-halo" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" fill="${p.kind === "off" ? "#7e8796" : "#e4e9f0"}" font-size="${nodeFont}" font-weight="500">${labelText}</text>
       </g>
     `;
   }).join("");
@@ -574,10 +579,12 @@ function renderScheduleCurveSvg(sched) {
 
 function attachCurveDrag(svg) {
   const toSvgCoords = (e) => {
+    const m = curveMetrics();
     const rect = svg.getBoundingClientRect();
     return {
-      x: ((e.clientX - rect.left) / rect.width) * CURVE_W,
-      y: ((e.clientY - rect.top) / rect.height) * CURVE_H,
+      m,
+      x: ((e.clientX - rect.left) / rect.width) * m.w,
+      y: ((e.clientY - rect.top) / rect.height) * m.h,
     };
   };
 
@@ -593,8 +600,8 @@ function attachCurveDrag(svg) {
 
   svg.onpointermove = (e) => {
     if (!draggingNode || !schedDraft) return;
-    const { x, y } = toSvgCoords(e);
-    const { time, temp_f } = curveUnmap(x, y);
+    const { m, x, y } = toSvgCoords(e);
+    const { time, temp_f } = curveUnmap(x, y, m);
     if (draggingNode.kind === "on") {
       schedDraft.power_on = time;
       schedDraft.on_temp_f = temp_f;
@@ -621,6 +628,12 @@ function attachCurveDrag(svg) {
     renderScheduleView();
   };
 }
+
+window.addEventListener("resize", () => {
+  if (activeView === "schedules" && schedDraft) {
+    renderScheduleCurveSvg(schedDraft);
+  }
+});
 
 function renderHardwareView() {
   if (!state) return;
