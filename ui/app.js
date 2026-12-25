@@ -702,11 +702,21 @@ function renderHardwareView() {
   if (cw && cw.empty != null && cw.full != null && cw.empty !== cw.full) {
     cwPct = Math.max(0, Math.min(100, ((cw.empty - cw.raw) / (cw.empty - cw.full)) * 100));
   }
+  let cwAge = "";
+  if (cw && cw.updated_at) {
+    const mins = Math.max(0, Math.floor((Date.now() - Date.parse(cw.updated_at)) / 60000));
+    cwAge = mins < 1 ? " · just now" : mins < 60 ? ` · ${mins}m ago` : ` · ${Math.floor(mins / 60)}h ago`;
+  }
+  const cwFallback = hw.water_tank_present === true
+    ? "Tank full · next sample ≤30m"
+    : hw.water_tank_present === false
+      ? "Tank low · next sample ≤30m"
+      : "Waiting for 30m MCU sample…";
   document.getElementById("panel-water").innerHTML = `
     <div class="panel-title"><span>Water & Priming</span><span class="panel-title-meta">${hw.priming ? "Priming…" : hw.water_tank_present === false ? "Low / removed" : "Ready"}</span></div>
     <div class="metric-box">
-      <div class="metric-label">Capacitive water sensor</div>
-      <div class="metric-val">${cw ? cw.raw.toFixed(4) : "Waiting for MCU sample…"}</div>
+      <div class="metric-label">Capacitive water sensor${cwAge}</div>
+      <div class="metric-val">${cw ? cw.raw.toFixed(4) : cwFallback}</div>
       ${cw ? `
         <div class="capwater-bar"><div class="capwater-marker" style="left:${cwPct.toFixed(1)}%"></div></div>
         <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--ink-dim);">

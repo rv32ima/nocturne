@@ -142,6 +142,16 @@ pub fn parse_frozen_text(line: &str) -> Option<FrozenTextEvent> {
         return Some(FrozenTextEvent::WaterTankPresent(true));
     }
 
+    // FW: pump[left] off @ 0% (0 rpm) [water]  /  [no water]  (emitted every 10s)
+    if s.starts_with("pump[") {
+        if s.ends_with("[water]") {
+            return Some(FrozenTextEvent::WaterTankPresent(true));
+        }
+        if s.ends_with("[no water]") {
+            return Some(FrozenTextEvent::WaterTankPresent(false));
+        }
+    }
+
     // [capwater] Raw: 0.794071, Capwater calibrated. Empty: 0.84, Full: 0.81
     // [capwater] Raw: 0.794071, Capwater not calibrated
     if let Some(rest) = s.strip_prefix("[capwater]") {
@@ -261,6 +271,14 @@ mod tests {
         );
         assert_eq!(
             parse_frozen_text("FW: water full -> empty"),
+            Some(FrozenTextEvent::WaterTankPresent(false))
+        );
+        assert_eq!(
+            parse_frozen_text("FW: pump[right] slow @ 52% (1984 rpm) [water]"),
+            Some(FrozenTextEvent::WaterTankPresent(true))
+        );
+        assert_eq!(
+            parse_frozen_text("FW: pump[left] off @ 0% (0 rpm) [no water]"),
             Some(FrozenTextEvent::WaterTankPresent(false))
         );
         assert_eq!(

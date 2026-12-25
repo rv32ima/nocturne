@@ -186,11 +186,37 @@ async fn main() {
                             g.hardware.heatsink_c = Some(t.heatsink_c);
                         }
                         HardwareEvent::WaterTankPresent(v) => {
-                            evt_state.inner.write().await.hardware.water_tank_present = Some(v);
-                            force_broadcast = true;
+                            let changed = {
+                                let mut g = evt_state.inner.write().await;
+                                let prev = g.hardware.water_tank_present;
+                                g.hardware.water_tank_present = Some(v);
+                                if prev != Some(v) {
+                                    Some(PersistedState {
+                                        presence_baseline: g.hardware.cap_baseline.clone(),
+                                        capwater: g.hardware.capwater.clone(),
+                                        water_tank_present: Some(v),
+                                    })
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(ps) = changed {
+                                ps.save_atomic(&state_path);
+                                force_broadcast = true;
+                            }
                         }
                         HardwareEvent::CapWater(cw) => {
-                            evt_state.inner.write().await.hardware.capwater = Some(cw.into());
+                            let snap: crate::state::CapWaterSnapshot = cw.into();
+                            let ps = {
+                                let mut g = evt_state.inner.write().await;
+                                g.hardware.capwater = Some(snap.clone());
+                                PersistedState {
+                                    presence_baseline: g.hardware.cap_baseline.clone(),
+                                    capwater: Some(snap),
+                                    water_tank_present: g.hardware.water_tank_present,
+                                }
+                            };
+                            ps.save_atomic(&state_path);
                             force_broadcast = true;
                         }
                         HardwareEvent::Condensation(c) => {
@@ -225,11 +251,16 @@ async fn main() {
                             };
                             if let Some(bl) = new_bl {
                                 tracing::info!(zones = ?bl.zones, "Presence calibration complete");
-                                PersistedState {
-                                    presence_baseline: Some(bl.clone()),
-                                }
-                                .save_atomic(&state_path);
-                                evt_state.inner.write().await.hardware.cap_baseline = Some(bl);
+                                let ps = {
+                                    let mut g = evt_state.inner.write().await;
+                                    g.hardware.cap_baseline = Some(bl.clone());
+                                    PersistedState {
+                                        presence_baseline: Some(bl),
+                                        capwater: g.hardware.capwater.clone(),
+                                        water_tank_present: g.hardware.water_tank_present,
+                                    }
+                                };
+                                ps.save_atomic(&state_path);
                                 force_broadcast = true;
                             }
                             let mut g = evt_state.inner.write().await;

@@ -15,7 +15,12 @@ use crate::protocol::sensor::AmbientReading;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedState {
+    #[serde(default)]
     pub presence_baseline: Option<PresenceBaseline>,
+    #[serde(default)]
+    pub capwater: Option<CapWaterSnapshot>,
+    #[serde(default)]
+    pub water_tank_present: Option<bool>,
 }
 
 impl PersistedState {
@@ -78,6 +83,8 @@ pub struct CapWaterSnapshot {
     pub calibrated: bool,
     pub empty: Option<f32>,
     pub full: Option<f32>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 impl From<CapWaterReading> for CapWaterSnapshot {
@@ -87,6 +94,7 @@ impl From<CapWaterReading> for CapWaterSnapshot {
             calibrated: v.calibrated,
             empty: v.empty,
             full: v.full,
+            updated_at: Some(Utc::now()),
         }
     }
 }
@@ -224,6 +232,8 @@ impl AppState {
     ) -> Self {
         let mut hardware = HardwareTelemetry::default();
         hardware.cap_baseline = persisted.presence_baseline;
+        hardware.capwater = persisted.capwater;
+        hardware.water_tank_present = persisted.water_tank_present;
         hardware.led_rgb = config.led.color;
         hardware.led_brightness = config.led.brightness;
         hardware.led_enabled = matches!(config.led.mode, LedMode::Manual | LedMode::Status);
