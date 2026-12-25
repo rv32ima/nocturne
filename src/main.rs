@@ -290,6 +290,9 @@ async fn main() {
                         }
                         HardwareEvent::Piezo(batch) => {
                             let ts = if batch.tag == 0x35 { Some(batch.timestamp_ms) } else { None };
+                            if batch.tag == 0x35 {
+                                presence.update_piezo(&batch.left, &batch.right, batch.nominal_freq_hz);
+                            }
                             if batch.nominal_freq_hz > 0 {
                                 let fs = f64::from(batch.nominal_freq_hz);
                                 hr_left.set_nominal_fs(fs);

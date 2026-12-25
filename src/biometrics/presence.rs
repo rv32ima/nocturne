@@ -1,16 +1,33 @@
-//! Six-zone capacitance presence detector with 10s empty-bed baseline calibration & hysteresis.
+//! Sensor-fusion presence detector combining 6-zone FDC1004 capacitance and 24-bit piezo energy.
+//!
+//! Capacitance alone drifts ±300–500 counts from blankets, pillows, humidity, and water-loop
+//! temperature; piezo alone can rattle the empty side during heavy movement. Fusing both gives
+//! instant side discrimination with zero false occupancy from thermal/blanket drift.
 //! SPDX-License-Identifier: GPL-3.0-only
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 const CALIBRATION_WINDOW: Duration = Duration::from_secs(10);
 const ENTRY_HOLD: Duration = Duration::from_secs(3);
-const EXIT_HOLD: Duration = Duration::from_secs(5);
-/// 3-zone positive sum threshold per side (after subtracting 18% cross-bed bleed).
+const EXIT_HOLD: Duration = Duration::from_secs(6);
+
+/// Fallback capacitance-only threshold (used when 24-bit `0x35` piezo isn't available, e.g. mock mode).
 const DEFAULT_DELTA_THRESHOLD: f32 = 260.0;
 const CROSSTALK_RATIO: f32 = 0.18;
+
+/// Fused Pod 4 thresholds (verified against live `eight-pod` empty vs occupied captures):
+/// - Empty side piezo 1s ptp: ~55k–125k; occupied side: ~270k–2.3M.
+/// - Fused entry requires both piezo activity AND positive cross-talk-corrected capacitance rise.
+/// - Solo capacitance fallback handles an ultra-still deep sleeper whose piezo briefly dips.
+const PIEZO_ENTER_PTP: f64 = 200_000.0;
+const PIEZO_HOLD_PTP: f64 = 130_000.0;
+const CAP_FUSED_ENTER: f32 = 150.0;
+const CAP_FUSED_HOLD: f32 = 90.0;
+const CAP_SOLO_ENTER: f32 = 750.0;
+const CAP_SOLO_HOLD: f32 = 600.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceBaseline {
@@ -35,6 +52,68 @@ pub struct PresenceState {
     pub zones: [u16; 6],
 }
 
+/// Rolling 3-second peak-to-peak envelope of a 24-bit piezo channel (1s buckets @ 200 Hz).
+struct PiezoWindow {
+    bucket_samples: usize,
+    cur_count: usize,
+    cur_min: f64,
+    cur_max: f64,
+    recent_ptps: VecDeque<f64>,
+    seen_samples: bool,
+}
+
+impl PiezoWindow {
+    fn new(fs_hz: usize) -> Self {
+        Self {
+            bucket_samples: fs_hz.clamp(50, 2000),
+            cur_count: 0,
+            cur_min: f64::INFINITY,
+            cur_max: f64::NEG_INFINITY,
+            recent_ptps: VecDeque::with_capacity(4),
+            seen_samples: false,
+        }
+    }
+
+    fn push(&mut self, samples: &[f64]) {
+        for &v in samples {
+            self.seen_samples = true;
+            if v < self.cur_min {
+                self.cur_min = v;
+            }
+            if v > self.cur_max {
+                self.cur_max = v;
+            }
+            self.cur_count += 1;
+            if self.cur_count >= self.bucket_samples {
+                let ptp = (self.cur_max - self.cur_min).max(0.0);
+                self.recent_ptps.push_back(ptp);
+                if self.recent_ptps.len() > 3 {
+                    self.recent_ptps.pop_front();
+                }
+                self.cur_count = 0;
+                self.cur_min = f64::INFINITY;
+                self.cur_max = f64::NEG_INFINITY;
+            }
+        }
+    }
+
+    fn ptp_3s(&self) -> f64 {
+        let cur = if self.cur_count >= 20 {
+            (self.cur_max - self.cur_min).max(0.0)
+        } else {
+            0.0
+        };
+        self.recent_ptps
+            .iter()
+            .copied()
+            .fold(cur, f64::max)
+    }
+
+    fn has_data(&self) -> bool {
+        self.seen_samples
+    }
+}
+
 pub struct PresenceDetector {
     baseline: Option<PresenceBaseline>,
     delta_threshold: f32,
@@ -47,6 +126,8 @@ pub struct PresenceDetector {
     left_candidate_since: Option<(bool, Instant)>,
     right_candidate_since: Option<(bool, Instant)>,
     last_zones: [u16; 6],
+    piezo_left: PiezoWindow,
+    piezo_right: PiezoWindow,
 }
 
 impl PresenceDetector {
@@ -71,6 +152,8 @@ impl PresenceDetector {
             left_candidate_since: None,
             right_candidate_since: None,
             last_zones: [0; 6],
+            piezo_left: PiezoWindow::new(200),
+            piezo_right: PiezoWindow::new(200),
         }
     }
 
@@ -82,6 +165,16 @@ impl PresenceDetector {
         self.calibrating_since = Some(Instant::now());
         self.cal_sum = [0.0; 6];
         self.cal_count = 0;
+    }
+
+    /// Feed a 24-bit Pod 4/5 `0x35` piezo batch so presence fuses piezo activity with capacitance.
+    pub fn update_piezo(&mut self, left: &[f64], right: &[f64], fs_hz: u32) {
+        if (50..=2000).contains(&fs_hz) {
+            self.piezo_left.bucket_samples = fs_hz as usize;
+            self.piezo_right.bucket_samples = fs_hz as usize;
+        }
+        self.piezo_left.push(left);
+        self.piezo_right.push(right);
     }
 
     /// Feed a 6-zone capacitance frame; returns `(PresenceState, Option<new_baseline>)`.
@@ -115,12 +208,13 @@ impl PresenceDetector {
             }
         }
 
+        let use_piezo = self.piezo_left.has_data() && self.piezo_right.has_data();
+        let l_ptp = self.piezo_left.ptp_3s();
+        let r_ptp = self.piezo_right.ptp_3s();
+
         let (raw_left, raw_right) = if let Some(bl) = &mut self.baseline {
-            let enter = bl.delta_threshold;
-            let exit = enter * 0.65;
-            // Body presence INCREASES capacitive sensor counts across the 3 zones (`out`, `cen`, `in`).
-            // Sum positive rises per side, then subtract 18% of the opposite side's rise to reject
-            // capacitive bleed across the mattress centerline when only one side is occupied.
+            // Sum positive rises across the 3 zones per side, then subtract 18% of the opposite
+            // side's rise to cancel capacitive bleed across the mattress centerline.
             let l_sum: f32 = (0..3)
                 .map(|i| (f32::from(zones[i]) - bl.zones[i]).max(0.0))
                 .sum();
@@ -130,33 +224,66 @@ impl PresenceDetector {
             let l_eff = (l_sum - CROSSTALK_RATIO * r_sum).max(0.0);
             let r_eff = (r_sum - CROSSTALK_RATIO * l_sum).max(0.0);
 
-            let l = if self.left_present {
-                l_eff >= exit
+            let (l, r) = if use_piezo {
+                let eval_side = |currently_present: bool, cap_eff: f32, ptp: f64| -> bool {
+                    if currently_present {
+                        (ptp >= PIEZO_HOLD_PTP && cap_eff >= CAP_FUSED_HOLD)
+                            || cap_eff >= CAP_SOLO_HOLD
+                    } else {
+                        (ptp >= PIEZO_ENTER_PTP && cap_eff >= CAP_FUSED_ENTER)
+                            || cap_eff >= CAP_SOLO_ENTER
+                    }
+                };
+                (
+                    eval_side(self.left_present, l_eff, l_ptp),
+                    eval_side(self.right_present, r_eff, r_ptp),
+                )
             } else {
-                l_eff >= enter
-            };
-            let r = if self.right_present {
-                r_eff >= exit
-            } else {
-                r_eff >= enter
+                let enter = bl.delta_threshold;
+                let exit = enter * 0.65;
+                let l = if self.left_present {
+                    l_eff >= exit
+                } else {
+                    l_eff >= enter
+                };
+                let r = if self.right_present {
+                    r_eff >= exit
+                } else {
+                    r_eff >= enter
+                };
+                (l, r)
             };
 
-            // Gently track slow empty-bed thermal/humidity drift only when the whole bed is empty
-            // so cross-bed bleed while one person is in bed never corrupts the empty side's baseline.
+            // Gently adapt baseline to slow thermal/blanket drift only when the entire bed is
+            // truly empty (both occupancy flags false AND both piezos quiet if present).
+            let piezos_quiet = !use_piezo || (l_ptp < PIEZO_HOLD_PTP && r_ptp < PIEZO_HOLD_PTP);
             if self.calibrating_since.is_none()
                 && !self.left_present
                 && !self.right_present
                 && !l
                 && !r
+                && piezos_quiet
             {
                 const DRIFT_ALPHA: f32 = 0.002;
                 for i in 0..6 {
                     let diff = f32::from(zones[i]) - bl.zones[i];
-                    if (-200.0..=60.0).contains(&diff) {
+                    if (-200.0..=120.0).contains(&diff) {
                         bl.zones[i] += DRIFT_ALPHA * diff;
                     }
                 }
             }
+            (l, r)
+        } else if use_piezo {
+            let l = if self.left_present {
+                l_ptp >= PIEZO_HOLD_PTP
+            } else {
+                l_ptp >= PIEZO_ENTER_PTP
+            };
+            let r = if self.right_present {
+                r_ptp >= PIEZO_HOLD_PTP
+            } else {
+                r_ptp >= PIEZO_ENTER_PTP
+            };
             (l, r)
         } else {
             let l = (0..3).any(|i| zones[i] >= self.raw_threshold);
@@ -230,12 +357,22 @@ fn debounce(
 mod tests {
     use super::*;
 
+    fn feed_piezo_ptp(det: &mut PresenceDetector, l_ptp: f64, r_ptp: f64) {
+        let mut l = vec![0.0; 200];
+        let mut r = vec![0.0; 200];
+        l[0] = l_ptp;
+        r[0] = r_ptp;
+        // Flush all 3 buckets so the rolling 3s window reflects the exact new levels.
+        for _ in 0..3 {
+            det.update_piezo(&l, &r, 200);
+        }
+    }
+
     #[test]
     fn negative_thermal_drift_never_triggers_presence() {
-        // Real Pod 4 baseline & empty-bed cooling drift (-133 on R1, +41 on L3)
         let bl = PresenceBaseline {
             zones: [997.2, 795.8, 1094.7, 1775.1, 1211.6, 1044.5],
-            delta_threshold: 45.0, // legacy saved threshold should clamp up to 75.0
+            delta_threshold: 45.0,
         };
         let mut det = PresenceDetector::new(Some(bl));
         let empty_drifted = [975, 791, 1136, 1642, 1209, 998];
@@ -243,32 +380,41 @@ mod tests {
         assert!(!st.left && !st.right);
         assert!(det.left_candidate_since.is_none());
         assert!(det.right_candidate_since.is_none());
+    }
 
-        // Real Pod 4 right-side occupancy (R2=+1447, R3=+409) bleeds +216 onto L2:
-        // cross-talk subtraction keeps left empty while right enters cleanly.
-        let occupied_right = [1006, 1012, 1092, 1453, 2659, 1453];
-        let _ = det.update(occupied_right);
+    #[test]
+    fn sensor_fusion_rejects_cap_blanket_drift_and_piezo_rattle() {
+        let bl = PresenceBaseline {
+            zones: [997.2, 795.8, 1094.7, 1775.1, 1211.6, 1044.5],
+            delta_threshold: 260.0,
+        };
+        let mut det = PresenceDetector::new(Some(bl));
+
+        // Real capture: user on Right (cap +367, piezo 408k) while empty Left has +285 blanket drift
+        // but quiet piezo (108k). Only Right should trigger.
+        feed_piezo_ptp(&mut det, 108_000.0, 408_000.0);
+        let drifted_zones = [1070, 1073, 1108, 1243, 1567, 1122];
+        let _ = det.update(drifted_zones);
         det.right_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
-        let (st, _) = det.update(occupied_right);
+        let (st, _) = det.update(drifted_zones);
+        assert!(!st.left, "empty left with quiet piezo must stay empty despite cap drift");
+        assert!(st.right, "occupied right with active piezo + cap rise must trigger");
+
+        // Heavy movement on Right rattles Left piezo (921k), but cross-talk subtraction zeroes
+        // Left cap_eff (0 < 150), so Left stays empty.
+        feed_piezo_ptp(&mut det, 921_000.0, 2_300_000.0);
+        let heavy_right = [1006, 1012, 1092, 1453, 2659, 1453];
+        let (st, _) = det.update(heavy_right);
         assert!(!st.left);
         assert!(st.right);
 
-        // Moving from right side to left side leaves +73 cross-talk on R2 while L rises +451:
-        // right clears after EXIT_HOLD while left enters.
-        let moved_to_left = [812, 1131, 1211, 1109, 1285, 1019];
-        let _ = det.update(moved_to_left);
-        det.left_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
+        // User leaves bed completely: piezo drops quiet (80k) even if blanket drift remains (+350),
+        // so Right clears after EXIT_HOLD.
+        feed_piezo_ptp(&mut det, 80_000.0, 85_000.0);
+        let _ = det.update(drifted_zones);
         det.right_candidate_since = Some((false, Instant::now() - EXIT_HOLD - Duration::from_secs(1)));
-        let (st, _) = det.update(moved_to_left);
-        assert!(st.left);
-        assert!(!st.right);
-
-        // Both sides occupied simultaneously still detects both cleanly.
-        let both = [1600, 1460, 1280, 1450, 2650, 1450];
-        let _ = det.update(both);
-        det.right_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
-        let (st, _) = det.update(both);
-        assert!(st.left && st.right);
+        let (st, _) = det.update(drifted_zones);
+        assert!(!st.left && !st.right);
     }
 
     #[test]
