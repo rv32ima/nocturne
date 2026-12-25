@@ -27,6 +27,7 @@ pub fn router(state: AppState) -> Router {
         .route("/app.js", get(serve_js))
         .route("/manifest.json", get(serve_manifest))
         .route("/ws", get(ws_handler))
+        .route("/ws/raw", get(ws_raw_handler))
         .route("/api/state", get(get_state))
         .route("/api/side/{side}/thermal", post(set_side_thermal))
         .route("/api/side/{side}/away", post(set_side_away))
@@ -86,6 +87,55 @@ async fn get_state(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws(socket, state))
+}
+
+async fn ws_raw_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_raw(socket, state))
+}
+
+async fn handle_ws_raw(mut socket: WebSocket, state: AppState) {
+    // Emit initial thermal + baseline metadata frame so archived files are self-describing.
+    let init = state.snapshot().await;
+    let hello = serde_json::json!({
+        "t": "hello",
+        "ts": chrono::Utc::now().timestamp_millis(),
+        "version": init.version,
+        "left_name": init.config.left.name,
+        "right_name": init.config.right.name,
+        "cap_baseline": init.hardware.cap_baseline,
+    });
+    if let Ok(txt) = serde_json::to_string(&hello) {
+        if socket.send(Message::Text(txt.into())).await.is_err() {
+            return;
+        }
+    }
+    let mut rx = state.raw_tx.subscribe();
+    loop {
+        tokio::select! {
+            res = rx.recv() => {
+                match res {
+                    Ok(ev) => {
+                        if let Ok(txt) = serde_json::to_string(&ev) {
+                            if socket.send(Message::Text(txt.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = socket.send(Message::Pong(p)).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 async fn handle_ws(mut socket: WebSocket, state: AppState) {

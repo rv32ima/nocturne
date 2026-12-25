@@ -19,7 +19,7 @@ use crate::biometrics::heart_rate::BcgTracker;
 use crate::biometrics::presence::PresenceDetector;
 use crate::config::{c_to_f, Config, LedMode};
 use crate::hardware::{HardwareCmd, HardwareEvent};
-use crate::state::{AppState, PersistedState};
+use crate::state::{AppState, PersistedState, RawSensorEvent};
 
 #[derive(Parser, Debug)]
 #[command(name = "nocturne", version, about = "Offline-first Rust daemon & OLED bedside UI for Eight Sleep Pod 4")]
@@ -156,6 +156,7 @@ async fn main() {
         }
         let mut hr_left = BcgTracker::new(200.0);
         let mut hr_right = BcgTracker::new(200.0);
+        let mut piezo_decim_idx: usize = 0;
         let mut last_broadcast = Instant::now() - Duration::from_secs(10);
 
         loop {
@@ -187,6 +188,17 @@ async fn main() {
                             g.right.current_temp_c = Some(t.right_c);
                             g.right.current_temp_f = Some((c_to_f(t.right_c) * 10.0).round() / 10.0);
                             g.hardware.heatsink_c = Some(t.heatsink_c);
+                            if evt_state.raw_tx.receiver_count() > 0 {
+                                let _ = evt_state.raw_tx.send(RawSensorEvent::Thermal {
+                                    ts: chrono::Utc::now().timestamp_millis(),
+                                    left_on: g.left.is_on,
+                                    left_target_f: g.left.target_temp_f,
+                                    left_temp_f: g.left.current_temp_f,
+                                    right_on: g.right.is_on,
+                                    right_target_f: g.right.target_temp_f,
+                                    right_temp_f: g.right.current_temp_f,
+                                });
+                            }
                         }
                         HardwareEvent::WaterTankPresent(v) => {
                             let changed = {
@@ -242,6 +254,13 @@ async fn main() {
                             evt_state.inner.write().await.hardware.raw_temps_c = Some(raw);
                         }
                         HardwareEvent::Ambient(a) => {
+                            if evt_state.raw_tx.receiver_count() > 0 {
+                                let _ = evt_state.raw_tx.send(RawSensorEvent::Ambient {
+                                    ts: chrono::Utc::now().timestamp_millis(),
+                                    temp_c: a.temp_c,
+                                    humidity_pct: a.humidity_pct,
+                                });
+                            }
                             evt_state.inner.write().await.hardware.ambient = Some(a.into());
                         }
                         HardwareEvent::Capacitance(c) => {
@@ -288,11 +307,48 @@ async fn main() {
                                 }
                                 force_broadcast = true;
                             }
+                            if evt_state.raw_tx.receiver_count() > 0 {
+                                let _ = evt_state.raw_tx.send(RawSensorEvent::Cap {
+                                    ts: chrono::Utc::now().timestamp_millis(),
+                                    z: pstate.zones,
+                                    lp: g.left.present,
+                                    rp: g.right.present,
+                                    lhr: g.left.heart_rate_bpm,
+                                    rhr: g.right.heart_rate_bpm,
+                                    lhrv: g.left.hrv_rmssd_ms,
+                                    rhrv: g.right.hrv_rmssd_ms,
+                                    ptp: g.hardware.piezo_ptp,
+                                });
+                            }
                         }
                         HardwareEvent::Piezo(batch) => {
                             let ts = if batch.tag == 0x35 { Some(batch.timestamp_ms) } else { None };
                             if batch.tag == 0x35 {
                                 presence.update_piezo(&batch.left, &batch.right, batch.nominal_freq_hz);
+                            }
+                            if evt_state.raw_tx.receiver_count() > 0 {
+                                // Pod 4 0x35 piezo repeats each 50 Hz ADC sample 4x inside the 200 Hz
+                                // frame; decimate by 4x (~50 Hz) to keep off-device archives compact.
+                                let stride = if batch.tag == 0x35 && batch.nominal_freq_hz >= 180 { 4 } else { 1 };
+                                let mut l_out = Vec::with_capacity(batch.left.len() / stride + 1);
+                                let mut r_out = Vec::with_capacity(batch.right.len() / stride + 1);
+                                for (&lv, &rv) in batch.left.iter().zip(batch.right.iter()) {
+                                    if piezo_decim_idx % stride == 0 {
+                                        l_out.push(lv.round() as i32);
+                                        r_out.push(rv.round() as i32);
+                                    }
+                                    piezo_decim_idx = piezo_decim_idx.wrapping_add(1);
+                                }
+                                if !l_out.is_empty() {
+                                    let hz = (batch.nominal_freq_hz / stride as u32).max(1);
+                                    let _ = evt_state.raw_tx.send(RawSensorEvent::Piezo {
+                                        ts: chrono::Utc::now().timestamp_millis(),
+                                        fw_ts: batch.timestamp_ms,
+                                        hz,
+                                        l: l_out,
+                                        r: r_out,
+                                    });
+                                }
                             }
                             if batch.nominal_freq_hz > 0 {
                                 let fs = f64::from(batch.nominal_freq_hz);
@@ -331,6 +387,13 @@ async fn main() {
                         }
                         HardwareEvent::Tap(tap) => {
                             tracing::info!(side = tap.side.as_str(), count = tap.count, "Cover tap gesture");
+                            if evt_state.raw_tx.receiver_count() > 0 {
+                                let _ = evt_state.raw_tx.send(RawSensorEvent::Tap {
+                                    ts: chrono::Utc::now().timestamp_millis(),
+                                    side: tap.side.as_str(),
+                                    count: tap.count,
+                                });
+                            }
                             evt_state.handle_cover_tap(tap.side, tap.count).await;
                             continue;
                         }

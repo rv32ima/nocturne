@@ -215,11 +215,54 @@ pub struct AppInner {
     pub logs: VecDeque<McuLogEntry>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum RawSensorEvent {
+    Piezo {
+        ts: i64,
+        fw_ts: u32,
+        hz: u32,
+        l: Vec<i32>,
+        r: Vec<i32>,
+    },
+    Cap {
+        ts: i64,
+        z: [u16; 6],
+        lp: bool,
+        rp: bool,
+        lhr: Option<f32>,
+        rhr: Option<f32>,
+        lhrv: Option<f32>,
+        rhrv: Option<f32>,
+        ptp: [f64; 2],
+    },
+    Ambient {
+        ts: i64,
+        temp_c: f32,
+        humidity_pct: f32,
+    },
+    Tap {
+        ts: i64,
+        side: &'static str,
+        count: u8,
+    },
+    Thermal {
+        ts: i64,
+        left_on: bool,
+        left_target_f: f32,
+        left_temp_f: Option<f32>,
+        right_on: bool,
+        right_target_f: f32,
+        right_temp_f: Option<f32>,
+    },
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub inner: Arc<RwLock<AppInner>>,
     pub hw_tx: mpsc::Sender<HardwareCmd>,
     pub events_tx: broadcast::Sender<StateSnapshot>,
+    pub raw_tx: broadcast::Sender<RawSensorEvent>,
     pub cal_tx: mpsc::Sender<()>,
 }
 
@@ -262,6 +305,7 @@ impl AppState {
         }
 
         let (events_tx, _) = broadcast::channel(64);
+        let (raw_tx, _) = broadcast::channel(256);
         let inner = AppInner {
             config,
             config_path,
@@ -276,6 +320,7 @@ impl AppState {
             inner: Arc::new(RwLock::new(inner)),
             hw_tx,
             events_tx,
+            raw_tx,
             cal_tx,
         }
     }
