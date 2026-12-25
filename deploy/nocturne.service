@@ -1,7 +1,7 @@
 [Unit]
 Description=Nocturne Eight Sleep Pod 4 Daemon
-After=network-online.target
-Wants=network-online.target
+After=persistent-manager.service network-online.target
+Wants=persistent-manager.service network-online.target
 Conflicts=frank.service capybara.service free-sleep.service free-sleep-stream.service
 
 [Service]
