@@ -269,6 +269,7 @@ async fn main() {
                             let mut g = evt_state.inner.write().await;
                             g.hardware.cap_zones = pstate.zones;
                             g.hardware.cap_calibrating = pstate.calibrating;
+                            g.hardware.piezo_ptp = presence.piezo_ptps();
                             if g.left.present != pstate.left {
                                 g.left.present = pstate.left;
                                 if !pstate.left {

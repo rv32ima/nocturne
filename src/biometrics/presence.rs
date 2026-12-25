@@ -24,8 +24,9 @@ const CROSSTALK_RATIO: f32 = 0.18;
 /// - Solo capacitance fallback handles an ultra-still deep sleeper whose piezo briefly dips.
 const PIEZO_ENTER_PTP: f64 = 200_000.0;
 const PIEZO_HOLD_PTP: f64 = 130_000.0;
-const CAP_FUSED_ENTER: f32 = 150.0;
-const CAP_FUSED_HOLD: f32 = 90.0;
+const PIEZO_CROSSTALK_RATIO: f64 = 0.25;
+const CAP_FUSED_ENTER: f32 = 240.0;
+const CAP_FUSED_HOLD: f32 = 175.0;
 const CAP_SOLO_ENTER: f32 = 750.0;
 const CAP_SOLO_HOLD: f32 = 600.0;
 
@@ -161,6 +162,10 @@ impl PresenceDetector {
         self.baseline.as_ref()
     }
 
+    pub fn piezo_ptps(&self) -> [f64; 2] {
+        [self.piezo_left.ptp_3s(), self.piezo_right.ptp_3s()]
+    }
+
     pub fn start_calibration(&mut self) {
         self.calibrating_since = Some(Instant::now());
         self.cal_sum = [0.0; 6];
@@ -209,8 +214,12 @@ impl PresenceDetector {
         }
 
         let use_piezo = self.piezo_left.has_data() && self.piezo_right.has_data();
-        let l_ptp = self.piezo_left.ptp_3s();
-        let r_ptp = self.piezo_right.ptp_3s();
+        let l_ptp_raw = self.piezo_left.ptp_3s();
+        let r_ptp_raw = self.piezo_right.ptp_3s();
+        // Subtract 25% opposite-side piezo energy to cancel mechanical mattress rattle when one
+        // person shifts or breathes heavily while the other side is empty.
+        let l_ptp = (l_ptp_raw - PIEZO_CROSSTALK_RATIO * r_ptp_raw).max(0.0);
+        let r_ptp = (r_ptp_raw - PIEZO_CROSSTALK_RATIO * l_ptp_raw).max(0.0);
 
         let (raw_left, raw_right) = if let Some(bl) = &mut self.baseline {
             // Sum positive rises across the 3 zones per side, then subtract 18% of the opposite
@@ -256,7 +265,7 @@ impl PresenceDetector {
 
             // Gently adapt baseline to slow thermal/blanket drift only when the entire bed is
             // truly empty (both occupancy flags false AND both piezos quiet if present).
-            let piezos_quiet = !use_piezo || (l_ptp < PIEZO_HOLD_PTP && r_ptp < PIEZO_HOLD_PTP);
+            let piezos_quiet = !use_piezo || (l_ptp_raw < PIEZO_HOLD_PTP && r_ptp_raw < PIEZO_HOLD_PTP);
             if self.calibrating_since.is_none()
                 && !self.left_present
                 && !self.right_present
@@ -408,11 +417,22 @@ mod tests {
         assert!(!st.left);
         assert!(st.right);
 
+        // User switches from Right to Left: Left jumps (+1024 cap, 4.04M piezo), while empty Right
+        // retains +123 cap drift and 492k mechanical rattle from Left — Right must clear!
+        feed_piezo_ptp(&mut det, 4_041_000.0, 492_000.0);
+        let moved_to_left = [1311, 1501, 1157, 1202, 1506, 1068];
+        let _ = det.update(moved_to_left);
+        det.left_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
+        det.right_candidate_since = Some((false, Instant::now() - EXIT_HOLD - Duration::from_secs(1)));
+        let (st, _) = det.update(moved_to_left);
+        assert!(st.left, "left should enter when user switches to left");
+        assert!(!st.right, "right must clear despite +123 cap drift and 492k piezo rattle");
+
         // User leaves bed completely: piezo drops quiet (80k) even if blanket drift remains (+350),
-        // so Right clears after EXIT_HOLD.
+        // so both sides clear after EXIT_HOLD.
         feed_piezo_ptp(&mut det, 80_000.0, 85_000.0);
         let _ = det.update(drifted_zones);
-        det.right_candidate_since = Some((false, Instant::now() - EXIT_HOLD - Duration::from_secs(1)));
+        det.left_candidate_since = Some((false, Instant::now() - EXIT_HOLD - Duration::from_secs(1)));
         let (st, _) = det.update(drifted_zones);
         assert!(!st.left && !st.right);
     }
