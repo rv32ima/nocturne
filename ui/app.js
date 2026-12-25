@@ -8,11 +8,11 @@ const ARC_SWEEP_DEG = 260;
 
 // Schedule curve SVG geometry (shared by renderer + drag handler)
 const CURVE_W = 680;
-const CURVE_H = 260;
-const CURVE_PAD_L = 48;
-const CURVE_PAD_R = 24;
-const CURVE_PAD_T = 46; // Dedicated top lane for alarm badge so nothing ever overlaps 109°/110°
-const CURVE_PAD_B = 34;
+const CURVE_H = 212;
+const CURVE_PAD_L = 46;
+const CURVE_PAD_R = 26;
+const CURVE_PAD_T = 40; // Dedicated top lane for alarm badge
+const CURVE_PAD_B = 28;
 
 let state = null;
 let activeView = "bedside";
@@ -474,12 +474,15 @@ function renderScheduleCurveSvg(sched) {
     `;
   }).join("");
 
-  const gridTimes = ["20:00", "22:00", "00:00", "02:00", "04:00", "06:00", "08:00", "10:00", "12:00"];
-  const vGrid = gridTimes.map((t) => {
+  const gridTimes = [
+    ["20:00", "8 PM"], ["22:00", "10 PM"], ["00:00", "12 AM"], ["02:00", "2 AM"],
+    ["04:00", "4 AM"], ["06:00", "6 AM"], ["08:00", "8 AM"], ["10:00", "10 AM"], ["12:00", "12 PM"],
+  ];
+  const vGrid = gridTimes.map(([t, lbl]) => {
     const x = curveMapX(t).toFixed(1);
     return `
       <line x1="${x}" y1="${CURVE_PAD_T}" x2="${x}" y2="${CURVE_H - CURVE_PAD_B}" stroke="rgba(255,255,255,0.035)"/>
-      <text x="${x}" y="${CURVE_H - 10}" text-anchor="middle" fill="#5c6573" font-size="11">${t}</text>
+      <text x="${x}" y="${CURVE_H - 8}" text-anchor="middle" fill="#5c6573" font-size="10.5">${lbl}</text>
     `;
   }).join("");
 
@@ -517,14 +520,21 @@ function renderScheduleCurveSvg(sched) {
     `;
   })() : "";
 
-  // Interactive draggable nodes with collision-safe pill labels
+  // Interactive draggable nodes with collision-safe placement + background halo
   const nodes = pts.map((p) => {
     const x = curveMapX(p.time);
     const y = curveMapY(p.temp_f);
     const col = p.kind === "off" ? "#6e7785" : thermalColors(p.temp_f).stroke;
-    // Place label below node if near the top rail (>= 98°F) so it stays crisp and clear of the alarm lane
-    const placeBelow = p.temp_f >= 98 && p.kind !== "off";
-    const labelY = placeBelow ? y + 23 : y - 13;
+    // Near the top rail (>= 98°F), place label to the left of the node in open space
+    // so it sits clear of both the top alarm badge AND the rising curve / dashed alarm line.
+    let labelX = x;
+    let labelY = y - 13;
+    let anchor = "middle";
+    if (p.kind !== "off" && p.temp_f >= 98) {
+      labelX = x - 13;
+      labelY = y + 4;
+      anchor = "end";
+    }
     const labelText = p.kind === "off" ? `Off ${p.time}` : fmtTemp(p.temp_f);
     const dataAttrs = p.kind === "pt"
       ? `data-node-kind="pt" data-pt-idx="${p.ptIdx}"`
@@ -533,7 +543,7 @@ function renderScheduleCurveSvg(sched) {
       <g class="curve-node" ${dataAttrs}>
         <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="16" fill="transparent"/>
         <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="6" fill="#050608" stroke="${col}" stroke-width="2.6"/>
-        <text x="${x.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" fill="${p.kind === "off" ? "#7e8796" : "#e4e9f0"}" font-size="11.5" font-weight="500">${labelText}</text>
+        <text class="svg-label-halo" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" fill="${p.kind === "off" ? "#7e8796" : "#e4e9f0"}" font-size="11.5" font-weight="500">${labelText}</text>
       </g>
     `;
   }).join("");
