@@ -11,8 +11,17 @@ pub fn ping() -> Vec<u8> {
     encode_frame(&[0x01])
 }
 
+pub fn get_hardware_info() -> Vec<u8> {
+    encode_frame(&[0x02])
+}
+
 pub fn jump_to_firmware() -> Vec<u8> {
     encode_frame(&[0x10])
+}
+
+/// Periodic bed temperature probe (`0x2F, 0xFF`) sent by `frankenfirmware` (`0xec6d0`) on Pod 4/5 G0.
+pub fn probe_temperature() -> Vec<u8> {
+    encode_frame(&[0x2F, 0xFF])
 }
 
 pub fn enable_vibration() -> Vec<u8> {
@@ -93,12 +102,14 @@ pub struct CoverTap {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SensorPacket {
     Pong(McuMode),
+    HardwareInfo(Vec<u8>),
     JumpAck,
     VibrationEnabled,
     PiezoGainAck(u16, u16),
     PiezoEnabled,
     PiezoFreqAck(u32),
     AlarmAck(u8),
+    ProbeTempAck,
     Capacitance(CapacitanceZones),
     Piezo(PiezoBatch),
     Tap(CoverTap),
@@ -113,13 +124,18 @@ pub enum SensorPacket {
 pub fn parse_packet(payload: &[u8]) -> Option<SensorPacket> {
     let &tag = payload.first()?;
     match tag {
-        0x81 if payload.len() >= 3 => match payload[2] {
-            0x46 => Some(SensorPacket::Pong(McuMode::Firmware)),
-            0x42 => Some(SensorPacket::Pong(McuMode::Bootloader)),
-            _ => Some(SensorPacket::Unknown(tag)),
-        },
+        0x81 => {
+            let mode_byte = payload.get(2).copied().or_else(|| payload.get(1).copied());
+            match mode_byte {
+                Some(0x46) => Some(SensorPacket::Pong(McuMode::Firmware)),
+                Some(0x42) => Some(SensorPacket::Pong(McuMode::Bootloader)),
+                _ => Some(SensorPacket::Unknown(tag)),
+            }
+        }
+        0x82 => Some(SensorPacket::HardwareInfo(payload[1..].to_vec())),
         0x90 => Some(SensorPacket::JumpAck),
         0xAE => Some(SensorPacket::VibrationEnabled),
+        0xAF => Some(SensorPacket::ProbeTempAck),
         0xAB if payload.len() >= 5 => Some(SensorPacket::PiezoGainAck(
             u16::from_be_bytes([payload[1], payload[2]]),
             u16::from_be_bytes([payload[3], payload[4]]),

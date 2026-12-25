@@ -91,11 +91,14 @@ pub enum FrozenPacket {
 pub fn parse_packet(payload: &[u8]) -> Option<FrozenPacket> {
     let &tag = payload.first()?;
     match tag {
-        0x81 if payload.len() >= 3 => match payload[2] {
-            0x46 => Some(FrozenPacket::Pong(McuMode::Firmware)),
-            0x42 => Some(FrozenPacket::Pong(McuMode::Bootloader)),
-            _ => Some(FrozenPacket::Unknown(tag)),
-        },
+        0x81 => {
+            let mode_byte = payload.get(2).copied().or_else(|| payload.get(1).copied());
+            match mode_byte {
+                Some(0x46) => Some(FrozenPacket::Pong(McuMode::Firmware)),
+                Some(0x42) => Some(FrozenPacket::Pong(McuMode::Bootloader)),
+                _ => Some(FrozenPacket::Unknown(tag)),
+            }
+        }
         0x90 => Some(FrozenPacket::JumpAck),
         0x41 if payload.len() == 9 => Some(FrozenPacket::Temperatures(FrozenTemperatures {
             left_c: u16::from_be_bytes([payload[1], payload[2]]) as f32 / 100.0,
