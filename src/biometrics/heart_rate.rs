@@ -84,6 +84,9 @@ pub struct BcgTracker {
     ibis_ms: VecDeque<f64>,
     dc_est: Option<f64>,
     last_timestamp_ms: Option<u32>,
+    last_valid: Option<(HeartMetrics, u64)>,
+    last_ema_beat_idx: Option<u64>,
+    smoothed_bpm: Option<f64>,
 }
 
 impl BcgTracker {
@@ -110,9 +113,12 @@ impl BcgTracker {
             peak_idx: 0,
             last_beat_idx: None,
             recent_peaks: VecDeque::with_capacity(12),
-            ibis_ms: VecDeque::with_capacity(16),
+            ibis_ms: VecDeque::with_capacity(20),
             dc_est: None,
             last_timestamp_ms: None,
+            last_valid: None,
+            last_ema_beat_idx: None,
+            smoothed_bpm: None,
         }
     }
 
@@ -156,6 +162,7 @@ impl BcgTracker {
         for &raw in samples {
             self.push_sample(raw);
         }
+        self.update_valid();
         self.metrics()
     }
 
@@ -240,10 +247,10 @@ impl BcgTracker {
             // Valid resting/sleeping heart rate range (~35–130 bpm).
             if (460.0..=1700.0).contains(&ibi_ms) {
                 self.ibis_ms.push_back(ibi_ms);
-                if self.ibis_ms.len() > 14 {
+                if self.ibis_ms.len() > 18 {
                     self.ibis_ms.pop_front();
                 }
-            } else if ibi_ms > 2500.0 {
+            } else if ibi_ms > 10_000.0 {
                 self.ibis_ms.clear();
             }
         }
@@ -255,15 +262,15 @@ impl BcgTracker {
         }
     }
 
-    pub fn metrics(&self) -> HeartMetrics {
+    fn compute_instant_metrics(&self) -> Option<HeartMetrics> {
         if let Some(last) = self.last_beat_idx {
             let age_s = (self.sample_idx.saturating_sub(last) as f64) / self.fs;
-            if age_s > 3.5 {
-                return HeartMetrics::default();
+            if age_s > 4.0 {
+                return None;
             }
         }
         if self.ibis_ms.len() < 4 {
-            return HeartMetrics::default();
+            return None;
         }
 
         // Metronome artifact guard: reject if ≥8 IBIs have zero spread (periodic frame artifact).
@@ -271,7 +278,7 @@ impl BcgTracker {
             let min = self.ibis_ms.iter().copied().fold(f64::INFINITY, f64::min);
             let max = self.ibis_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             if (max - min) < (1000.0 / self.fs) * 0.5 {
-                return HeartMetrics::default();
+                return None;
             }
         }
 
@@ -283,9 +290,9 @@ impl BcgTracker {
         let q1 = sorted[sorted.len() / 4];
         let q3 = sorted[(sorted.len() * 3) / 4];
         if (q3 - q1) > median_ibi * 0.30 {
-            return HeartMetrics::default();
+            return None;
         }
-        let bpm = (60_000.0 / median_ibi) as f32;
+        let raw_bpm = 60_000.0 / median_ibi;
 
         let mut diff_sq = 0.0;
         let mut diff_n = 0usize;
@@ -302,10 +309,43 @@ impl BcgTracker {
             None
         };
 
-        HeartMetrics {
-            bpm: Some((bpm * 10.0).round() / 10.0),
+        Some(HeartMetrics {
+            bpm: Some(raw_bpm as f32),
             rmssd_ms: rmssd_ms.map(|v| (v * 10.0).round() / 10.0),
+        })
+    }
+
+    fn update_valid(&mut self) {
+        if let Some(mut m) = self.compute_instant_metrics() {
+            if let Some(raw_bpm) = m.bpm {
+                let raw = f64::from(raw_bpm);
+                let ema = if self.last_ema_beat_idx != self.last_beat_idx {
+                    self.last_ema_beat_idx = self.last_beat_idx;
+                    let next = match self.smoothed_bpm {
+                        Some(prev) => 0.25 * raw + 0.75 * prev,
+                        None => raw,
+                    };
+                    self.smoothed_bpm = Some(next);
+                    next
+                } else {
+                    self.smoothed_bpm.unwrap_or(raw)
+                };
+                m.bpm = Some(((ema * 10.0).round() / 10.0) as f32);
+            }
+            self.last_valid = Some((m, self.sample_idx));
         }
+    }
+
+    pub fn metrics(&self) -> HeartMetrics {
+        // Hold the last coherent reading for up to 30s across brief movement/breath pauses
+        // so the bedside UI and HA sensor don't pop in and out.
+        if let Some((m, valid_idx)) = self.last_valid {
+            let age_s = (self.sample_idx.saturating_sub(valid_idx) as f64) / self.fs;
+            if age_s <= 30.0 {
+                return m;
+            }
+        }
+        HeartMetrics::default()
     }
 }
 
@@ -369,5 +409,12 @@ mod tests {
         }
         let bpm = last.bpm.expect("expected locked heart rate on 24-bit Pod 4 waveform");
         assert!((bpm - 68.0).abs() < 3.0, "got bpm={bpm}");
+
+        // 8 seconds of flat/motion gap should hold the smoothed reading rather than popping out.
+        for j in 0..(8 * 20) {
+            let ts = ((18 * 1000) + j * 50) as u32;
+            last = tracker.push_batch(&[1_000_000.0; 10], Some(ts));
+        }
+        assert!(last.bpm.is_some(), "expected HR hold across 8s pause");
     }
 }
