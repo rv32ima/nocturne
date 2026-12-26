@@ -38,3 +38,18 @@ Keep `nocturne` on the Pod 4 tiny, deterministic, and 100% safe offline while of
 - **Richer HA MQTT controls:** Expose per-side Away switch, Schedule/Alarm skip switches, Adaptive mode select, and thermal wake temperature controls in MQTT auto-discovery.
 - **Pre-built static releases:** Publish `aarch64-unknown-linux-musl` binaries via GitHub Releases alongside a simple systemd install/upgrade script for users without Nix.
 - **Broader Pod hardware coverage:** Verify Pod 3 (`0x32` piezo) and Pod 5 (`capSense2`) support as captures become available.
+
+## Phase 6: Custom Open-Source Frozen Firmware & SIL/HIL Validation Suite (In Progress)
+
+Replace the final proprietary blob in the thermal path (`firmware-frozen.bbin`, unsigned STM32F091 `.bbin` protected only by a plain zlib CRC32) with clean-room `no_std` Rust firmware (`thumbv6m-none-eabi`), fully derisked on Nocturne's hand-rolled Cortex-M0 emulator before touching real silicon (`docs/frozen-hardware-map.md`):
+
+1. **Hand-rolled STM32F091 emulator & hardware map (Shipped):** Pure-Rust ARMv6-M CPU core (`src/emu/cpu.rs`), decoupled `I2cDevice` & bit-banged `PB15` 1-Wire / `PB10–11` SW-I2C peripherals, `EXTI` fan tachs, circular `ADC1` DMA, closed-loop `TIM3/TIM1` PWM <-> `ThermalPlant` physics, and `--pty` virtual serial bridge (`nocturne-frozen-emu`), booting stock Pod 4 Frozen firmware through TEC unlock and live closed-loop cooling at ~19 MIPS.
+2. **Rigorous SIL/HIL fault-injection & invariant verification harness (Next):**
+   - **Per-cycle hardware invariant guards** in `Stm32F0Bus`: H-bridge `INA`/`INB` direction-reversal dead-time (`>= 100 ms`), Flash write-protection over bootloader (`0x0800_0000..0x0800_9FFF`) & `cal_info`/`HWINFO` (`0x0803_F000..0x0803_FFFF`), `IWDG` (`0x4000_3000`) watchdog hang-reset fail-safe verification, and zero-TEC-on-fault enforcement.
+   - **Stock-firmware hardware oracle suite**: Inject 1-Wire CRC corruption/dropout, pump stall (`> 1.5 A`), dry pump (`< 0.1 A`), dead fan tach (`0 rpm`), heatsink runaway, leak trip (`PC14`), `AD5121` NACK, and UART HDLC fuzzing against stock `firmware-frozen.bbin` first to prove our virtual PCB triggers the exact same hardware lockouts as real silicon.
+   - **ARMv6-M CPU compliance verification**: Validate `src/emu/cpu.rs` against Thumb-1 instruction test vectors (`SingleStepTests`) / differential checks so an emulator bug can never mask a firmware bug.
+3. **Clean-room `no_std` Rust Frozen firmware (`thumbv6m-none-eabi`):**
+   - Preserve stock bootloader (`0x0800_0000..0x0800_9FFF`) and factory calibration pages (`0x0803_F000..0x0803_FFFF`) for unbrickable UART flashing & instant rollback to stock.
+   - Pass 100% of the SIL fault-injection & live `nocturne` `--pty` integration suite before any hardware flash.
+   - Graduate to real Pod 4 hardware via a **passive bringup build** (TEC PWM compile-time disabled, verifying every DS18B20, ADC channel, fan tach, and pump rail matches stock 1-for-1) before enabling H-bridge control.
+   - Unlock hardware capabilities stock Frozen leaves on the table: immediate fan pre-ramp (eliminating early heatsink spikes), higher pump flow (`8–12 V` during high thermal load to lower cold-plate ΔT), and ΔT-aware optimal-COP TEC current control.

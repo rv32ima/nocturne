@@ -675,7 +675,11 @@ impl Stm32F0Bus {
         );
     }
 
-    /// Closed-loop 1ms physical tick: TIM PWM + AD5121 digipots -> ThermalPlant -> ADC1 + EXTI tachs.
+    /// Closed-loop 1ms physical tick using the verified Pod 4 Frozen PCB pinout:
+    /// - Left TEC PH/EN H-bridge: `TIM3_CH1` (`PB4`) PWM + `PB3` DIR + `PB8` nEN -> `ADC_CH4` (`PA4`)
+    /// - Right TEC PH/EN H-bridge: `TIM3_CH2` (`PB5`) PWM + `PB2` DIR + `PB9` nEN -> `ADC_CH5` (`PA5`)
+    /// - Fans: `TIM1_CH1` (`PA8`, bottom) / `TIM1_CH4` (`PA11`, top) -> `EXTI` tachs on lines 11–13 (`IRQ 7`)
+    /// - Pumps: `PB6`/`PB7` enable + `AD5121` (`I2C2:0x2C`/`0x2F`) -> `ADC_CH6..9`
     fn sync_closed_loop_1ms(&mut self) {
         let tim_duty = |base: u32, ch: usize| -> f32 {
             self.timers
@@ -686,22 +690,35 @@ impl Stm32F0Bus {
                 })
                 .unwrap_or(0.0)
         };
+        let gpiob_odr = self.gpio.get(&(0x4800_0400 + 0x14)).copied().unwrap_or(0);
+        let gpiob_bit = |pin: u32| -> bool { ((gpiob_odr >> pin) & 1) != 0 };
 
-        // TIM3 (25 kHz): ch0/ch1 = right TEC H-bridge (heat - cool), ch2/ch3 (or TIM15 ch0/ch1) = left TEC
-        let right_drive = (tim_duty(0x4000_0400, 0) - tim_duty(0x4000_0400, 1)).clamp(-1.0, 1.0);
-        let left_drive = ((tim_duty(0x4000_0400, 2) - tim_duty(0x4000_0400, 3))
-            + (tim_duty(0x4001_4000, 0) - tim_duty(0x4001_4000, 1)))
-        .clamp(-1.0, 1.0);
+        // Left TEC full H-bridge (PWM=TIM3_CH1 PB4, INA=PB3, INB=PB8):
+        // (INA=1, INB=0) -> +heat, (INA=0, INB=1) -> -cool, (1,1)=brake, (0,0)=coast
+        let left_dir = match (gpiob_bit(3), gpiob_bit(8)) {
+            (true, false) => 1.0,
+            (false, true) => -1.0,
+            _ => 0.0,
+        };
+        let left_drive = (left_dir * tim_duty(0x4000_0400, 0)).clamp(-1.0, 1.0);
 
-        // TIM1 (1 kHz) ch0 = bottom fan; TIM14 (1 kHz) ch0 / TIM1 ch1 = top fan
+        // Right TEC full H-bridge (PWM=TIM3_CH2 PB5, INA=PB2, INB=PB9):
+        let right_dir = match (gpiob_bit(2), gpiob_bit(9)) {
+            (true, false) => 1.0,
+            (false, true) => -1.0,
+            _ => 0.0,
+        };
+        let right_drive = (right_dir * tim_duty(0x4000_0400, 1)).clamp(-1.0, 1.0);
+
+        // Fans: TIM1_CH1 (PA8, ccr[0]) = bottom fan; TIM1_CH4 (PA11, ccr[3]) / TIM14_CH1 (PA7) = top fan
         let bot_fan = tim_duty(0x4001_2C00, 0);
-        let top_fan = tim_duty(0x4000_2000, 0).max(tim_duty(0x4001_2C00, 1));
+        let top_fan = tim_duty(0x4001_2C00, 3).max(tim_duty(0x4000_2000, 0));
 
-        // AD5121 pump buck digipots (non-default wiper -> active pump duty)
+        // Pumps: PB6 (left) / PB7 (right) + AD5121 digipots
         let wl = self.pump_wiper_left.load(Ordering::Relaxed);
         let wr = self.pump_wiper_right.load(Ordering::Relaxed);
-        let left_pump = if left_drive.abs() > 0.01 || wl != 0x40 { 0.6 } else { 0.0 };
-        let right_pump = if right_drive.abs() > 0.01 || wr != 0x40 { 0.6 } else { 0.0 };
+        let left_pump = if gpiob_bit(6) || left_drive.abs() > 0.01 || wl != 0x40 { 0.6 } else { 0.0 };
+        let right_pump = if gpiob_bit(7) || right_drive.abs() > 0.01 || wr != 0x40 { 0.6 } else { 0.0 };
 
         if let Ok(mut p) = self.plant.try_lock() {
             p.left_tec_drive = left_drive;
@@ -713,17 +730,15 @@ impl Stm32F0Bus {
             p.step(0.001);
         }
 
-        // Feed realistic sensor voltages/currents back into ADC1 circular DMA:
-        // - ch[0..6]: bidirectional TEC Hall sensors centered at Vref/2 (2048 = 0A) + solenoid/float
-        let tec_r_adc = (2048.0 + right_drive * 9.5 * 55.0).clamp(100.0, 3995.0) as u16;
+        // Exact Pod 4 ADC1 channel map (CHSELR = 0x303FF -> 0..9, 16, 17):
+        // CH0=solenoid I, CH3=float valve I, CH4=TEC Left I, CH5=TEC Right I,
+        // CH6=Pump Right V, CH7=Pump Right I, CH8=Pump Left I, CH9=Pump Left V.
         let tec_l_adc = (2048.0 + left_drive * 9.5 * 55.0).clamp(100.0, 3995.0) as u16;
-        self.adc1.channel_values[0] = tec_r_adc;
-        self.adc1.channel_values[1] = tec_l_adc;
-        self.adc1.channel_values[2] = tec_r_adc;
-        self.adc1.channel_values[3] = tec_l_adc;
-        self.adc1.channel_values[4] = tec_r_adc;
-        self.adc1.channel_values[5] = tec_l_adc;
-        // - ch[6]=pump[right] V, ch[7]=pump[right] I (~0.55A), ch[8]=pump[left] I (~0.55A), ch[9]=pump[left] V
+        let tec_r_adc = (2048.0 + right_drive * 9.5 * 55.0).clamp(100.0, 3995.0) as u16;
+        self.adc1.channel_values[0] = 600;
+        self.adc1.channel_values[3] = 600;
+        self.adc1.channel_values[4] = tec_l_adc;
+        self.adc1.channel_values[5] = tec_r_adc;
         self.adc1.channel_values[6] = if right_pump > 0.0 { 1200 } else { 400 };
         self.adc1.channel_values[7] = 350;
         self.adc1.channel_values[8] = 350;
