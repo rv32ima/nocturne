@@ -42,6 +42,7 @@ HEALTH_BASE = "https://health.googleapis.com/v4/users/me/dataTypes"
 SCOPES = [
     "https://www.googleapis.com/auth/googlehealth.sleep.readonly",
     "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly",
+    "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly",
 ]
 
 DEFAULT_TOKEN_PATH = Path.home() / ".config" / "nocturne" / "google_health_token.json"
@@ -186,12 +187,20 @@ def run_oauth_flow(
         },
     )
     tok["obtained_at"] = int(dt.datetime.now(dt.timezone.utc).timestamp())
+    # Persist client_id/client_secret in the 0600 token file so headless hosts (e.g. peer2peer)
+    # can refresh access tokens automatically without requiring 1Password CLI.
+    tok["client_id"] = client_id
+    tok["client_secret"] = client_secret
     save_token(token_path, tok)
     print(f"Saved OAuth token to {token_path} (scopes: {tok.get('scope', '')})", flush=True)
     return tok
 
 
-def get_access_token(client_id: str, client_secret: str, token_path: Path) -> str:
+def get_access_token(
+    client_id: Optional[str],
+    client_secret: Optional[str],
+    token_path: Path,
+) -> str:
     if not token_path.exists():
         raise RuntimeError(f"No token at {token_path}; run with --auth first")
     tok = json.loads(token_path.read_text(encoding="utf-8"))
@@ -205,18 +214,25 @@ def get_access_token(client_id: str, client_secret: str, token_path: Path) -> st
     if not refresh:
         raise RuntimeError("Token expired and no refresh_token stored; re-run --auth")
 
+    cid = client_id or tok.get("client_id") or os.environ.get("GOOGLE_HEALTH_CLIENT_ID")
+    csec = client_secret or tok.get("client_secret") or os.environ.get("GOOGLE_HEALTH_CLIENT_SECRET")
+    if not cid or not csec:
+        raise RuntimeError("Missing client_id/client_secret for token refresh")
+
     new_tok = post_form(
         TOKEN_URL,
         {
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "refresh_token": refresh,
+            "client_id": str(cid),
+            "client_secret": str(csec),
+            "refresh_token": str(refresh),
             "grant_type": "refresh_token",
         },
     )
     tok["access_token"] = new_tok["access_token"]
     tok["expires_in"] = new_tok.get("expires_in", 3600)
     tok["obtained_at"] = now
+    tok["client_id"] = str(cid)
+    tok["client_secret"] = str(csec)
     if "refresh_token" in new_tok:
         tok["refresh_token"] = new_tok["refresh_token"]
     save_token(token_path, tok)
@@ -246,6 +262,11 @@ def health_get(access_token: str, path: str, params: Optional[Dict[str, str]] = 
 FILTER_FIELD = {
     "sleep": "sleep.interval.end_time",
     "heart-rate": "heart_rate.sample_time.physical_time",
+    "exercise": "exercise.interval.end_time",
+    "active-zone-minutes": "active_zone_minutes.interval.end_time",
+    "steps": "steps.interval.end_time",
+    "active-minutes": "active_minutes.interval.end_time",
+    "calories-in-heart-rate-zone": "calories_in_heart_rate_zone.interval.end_time",
 }
 
 
@@ -336,6 +357,152 @@ def extract_hr_series(hr_points: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return rows
 
 
+def _parse_iso_dt(s: Optional[str]) -> Optional[dt.datetime]:
+    if not s or not isinstance(s, str):
+        return None
+    try:
+        return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def _num(val: Any) -> float:
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return float(val)
+        except ValueError:
+            return 0.0
+    if isinstance(val, dict):
+        for k in ("count", "value", "minutes", "activeZoneMinutes", "calories", "kcal", "inKilocalories"):
+            if k in val:
+                return _num(val[k])
+    return 0.0
+
+
+def summarize_activity(
+    exercise_points: List[Dict[str, Any]],
+    azm_points: List[Dict[str, Any]],
+    steps_points: List[Dict[str, Any]],
+    now_utc: Optional[dt.datetime] = None,
+) -> Dict[str, Any]:
+    """Summarize 24h workout & activity strain into clean features for nocturne_brain.py."""
+    now = now_utc or dt.datetime.now(dt.timezone.utc)
+    cutoff = now - dt.timedelta(hours=24)
+
+    workouts: List[Dict[str, Any]] = []
+    total_workout_mins = 0.0
+    workout_azm = 0.0
+    workout_kcal = 0.0
+    latest_end: Optional[dt.datetime] = None
+    latest_type: Optional[str] = None
+
+    for dp in exercise_points:
+        ex = dp.get("exercise") or dp
+        iv = ex.get("interval") or {}
+        st = _parse_iso_dt(iv.get("startTime") or ex.get("startTime"))
+        en = _parse_iso_dt(iv.get("endTime") or ex.get("endTime"))
+        if en is None or en < cutoff:
+            continue
+        dur_mins = max(0.0, (en - st).total_seconds() / 60.0) if st else _num(ex.get("activeDuration")) / 60.0
+        metrics = ex.get("metricsSummary") or ex.get("metrics") or {}
+        azm = _num(metrics.get("activeZoneMinutes") or ex.get("activeZoneMinutes"))
+        kcal = _num(metrics.get("calories") or metrics.get("activeCalories") or ex.get("calories"))
+        ex_type = str(ex.get("exerciseType") or ex.get("type") or ex.get("displayName") or "workout")
+        ex_type = ex_type.replace("EXERCISE_TYPE_", "").lower().replace("_", " ").strip() or "workout"
+
+        total_workout_mins += dur_mins
+        workout_azm += azm
+        workout_kcal += kcal
+        if latest_end is None or en > latest_end:
+            latest_end = en
+            latest_type = ex_type
+        workouts.append(
+            {
+                "type": ex_type,
+                "start": st.isoformat() if st else None,
+                "end": en.isoformat(),
+                "duration_mins": round(dur_mins, 1),
+                "azm": round(azm, 1),
+                "kcal": round(kcal, 1),
+            }
+        )
+
+    stream_azm = 0.0
+    for dp in azm_points:
+        obj = dp.get("activeZoneMinutes") or dp.get("activeMinutes") or dp
+        iv = obj.get("interval") or {}
+        en = _parse_iso_dt(iv.get("endTime") or obj.get("endTime"))
+        if en is not None and en < cutoff:
+            continue
+        stream_azm += _num(obj.get("activeZoneMinutes") or obj.get("minutes") or obj.get("count") or obj)
+
+    total_steps = 0.0
+    for dp in steps_points:
+        obj = dp.get("steps") or dp
+        iv = obj.get("interval") or {}
+        en = _parse_iso_dt(iv.get("endTime") or obj.get("endTime"))
+        if en is not None and en < cutoff:
+            continue
+        total_steps += _num(obj.get("count") or obj.get("steps") or obj)
+
+    azm_24h = max(workout_azm, stream_azm)
+    # Normalized 0.0..1.5 daily strain score:
+    # - 0.0 on a low-activity rest day
+    # - ~0.7 on a 30m moderate workout / ~30 AZM
+    # - 1.2..1.5 on a heavy training day (>=45 AZM or >=60m workout)
+    step_bonus = max(0.0, (total_steps - 5000.0) / 15000.0) * 0.3
+    day_strain = min(1.5, (azm_24h / 45.0) * 0.7 + (total_workout_mins / 60.0) * 0.6 + step_bonus)
+
+    hours_since: Optional[float] = None
+    late_workout = 0.0
+    if latest_end is not None:
+        hours_since = max(0.0, (now - latest_end).total_seconds() / 3600.0)
+        # 1.0 if a workout finished <= 4h ago, smoothly tapering to 0.0 at 10h
+        if total_workout_mins >= 10.0:
+            late_workout = max(0.0, min(1.0, (10.0 - hours_since) / 6.0))
+
+    workouts.sort(key=lambda w: w["end"])
+    return {
+        "updated_at": now.isoformat(),
+        "day_strain": round(day_strain, 3),
+        "late_workout": round(late_workout, 3),
+        "total_workout_mins_24h": round(total_workout_mins, 1),
+        "active_zone_mins_24h": round(azm_24h, 1),
+        "workout_kcal_24h": round(workout_kcal, 1),
+        "steps_24h": int(round(total_steps)),
+        "hours_since_workout": round(hours_since, 2) if hours_since is not None else None,
+        "latest_workout_type": latest_type,
+        "workouts": workouts,
+    }
+
+
+def fetch_activity_summary(
+    access_token: str,
+    now_utc: Optional[dt.datetime] = None,
+    lookback_hours: int = 24,
+) -> Dict[str, Any]:
+    now = now_utc or dt.datetime.now(dt.timezone.utc)
+    start_iso = (now - dt.timedelta(hours=lookback_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _safe_fetch(dtype: str, reconcile: bool = False) -> List[Dict[str, Any]]:
+        try:
+            return fetch_datapoints(access_token, dtype, start_iso, reconcile=reconcile, max_pages=10)
+        except RuntimeError as exc:
+            # 403 means scope missing; surface that clearly so callers know to re-run --auth
+            if "HTTP 403" in str(exc) or "PERMISSION_DENIED" in str(exc):
+                raise
+            return []
+
+    exercises = _safe_fetch("exercise", reconcile=False)
+    azm = _safe_fetch("active-zone-minutes", reconcile=False)
+    if not azm:
+        azm = _safe_fetch("active-minutes", reconcile=False)
+    steps = _safe_fetch("steps", reconcile=False)
+    return summarize_activity(exercises, azm, steps, now_utc=now)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Fetch Fitbit / Pixel Watch data via Google Health API v4")
     ap.add_argument("--auth", action="store_true", help="Run interactive local OAuth consent flow")
@@ -347,10 +514,25 @@ def main() -> None:
     ap.add_argument("--dump-raw", type=Path, default=None, help="Save raw JSON response")
     ap.add_argument("--export-labels", type=Path, default=None, help="Export train_stager.py label JSON")
     ap.add_argument("--export-hr", type=Path, default=None, help="Export calibrated HR series JSON")
+    ap.add_argument("--export-activity", type=Path, default=None, help="Export 24h workout/activity summary JSON")
     args = ap.parse_args()
 
-    cid, csec = load_oauth_client(args.op_item)
+    cid: Optional[str] = None
+    csec: Optional[str] = None
+    if args.auth or not args.token_path.exists():
+        cid, csec = load_oauth_client(args.op_item)
+    else:
+        try:
+            tok_preview = json.loads(args.token_path.read_text(encoding="utf-8"))
+            cid = tok_preview.get("client_id")
+            csec = tok_preview.get("client_secret")
+        except Exception:
+            pass
+        if not cid or not csec:
+            cid, csec = load_oauth_client(args.op_item)
+
     if args.auth:
+        assert cid and csec
         run_oauth_flow(cid, csec, args.token_path, port=args.port, redirect_uri=args.redirect_uri)
         return
 
@@ -368,6 +550,19 @@ def main() -> None:
             out[f"{dtype}_error"] = str(e)
             print(f"{dtype} ERROR: {e}", file=sys.stderr, flush=True)
 
+    try:
+        act = fetch_activity_summary(token, now_utc=now, lookback_hours=max(24, args.days * 24))
+        out["activity"] = act
+        print(
+            f"activity: strain={act['day_strain']:.2f} late={act['late_workout']:.2f} "
+            f"workouts={len(act['workouts'])} ({act['total_workout_mins_24h']}m, "
+            f"AZM={act['active_zone_mins_24h']}, steps={act['steps_24h']})",
+            flush=True,
+        )
+    except Exception as e:
+        out["activity_error"] = str(e)
+        print(f"activity ERROR: {e}", file=sys.stderr, flush=True)
+
     if args.dump_raw:
         args.dump_raw.write_text(json.dumps(out, indent=2), encoding="utf-8")
         print(f"Wrote raw dump to {args.dump_raw}")
@@ -381,6 +576,10 @@ def main() -> None:
         hr_rows = extract_hr_series(out["heart-rate"])
         args.export_hr.write_text(json.dumps(hr_rows, indent=2), encoding="utf-8")
         print(f"Exported {len(hr_rows)} HR samples to {args.export_hr}")
+
+    if args.export_activity and isinstance(out.get("activity"), dict):
+        args.export_activity.write_text(json.dumps(out["activity"], indent=2), encoding="utf-8")
+        print(f"Exported activity summary to {args.export_activity}")
 
     if isinstance(out.get("sleep"), list) and out["sleep"]:
         sl = out["sleep"][-1].get("sleep", {})

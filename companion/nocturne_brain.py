@@ -22,14 +22,25 @@ import os
 import signal
 import socket
 import struct
+import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import linalg as sla
+
+# Allow importing sibling fetch_google_health.py regardless of cwd / Nix store wrapper path
+_COMPANION_DIR = str(Path(__file__).resolve().parent)
+if _COMPANION_DIR not in sys.path:
+    sys.path.insert(0, _COMPANION_DIR)
+try:
+    import fetch_google_health as ghealth
+except Exception:
+    ghealth = None  # type: ignore[assignment]
 
 STOP = False
 
@@ -43,9 +54,17 @@ FEATURE_NAMES = [
     "sleep_progress",
     "circ_sin",
     "circ_cos",
+    "day_strain",
+    "late_workout",
 ]
 DIM = len(FEATURE_NAMES)
-PRIOR_PREC = 4.0  # prior std = 0.5 F per feature -> calm zero-offset night #1
+PRIOR_PREC = 4.0  # prior std = 0.5 F per feature -> calm zero-offset rest-day night #1
+# Conservative physiological prior: 0 F on rest days, gentle cooling bias (-0.5 to -1.0 F shrunk)
+# after moderate/heavy or late workouts; overridden immediately by explicit cover-tap/UI feedback.
+PRIOR_MEAN = np.array(
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.8, -0.8],
+    dtype=np.float64,
+)
 SEASONAL_GAMMA = 0.97  # gentle nightly forgetting so preferences track seasons
 MAX_LEARNED_OFFSET_F = 3.0
 SHRINKAGE_K = 1.5
@@ -67,12 +86,16 @@ def build_features(
     humidity_pct: Optional[float],
     elapsed_hours: float,
     local_hour: float,
+    day_strain: float = 0.0,
+    late_workout: float = 0.0,
 ) -> np.ndarray:
     st = (stage or "light").lower()
     room_w = clamp(((ambient_f if ambient_f is not None else 70.0) - 70.0) / 10.0, -1.5, 1.5)
     room_h = clamp(((humidity_pct if humidity_pct is not None else 45.0) - 45.0) / 25.0, -1.5, 1.5)
     prog = clamp(elapsed_hours / 8.0, 0.0, 1.2) - 0.5
     ang = 2.0 * math.pi * (local_hour % 24.0) / 24.0
+    strain = clamp(day_strain, 0.0, 1.5)
+    late_w = clamp(late_workout, 0.0, 1.0)
     return np.array(
         [
             1.0,
@@ -84,6 +107,8 @@ def build_features(
             prog,
             math.sin(ang),
             math.cos(ang),
+            strain,
+            late_w,
         ],
         dtype=np.float64,
     )
@@ -95,7 +120,7 @@ class BayesianThermalLearner:
     def __init__(self, prior_prec: float = PRIOR_PREC):
         self.prior_prec = prior_prec
         self.lam = np.eye(DIM, dtype=np.float64) * prior_prec
-        self.eta = np.zeros(DIM, dtype=np.float64)
+        self.eta = PRIOR_MEAN.copy() * prior_prec
         self.n_explicit = 0
         self.n_implicit = 0
         self.n_nights = 0
@@ -115,7 +140,7 @@ class BayesianThermalLearner:
         """Apply gentle seasonal forgetting toward prior so the model adapts over months."""
         g = clamp(gamma, 0.80, 0.999)
         self.lam = g * self.lam + (1.0 - g) * (np.eye(DIM, dtype=np.float64) * self.prior_prec)
-        self.eta *= g
+        self.eta = g * self.eta + (1.0 - g) * (PRIOR_MEAN * self.prior_prec)
         self.n_nights += 1
 
     def _cho(self):
@@ -157,9 +182,15 @@ class BayesianThermalLearner:
         obj = cls(prior_prec=float(d.get("prior_prec", PRIOR_PREC)))
         lam = d.get("lam")
         eta = d.get("eta")
-        if isinstance(lam, list) and len(lam) == DIM and isinstance(eta, list) and len(eta) == DIM:
-            obj.lam = np.asarray(lam, dtype=np.float64)
-            obj.eta = np.asarray(eta, dtype=np.float64)
+        if isinstance(lam, list) and isinstance(eta, list):
+            if len(lam) == DIM and len(eta) == DIM:
+                obj.lam = np.asarray(lam, dtype=np.float64)
+                obj.eta = np.asarray(eta, dtype=np.float64)
+            elif 0 < len(lam) < DIM and len(eta) == len(lam):
+                # Backward-compatible migration (e.g. 9-feature -> 11-feature w/ workout context)
+                k = len(lam)
+                obj.lam[:k, :k] = np.asarray(lam, dtype=np.float64)
+                obj.eta[:k] = np.asarray(eta, dtype=np.float64)
         obj.n_explicit = int(d.get("n_explicit", 0))
         obj.n_implicit = int(d.get("n_implicit", 0))
         obj.n_nights = int(d.get("n_nights", 0))
@@ -284,12 +315,23 @@ class SideBrain:
         stage: Optional[str],
         ambient_f: Optional[float],
         humidity_pct: Optional[float],
-    ) -> List[float]:
+        activity: Optional[Dict[str, Any]] = None,
+    ) -> np.ndarray:
         elapsed_h = 0.0
         if self.bed_entry_ts is not None:
             elapsed_h = max(0.0, (time.time() - self.bed_entry_ts) / 3600.0)
         local_h = now_local.hour + now_local.minute / 60.0
-        return build_features(stage or self.last_stage, ambient_f, humidity_pct, elapsed_h, local_h)
+        strain = float((activity or {}).get("day_strain", 0.0))
+        late_w = float((activity or {}).get("late_workout", 0.0))
+        return build_features(
+            stage or self.last_stage,
+            ambient_f,
+            humidity_pct,
+            elapsed_h,
+            local_h,
+            day_strain=strain,
+            late_workout=late_w,
+        )
 
     def on_presence(self, present: bool, now_ts: float, now_local: datetime.datetime):
         if present and not self.present:
@@ -324,10 +366,11 @@ class SideBrain:
         ambient_f: Optional[float],
         humidity_pct: Optional[float],
         now_local: datetime.datetime,
+        activity: Optional[Dict[str, Any]] = None,
     ):
         if abs(delta_f) < 0.25:
             return
-        x = self.current_context(now_local, stage, ambient_f, humidity_pct)
+        x = self.current_context(now_local, stage, ambient_f, humidity_pct, activity=activity)
         desired = clamp(self.last_pushed_offset + delta_f, -4.0, 4.0)
         self.thermal.update(x, desired, weight=2.0, explicit=True)
         self.calm_since_ts = None
@@ -346,6 +389,7 @@ class SideBrain:
         ambient_f: Optional[float],
         humidity_pct: Optional[float],
         current_target_f: float,
+        activity: Optional[Dict[str, Any]] = None,
     ):
         if not self.present or restlessness_5m is None:
             self.calm_since_ts = None
@@ -356,7 +400,7 @@ class SideBrain:
             if self.calm_since_ts is None:
                 self.calm_since_ts = now_ts
             elif now_ts - self.calm_since_ts >= 30 * 60:
-                x = self.current_context(now_local, stage, ambient_f, humidity_pct)
+                x = self.current_context(now_local, stage, ambient_f, humidity_pct, activity=activity)
                 self.thermal.update(x, self.last_pushed_offset, weight=0.15, explicit=False)
                 self.calm_since_ts = now_ts
                 self.save_atomic()
@@ -366,7 +410,7 @@ class SideBrain:
                 self.restless_since_ts = now_ts
             elif now_ts - self.restless_since_ts >= 20 * 60:
                 nudge = 0.5 if current_target_f < 78.0 else -0.5
-                x = self.current_context(now_local, stage, ambient_f, humidity_pct)
+                x = self.current_context(now_local, stage, ambient_f, humidity_pct, activity=activity)
                 self.thermal.update(x, self.last_pushed_offset + nudge, weight=0.20, explicit=False)
                 self.restless_since_ts = now_ts
                 self.save_atomic()
@@ -380,17 +424,151 @@ class SideBrain:
         stage: Optional[str],
         ambient_f: Optional[float],
         humidity_pct: Optional[float],
+        activity: Optional[Dict[str, Any]] = None,
     ) -> Tuple[float, float, str]:
-        x = self.current_context(now_local, stage, ambient_f, humidity_pct)
+        x = self.current_context(now_local, stage, ambient_f, humidity_pct, activity=activity)
         offset_f, _mean, _std, conf = self.thermal.predict(x)
         n_obs = self.thermal.n_explicit + self.thermal.n_implicit
+        act = activity or {}
+        strain = float(act.get("day_strain", 0.0))
+        workout_mins = float(act.get("total_workout_mins_24h", 0.0))
+        workout_type = act.get("latest_workout_type") or "workout"
         if abs(offset_f) < 0.25:
             reason = f"learned baseline ({self.thermal.n_nights}n)"
         else:
             sign = "+" if offset_f > 0 else "−"
             st = (stage or self.last_stage or "sleep").lower()
-            reason = f"learned {sign}{abs(offset_f):.1f}° ({st}, {n_obs} obs)"
+            if strain >= 0.35 and workout_mins >= 10.0:
+                tag = f"{workout_type} {int(round(workout_mins))}m"
+                prefix = "post-workout" if n_obs == 0 else "learned"
+                reason = f"{prefix} {sign}{abs(offset_f):.1f}° ({st} · {tag})"
+            elif strain >= 0.35:
+                azm = int(round(float(act.get("active_zone_mins_24h", 0.0))))
+                prefix = "active day" if n_obs == 0 else "learned"
+                reason = f"{prefix} {sign}{abs(offset_f):.1f}° ({st} · {azm} AZM)"
+            else:
+                reason = f"learned {sign}{abs(offset_f):.1f}° ({st}, {n_obs} obs)"
         return offset_f, conf, reason
+
+
+class GoogleHealthSync:
+    """Headless background Google Health v4 poller (activity/workouts + sleep/HR archives)."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        token_path: Path,
+        side: str = "right",
+        activity_interval_secs: float = 1800.0,
+        sleep_interval_secs: float = 21600.0,
+    ):
+        self.data_dir = data_dir
+        self.token_path = token_path
+        self.side = side
+        self.activity_interval_secs = max(300.0, activity_interval_secs)
+        self.sleep_interval_secs = max(1800.0, sleep_interval_secs)
+        self._lock = threading.Lock()
+        self._activity: Optional[Dict[str, Any]] = None
+        self._last_sleep_sync = 0.0
+        self._warned_missing = False
+        self._load_cached_activity()
+
+    def _activity_cache_path(self) -> Path:
+        return self.data_dir / f"health-activity-{self.side}.json"
+
+    def _write_atomic(self, path: Path, obj: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    def _load_cached_activity(self) -> None:
+        p = self._activity_cache_path()
+        if not p.exists():
+            return
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                self._activity = d
+        except Exception:
+            pass
+
+    def activity_for(self, side: str) -> Optional[Dict[str, Any]]:
+        if side != self.side:
+            return None
+        with self._lock:
+            act = dict(self._activity) if self._activity else None
+        if not act:
+            return None
+        # Expire stale activity cache after 12h so yesterday's workout doesn't stick forever
+        upd = act.get("updated_at")
+        if isinstance(upd, str):
+            try:
+                ts = datetime.datetime.fromisoformat(upd.replace("Z", "+00:00"))
+                age_h = (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds() / 3600.0
+                if age_h > 12.0:
+                    return None
+            except Exception:
+                pass
+        return act
+
+    def poll_once(self) -> None:
+        if ghealth is None:
+            return
+        if not self.token_path.exists():
+            if not self._warned_missing:
+                self._warned_missing = True
+                print(
+                    f"[health] no token at {self.token_path}; background activity/sleep sync idle until provisioned",
+                    flush=True,
+                )
+            return
+        self._warned_missing = False
+        try:
+            access = ghealth.get_access_token(None, None, self.token_path)
+            now = datetime.datetime.now(datetime.timezone.utc)
+            act = ghealth.fetch_activity_summary(access, now_utc=now, lookback_hours=24)
+            with self._lock:
+                self._activity = act
+            self._write_atomic(self._activity_cache_path(), act)
+            print(
+                f"[health:{self.side}] activity synced: strain={act['day_strain']:.2f} "
+                f"late={act['late_workout']:.2f} workouts={len(act['workouts'])} "
+                f"({act['total_workout_mins_24h']}m, AZM={act['active_zone_mins_24h']}, steps={act['steps_24h']})",
+                flush=True,
+            )
+
+            now_ts = time.time()
+            if now_ts - self._last_sleep_sync >= self.sleep_interval_secs:
+                start_iso = (now - datetime.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                sleep_pts = ghealth.fetch_datapoints(access, "sleep", start_iso)
+                hr_pts = ghealth.fetch_datapoints(access, "heart-rate", start_iso)
+                labels = ghealth.extract_stage_labels(sleep_pts)
+                hr_rows = ghealth.extract_hr_series(hr_pts)
+                if labels:
+                    self._write_atomic(self.data_dir / f"health-labels-{self.side}.json", labels)
+                if hr_rows:
+                    self._write_atomic(self.data_dir / f"health-hr-{self.side}.json", hr_rows)
+                self._last_sleep_sync = now_ts
+                print(
+                    f"[health:{self.side}] sleep/HR synced: {len(labels)} stage segments, {len(hr_rows)} HR samples",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[health:{self.side}] poll warning: {exc}", flush=True)
+
+    def start(self) -> threading.Thread:
+        def _worker() -> None:
+            while not STOP:
+                self.poll_once()
+                # Sleep in short slices so SIGTERM exits promptly
+                deadline = time.time() + self.activity_interval_secs
+                while not STOP and time.time() < deadline:
+                    time.sleep(min(2.0, max(0.1, deadline - time.time())))
+
+        t = threading.Thread(target=_worker, name="google-health-sync", daemon=True)
+        t.start()
+        return t
 
 
 def http_json(url: str, method: str = "GET", body: Optional[dict] = None) -> dict:
@@ -419,7 +597,12 @@ def ws_send_frame(sock: socket.socket, opcode: int, payload: bytes = b""):
     sock.sendall(bytes(header) + masked)
 
 
-def run_loop(base_url: str, data_dir: Path, push_interval_secs: float):
+def run_loop(
+    base_url: str,
+    data_dir: Path,
+    push_interval_secs: float,
+    health_sync: Optional[GoogleHealthSync] = None,
+):
     u = urllib.parse.urlparse(base_url)
     host = u.hostname or "eight-pod"
     port = u.port or 3000
@@ -427,6 +610,8 @@ def run_loop(base_url: str, data_dir: Path, push_interval_secs: float):
         "left": SideBrain("left", data_dir / "model-left.json"),
         "right": SideBrain("right", data_dir / "model-right.json"),
     }
+    if health_sync is not None:
+        health_sync.start()
     ambient_f: Optional[float] = None
     humidity_pct: Optional[float] = None
     last_state_poll = 0.0
@@ -522,12 +707,14 @@ def run_loop(base_url: str, data_dir: Path, push_interval_secs: float):
                 elif kind == "feedback":
                     side = ev.get("side")
                     if side in brains:
+                        act = health_sync.activity_for(side) if health_sync else None
                         brains[side].on_explicit_feedback(
                             float(ev.get("delta_f", 0.0)),
                             ev.get("stage") or side_meta[side]["stage"],
                             ev.get("ambient_f") if ev.get("ambient_f") is not None else ambient_f,
                             humidity_pct,
                             now_local,
+                            activity=act,
                         )
 
                 # Periodically poll /api/state (every 60s) for stage/restlessness and push nudges
@@ -550,6 +737,7 @@ def run_loop(base_url: str, data_dir: Path, push_interval_secs: float):
                                 "mode": scfg.get("schedule_mode", "fixed"),
                             }
                             brains[s].last_stage = rt.get("adaptive_phase")
+                            act = health_sync.activity_for(s) if health_sync else None
                             brains[s].on_implicit_tick(
                                 now_ts,
                                 now_local,
@@ -558,6 +746,7 @@ def run_loop(base_url: str, data_dir: Path, push_interval_secs: float):
                                 ambient_f,
                                 humidity_pct,
                                 side_meta[s]["target_temp_f"],
+                                activity=act,
                             )
                             if (
                                 brains[s].present
@@ -565,11 +754,18 @@ def run_loop(base_url: str, data_dir: Path, push_interval_secs: float):
                                 and (now_ts - brains[s].last_push_ts) >= push_interval_secs
                             ):
                                 offset_f, conf, reason = brains[s].compute_nudge(
-                                    now_local, side_meta[s]["stage"], ambient_f, humidity_pct
+                                    now_local,
+                                    side_meta[s]["stage"],
+                                    ambient_f,
+                                    humidity_pct,
+                                    activity=act,
                                 )
                                 brains[s].last_pushed_offset = offset_f
                                 brains[s].last_push_ts = now_ts
-                                if brains[s].thermal.n_explicit + brains[s].thermal.n_implicit == 0:
+                                if (
+                                    brains[s].thermal.n_explicit + brains[s].thermal.n_implicit == 0
+                                    and abs(offset_f) < 0.25
+                                ):
                                     reason = f"observing · night #{brains[s].thermal.n_nights + 1}"
                                 http_json(
                                     f"{base_url.rstrip('/')}/api/side/{s}/autopilot",
@@ -602,11 +798,37 @@ def main():
     parser.add_argument("--url", default="http://eight-pod:3000", help="Nocturne Pod HTTP base URL")
     parser.add_argument("--data-dir", default="./nocturne-brain", help="Persistent model state directory")
     parser.add_argument("--push-interval", type=float, default=300.0, help="Seconds between autopilot nudge refreshes")
+    parser.add_argument(
+        "--google-health-token",
+        type=Path,
+        default=None,
+        help="Path to self-contained Google Health OAuth token JSON (defaults to <data-dir>/google_health_token.json)",
+    )
+    parser.add_argument(
+        "--google-health-side",
+        choices=("left", "right"),
+        default="right",
+        help="Which sleeper side receives Google Health workout/activity adaptations",
+    )
+    parser.add_argument(
+        "--health-poll-interval",
+        type=float,
+        default=1800.0,
+        help="Seconds between background Google Health activity polls (default: 1800s / 30m)",
+    )
     args = parser.parse_args()
 
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)
-    run_loop(args.url, Path(args.data_dir), args.push_interval)
+    data_dir = Path(args.data_dir)
+    token_path = args.google_health_token or (data_dir / "google_health_token.json")
+    health_sync = GoogleHealthSync(
+        data_dir=data_dir,
+        token_path=token_path,
+        side=args.google_health_side,
+        activity_interval_secs=args.health_poll_interval,
+    )
+    run_loop(args.url, data_dir, args.push_interval, health_sync=health_sync)
 
 
 if __name__ == "__main__":

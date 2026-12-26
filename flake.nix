@@ -131,14 +131,14 @@
             name = "nocturne-brain";
             runtimeInputs = [ mlPython ];
             text = ''
-              exec python3 ${./companion/nocturne_brain.py} "$@"
+              exec python3 ${./companion}/nocturne_brain.py "$@"
             '';
           };
           stager = pkgs.writeShellApplication {
             name = "nocturne-train-stager";
             runtimeInputs = [ mlPython ];
             text = ''
-              exec python3 ${./companion/train_stager.py} "$@"
+              exec python3 ${./companion}/train_stager.py "$@"
             '';
           };
         }
