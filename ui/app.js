@@ -534,6 +534,28 @@ function renderZoneCard(side) {
     ? `${hrHtml}<span>·</span>${brHtml}`
     : `${hrHtml}${brHtml}`;
 
+  const ext = rt.external_autopilot;
+  const extRemMin = ext?.expires_at ? Math.ceil((Date.parse(ext.expires_at) - Date.now()) / 60000) : 0;
+  const brainHtml = ext && extRemMin > 0
+    ? (() => {
+        const off = Number(ext.offset_f || 0);
+        const offStr = Math.abs(off) < 0.05 ? "+0°" : `${off > 0 ? "+" : "−"}${Math.abs(off).toFixed(1).replace(/\.0$/, "")}°`;
+        const parts = [];
+        if (ext.stage) parts.push(ext.stage);
+        if (ext.reason) parts.push(ext.reason);
+        if (ext.confidence != null) parts.push(`${Math.round(ext.confidence * 100)}%`);
+        parts.push(`${extRemMin}m`);
+        return `
+          <div class="brain-bar">
+            <div class="brain-bar-text">
+              <span class="brain-tag">Brain ${offStr}</span>
+              <span>· ${escapeHtml(parts.join(" · "))}</span>
+            </div>
+            <button class="brain-clear" data-act="clear-brain" data-side="${side}">Clear</button>
+          </div>`;
+      })()
+    : "";
+
   const mockHtml = state.mock_mode ? `
     <div class="mock-bar">
       <button class="pill-btn" data-act="mock-pres" data-side="${side}">${rt.present ? "Leave bed" : "Get in bed"}</button>
@@ -603,6 +625,7 @@ function renderZoneCard(side) {
       ${renderMiniCurveSvg(todaySched, colors.stroke, cfg.schedule_mode || "fixed", cfg.adaptive, rt.bed_entry_at)}
     </div>
 
+    ${brainHtml}
     ${mockHtml}
   `;
 
@@ -1480,6 +1503,41 @@ function renderHardwareView() {
     </div>
   `;
 
+  const brainPanel = document.getElementById("panel-brain");
+  if (brainPanel) {
+    const anyActive = ["left", "right"].some((s) => {
+      const e = state[s].external_autopilot;
+      return e && Date.parse(e.expires_at) > Date.now();
+    });
+    brainPanel.innerHTML = `
+      <div class="panel-title"><span>Companion Brain</span><span class="panel-title-meta">${anyActive ? "Active nudge" : "Standing by"}</span></div>
+      <div class="metrics-grid">
+        ${["left", "right"].map((s) => {
+          const e = state[s].external_autopilot;
+          const rem = e?.expires_at ? Math.ceil((Date.parse(e.expires_at) - Date.now()) / 60000) : 0;
+          if (!e || rem <= 0) {
+            return `
+              <div class="metric-box">
+                <div class="metric-label">${escapeHtml(state.config[s].name)}</div>
+                <div style="font-size:13px;margin-top:6px;color:var(--ink-dim);">Local autopilot · no active brain nudge</div>
+              </div>`;
+          }
+          const off = Number(e.offset_f || 0);
+          const offStr = Math.abs(off) < 0.05 ? "+0°F" : `${off > 0 ? "+" : "−"}${Math.abs(off).toFixed(1).replace(/\.0$/, "")}°F`;
+          return `
+            <div class="metric-box">
+              <div class="metric-label" style="display:flex;justify-content:space-between;align-items:center;">
+                <span>${escapeHtml(state.config[s].name)}</span>
+                <button class="brain-clear" data-act="clear-brain" data-side="${s}">Clear</button>
+              </div>
+              <div class="metric-val" style="color:#c7b4ff;">${offStr}${e.stage ? ` · ${escapeHtml(e.stage)}` : ""}</div>
+              <div style="font-size:12px;margin-top:4px;color:var(--ink-soft);">${escapeHtml(e.reason || "external nudge")}${e.confidence != null ? ` · ${Math.round(e.confidence * 100)}%` : ""} · ${rem}m TTL</div>
+            </div>`;
+        }).join("")}
+      </div>
+    `;
+  }
+
   renderSessionsPanel();
 
   const logHtml = (state.logs || []).slice().reverse().map((l) => {
@@ -1720,6 +1778,8 @@ document.addEventListener("click", (e) => {
       .then(() => toast(`Pulsed ${state.config[side].name}'s side`));
   } else if (act === "dismiss") {
     api(`/api/side/${side}/alarm/dismiss`, "POST").then(() => toast("Alarm dismissed"));
+  } else if (act === "clear-brain") {
+    api(`/api/side/${side}/autopilot`, "DELETE").then(() => toast(`Cleared brain nudge for ${state.config[side].name}`));
   } else if (act === "mock-tap") {
     const taps = Number(btn.dataset.taps);
     api("/api/mock/tap", "POST", { side, taps }).then(() => toast(`Simulated ${taps}× tap on ${side}`));

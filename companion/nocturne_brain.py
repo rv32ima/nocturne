@@ -569,17 +569,18 @@ def run_loop(base_url: str, data_dir: Path, push_interval_secs: float):
                                 )
                                 brains[s].last_pushed_offset = offset_f
                                 brains[s].last_push_ts = now_ts
-                                if brains[s].thermal.n_explicit + brains[s].thermal.n_implicit > 0:
-                                    http_json(
-                                        f"{base_url.rstrip('/')}/api/side/{s}/autopilot",
-                                        method="POST",
-                                        body={
-                                            "offset_f": offset_f,
-                                            "ttl_secs": NUDGE_TTL_SECS,
-                                            "confidence": round(conf, 2),
-                                            "reason": reason,
-                                        },
-                                    )
+                                if brains[s].thermal.n_explicit + brains[s].thermal.n_implicit == 0:
+                                    reason = f"observing · night #{brains[s].thermal.n_nights + 1}"
+                                http_json(
+                                    f"{base_url.rstrip('/')}/api/side/{s}/autopilot",
+                                    method="POST",
+                                    body={
+                                        "offset_f": offset_f,
+                                        "ttl_secs": NUDGE_TTL_SECS,
+                                        "confidence": round(conf, 2),
+                                        "reason": reason,
+                                    },
+                                )
                     except Exception as exc:
                         print(f"[brain] state poll/push warning: {exc}", flush=True)
         except Exception as exc:
