@@ -831,6 +831,10 @@ function renderScheduleView() {
         </select>
       </div>
       <div class="field-row"><label>Duration (sec)</label><input type="number" id="ed-alarm-dur" min="5" max="300" value="${schedDraft.alarm.duration_secs}"/></div>
+      <div class="field-row"><label>Repeat buzzes</label><input type="number" id="ed-alarm-rep" min="1" max="8" value="${schedDraft.alarm.repeat_count ?? 3}"/></div>
+      ${(schedDraft.alarm.repeat_count ?? 3) > 1 ? `
+        <div class="field-row"><label>Repeat every (min)</label><input type="number" id="ed-alarm-rep-int" min="1" max="30" value="${schedDraft.alarm.repeat_interval_minutes ?? 5}"/></div>
+      ` : ""}
       <div class="subcard-sub" style="margin-top:6px;">
         <span>Thermal Wake</span>
         <label class="toggle-label">
@@ -925,6 +929,11 @@ function renderScheduleView() {
     document.getElementById("ed-int-val").textContent = schedDraft.alarm.intensity > 0 ? `${schedDraft.alarm.intensity}%` : "Off";
     schedDraft.alarm.pattern = document.getElementById("ed-alarm-pat").value;
     schedDraft.alarm.duration_secs = Number(document.getElementById("ed-alarm-dur").value) || 60;
+    const prevRep = schedDraft.alarm.repeat_count ?? 3;
+    const repEl = document.getElementById("ed-alarm-rep");
+    if (repEl) schedDraft.alarm.repeat_count = Math.max(1, Math.min(8, Number(repEl.value) || 1));
+    const repIntEl = document.getElementById("ed-alarm-rep-int");
+    if (repIntEl) schedDraft.alarm.repeat_interval_minutes = Math.max(1, Math.min(30, Number(repIntEl.value) || 5));
     schedDraft.alarm.thermal_wake = document.getElementById("ed-alarm-tw").checked;
     const tempEl = document.getElementById("ed-alarm-temp");
     if (tempEl) schedDraft.alarm.temp_f = Number(tempEl.value) || 108;
@@ -943,7 +952,7 @@ function renderScheduleView() {
     ed.querySelectorAll("[data-pt-temp]").forEach((inp) => {
       schedDraft.points[Number(inp.dataset.ptTemp)].temp_f = Number(inp.value) || 82;
     });
-    if (targetId === "ed-alarm-tw") {
+    if (targetId === "ed-alarm-tw" || (targetId === "ed-alarm-rep" && ((prevRep > 1) !== ((schedDraft.alarm.repeat_count ?? 3) > 1)))) {
       resetInputUndoBurst();
       renderScheduleView();
       persistScheduleDraft(true);

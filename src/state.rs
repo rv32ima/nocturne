@@ -301,6 +301,8 @@ pub struct ThermalWakeTracker {
     pub active_key: Option<String>,
     pub dismissed_key: Option<String>,
     pub start_temp_f: Option<f32>,
+    pub active_alarm_key: Option<String>,
+    pub dismissed_alarm_key: Option<String>,
 }
 
 /// Outer-loop cascade PI controller compensating for Frozen MCU's supply-only
@@ -885,6 +887,9 @@ impl AppState {
                 Side::Right => (&mut inner.right, &mut inner.right_wake),
             };
             rt.alarm_ringing = false;
+            if let Some(akey) = wk.active_alarm_key.take() {
+                wk.dismissed_alarm_key = Some(akey);
+            }
             let tw = rt.thermal_wake_active;
             if tw {
                 rt.thermal_wake_active = false;
@@ -905,6 +910,25 @@ impl AppState {
         } else {
             self.broadcast().await;
         }
+    }
+
+    pub async fn mark_alarm_wave_active(&self, side: Side, alarm_key: &str) {
+        let mut g = self.inner.write().await;
+        let wk = match side {
+            Side::Left => &mut g.left_wake,
+            Side::Right => &mut g.right_wake,
+        };
+        wk.active_alarm_key = Some(alarm_key.to_string());
+    }
+
+    pub async fn is_alarm_dismissed(&self, side: Side, alarm_key: &str) -> bool {
+        let g = self.inner.read().await;
+        let wk = match side {
+            Side::Left => &g.left_wake,
+            Side::Right => &g.right_wake,
+        };
+        wk.dismissed_alarm_key.as_deref() == Some(alarm_key)
+            || wk.dismissed_key.as_deref() == Some(alarm_key)
     }
 
     pub async fn is_wake_dismissed(&self, side: Side, alarm_key: &str) -> bool {
@@ -993,6 +1017,9 @@ impl AppState {
             if mark_dismissed {
                 if let Some(k) = wk.active_key.take() {
                     wk.dismissed_key = Some(k);
+                }
+                if let Some(ak) = wk.active_alarm_key.take() {
+                    wk.dismissed_alarm_key = Some(ak);
                 }
             } else {
                 wk.active_key = None;

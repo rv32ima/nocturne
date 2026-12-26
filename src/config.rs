@@ -348,6 +348,12 @@ pub struct AlarmConfig {
     pub ramp_minutes: u16,
     #[serde(default = "default_hold_minutes")]
     pub hold_minutes: u16,
+    /// Number of vibration waves to fire until dismissed or bed exit (default 3, 1 = single buzz).
+    #[serde(default = "default_alarm_repeat_count")]
+    pub repeat_count: u8,
+    /// Minutes between repeat vibration waves (default 5).
+    #[serde(default = "default_alarm_repeat_interval")]
+    pub repeat_interval_minutes: u16,
 }
 
 fn default_alarm_time() -> String {
@@ -365,6 +371,12 @@ fn default_ramp_minutes() -> u16 {
 fn default_hold_minutes() -> u16 {
     15
 }
+fn default_alarm_repeat_count() -> u8 {
+    3
+}
+fn default_alarm_repeat_interval() -> u16 {
+    5
+}
 
 impl Default for AlarmConfig {
     fn default() -> Self {
@@ -378,6 +390,8 @@ impl Default for AlarmConfig {
             temp_f: Some(105.0),
             ramp_minutes: default_ramp_minutes(),
             hold_minutes: default_hold_minutes(),
+            repeat_count: default_alarm_repeat_count(),
+            repeat_interval_minutes: default_alarm_repeat_interval(),
         }
     }
 }
@@ -645,6 +659,8 @@ impl Default for Config {
                         temp_f: Some(108.0),
                         ramp_minutes: default_ramp_minutes(),
                         hold_minutes: default_hold_minutes(),
+                        repeat_count: default_alarm_repeat_count(),
+                        repeat_interval_minutes: default_alarm_repeat_interval(),
                     },
                 },
             );
@@ -675,6 +691,8 @@ impl Default for Config {
                         temp_f: Some(110.0),
                         ramp_minutes: default_ramp_minutes(),
                         hold_minutes: default_hold_minutes(),
+                        repeat_count: default_alarm_repeat_count(),
+                        repeat_interval_minutes: default_alarm_repeat_interval(),
                     },
                 },
             );

@@ -352,33 +352,55 @@ pub fn spawn(state: AppState) {
                         }
                     }
 
-                    // 2b. Vibration alarm at exact effective_alarm_time (skipped if intensity == 0)
-                    if effective_alarm_time == hhmm {
-                        let key = format!("alarm:{}:{minute_stamp}", side.as_str());
-                        if fired_minute_keys.insert(key) {
-                            // Legacy non-thermal-wake mode: apply alarm.temp_f unless a schedule
-                            // point explicitly owns this exact minute.
-                            if !day_sched.alarm.thermal_wake && !sched_set_temp {
-                                if let Some(alarm_temp) = day_sched.alarm.temp_f {
-                                    state.set_side_thermal(side, Some(true), Some(alarm_temp)).await;
+                    // 2b. Multi-wave vibration alarm (wave 1 at effective_alarm_time, follow-up
+                    // waves every repeat_interval_minutes until dismissed or bed exit).
+                    if let Some((wave, rel_min)) =
+                        evaluate_alarm_wave(&day_sched.alarm, effective_alarm_time, &hhmm)
+                    {
+                        let alarm_dt = local - chrono::Duration::minutes(i64::from(rel_min));
+                        let alarm_key = format!(
+                            "{}-{:02}-{:02} {}",
+                            alarm_dt.year(),
+                            alarm_dt.month(),
+                            alarm_dt.day(),
+                            effective_alarm_time
+                        );
+                        let dismissed = state.is_alarm_dismissed(side, &alarm_key).await;
+                        // Wave 1 always fires; follow-up waves stop automatically if dismissed or out of bed.
+                        let allow_wave = !dismissed && (wave == 1 || side_rt.present);
+                        if allow_wave {
+                            let key = format!("alarm:{}:{minute_stamp}", side.as_str());
+                            if fired_minute_keys.insert(key) {
+                                // Legacy non-thermal-wake mode: apply alarm.temp_f on wave 1 unless
+                                // a schedule point explicitly owns this exact minute.
+                                if wave == 1 && !day_sched.alarm.thermal_wake && !sched_set_temp {
+                                    if let Some(alarm_temp) = day_sched.alarm.temp_f {
+                                        state
+                                            .set_side_thermal(side, Some(true), Some(alarm_temp))
+                                            .await;
+                                    }
                                 }
-                            }
-                            if day_sched.alarm.intensity > 0 {
-                                tracing::info!(
-                                    side = side.as_str(),
-                                    time = %hhmm,
-                                    intensity = day_sched.alarm.intensity,
-                                    "Triggering scheduled vibration alarm"
-                                );
-                                state
-                                    .trigger_vibrate(
-                                        side,
-                                        day_sched.alarm.intensity,
-                                        day_sched.alarm.pattern,
-                                        day_sched.alarm.duration_secs,
-                                        true,
-                                    )
-                                    .await;
+                                if day_sched.alarm.intensity > 0 {
+                                    let total_waves = day_sched.alarm.repeat_count.clamp(1, 8);
+                                    state.mark_alarm_wave_active(side, &alarm_key).await;
+                                    tracing::info!(
+                                        side = side.as_str(),
+                                        time = %hhmm,
+                                        wave,
+                                        total_waves,
+                                        intensity = day_sched.alarm.intensity,
+                                        "Triggering scheduled vibration alarm"
+                                    );
+                                    state
+                                        .trigger_vibrate(
+                                            side,
+                                            day_sched.alarm.intensity,
+                                            day_sched.alarm.pattern,
+                                            day_sched.alarm.duration_secs,
+                                            true,
+                                        )
+                                        .await;
+                                }
                             }
                         }
                     }
@@ -415,6 +437,32 @@ fn signed_min_diff(now_min: i32, target_min: i32) -> i32 {
         d += 1440;
     }
     d
+}
+
+/// Evaluate whether `now_hhmm` hits vibration alarm wave `1..=repeat_count`.
+/// Returns `Some((wave_1_based, minutes_since_alarm))`.
+pub fn evaluate_alarm_wave(
+    alarm: &AlarmConfig,
+    alarm_hhmm: &str,
+    now_hhmm: &str,
+) -> Option<(u8, i32)> {
+    if !alarm.enabled {
+        return None;
+    }
+    let alarm_min = parse_hhmm(alarm_hhmm)?;
+    let now_min = parse_hhmm(now_hhmm)?;
+    let rel = signed_min_diff(now_min, alarm_min);
+    let count = i32::from(alarm.repeat_count.clamp(1, 8));
+    let interval = i32::from(alarm.repeat_interval_minutes.clamp(1, 30));
+    if rel < 0 || rel % interval != 0 {
+        return None;
+    }
+    let idx = rel / interval;
+    if idx < count {
+        Some(((idx + 1) as u8, rel))
+    } else {
+        None
+    }
 }
 
 /// Evaluate whether `now_hhmm` falls inside a native thermal wake ramp, peak, hold, or end minute.
@@ -512,6 +560,8 @@ mod tests {
             temp_f: Some(110.0),
             ramp_minutes: 30,
             hold_minutes: 15,
+            repeat_count: 3,
+            repeat_interval_minutes: 5,
         };
         // Outside window
         assert_eq!(evaluate_thermal_wake(&alarm, "08:00", "07:29", 70.0), None);
@@ -548,5 +598,42 @@ mod tests {
             evaluate_thermal_wake(&alarm, "00:10", "23:55", 70.0),
             Some((ThermalWakeAction::Ramp { temp_f: 90.0 }, -15))
         );
+    }
+
+    #[test]
+    fn evaluates_repeating_alarm_waves_and_midnight_wrap() {
+        let alarm = AlarmConfig {
+            enabled: true,
+            time: "08:00".into(),
+            intensity: 100,
+            pattern: AlarmPattern::Double,
+            duration_secs: 60,
+            thermal_wake: true,
+            temp_f: Some(110.0),
+            ramp_minutes: 30,
+            hold_minutes: 15,
+            repeat_count: 3,
+            repeat_interval_minutes: 5,
+        };
+        assert_eq!(evaluate_alarm_wave(&alarm, "08:00", "07:59"), None);
+        assert_eq!(evaluate_alarm_wave(&alarm, "08:00", "08:00"), Some((1, 0)));
+        assert_eq!(evaluate_alarm_wave(&alarm, "08:00", "08:01"), None);
+        assert_eq!(evaluate_alarm_wave(&alarm, "08:00", "08:05"), Some((2, 5)));
+        assert_eq!(evaluate_alarm_wave(&alarm, "08:00", "08:10"), Some((3, 10)));
+        assert_eq!(evaluate_alarm_wave(&alarm, "08:00", "08:15"), None);
+
+        // Midnight wrap: alarm at 23:58 -> wave 2 at 00:03, wave 3 at 00:08
+        assert_eq!(evaluate_alarm_wave(&alarm, "23:58", "23:58"), Some((1, 0)));
+        assert_eq!(evaluate_alarm_wave(&alarm, "23:58", "00:03"), Some((2, 5)));
+        assert_eq!(evaluate_alarm_wave(&alarm, "23:58", "00:08"), Some((3, 10)));
+        assert_eq!(evaluate_alarm_wave(&alarm, "23:58", "00:13"), None);
+
+        // Single buzz mode
+        let single = AlarmConfig {
+            repeat_count: 1,
+            ..alarm
+        };
+        assert_eq!(evaluate_alarm_wave(&single, "08:00", "08:00"), Some((1, 0)));
+        assert_eq!(evaluate_alarm_wave(&single, "08:00", "08:05"), None);
     }
 }
