@@ -707,8 +707,26 @@ function renderScheduleView() {
 
   const alarmLabel = schedDraft.alarm.enabled ? `Alarm · ${schedDraft.alarm.time}` : "Wake Alarm";
 
+  const ADAPTIVE_PRESETS = [
+    { key: "cool", name: "Cool", entry: 70, deep: 67, rem: 75 },
+    { key: "balanced", name: "Balanced", entry: 76, deep: 73, rem: 81 },
+    { key: "warm", name: "Warm", entry: 84, deep: 80, rem: 88 },
+  ];
+  const adaptivePresetsHtml = ADAPTIVE_PRESETS.map((p) => {
+    const active = Math.round(adaptiveDraft.entry_temp_f) === p.entry
+      && Math.round(adaptiveDraft.deep_temp_f) === p.deep
+      && Math.round(adaptiveDraft.late_temp_f) === p.rem;
+    return `
+      <button type="button" class="adaptive-preset-btn ${active ? "active" : ""}" data-ad-preset="${p.key}">
+        <span class="adaptive-preset-name">${p.name}</span>
+        <span class="adaptive-preset-vals">${fmtTemp(p.entry)} · ${fmtTemp(p.deep)} · ${fmtTemp(p.rem)}</span>
+      </button>
+    `;
+  }).join("");
+
   const thermalBodyHtml = isAdaptive
     ? `
+      <div class="adaptive-presets">${adaptivePresetsHtml}</div>
       <div class="field-row"><label>Bedtime prep</label><input type="time" id="ad-prep-time" value="${adaptiveDraft.prep_time}"/></div>
       <div class="field-row"><label>Bedtime & light (°F)</label><input type="number" id="ad-entry-temp" min="55" max="110" value="${Math.round(adaptiveDraft.entry_temp_f)}"/></div>
       <div class="field-row"><label>Deep sleep (°F)</label><input type="number" id="ad-deep-temp" min="55" max="110" value="${Math.round(adaptiveDraft.deep_temp_f)}"/></div>
@@ -797,6 +815,22 @@ function renderScheduleView() {
       </div>
     </div>
   `;
+
+  ed.querySelectorAll("[data-ad-preset]").forEach((btn) => {
+    btn.onclick = () => {
+      const preset = ADAPTIVE_PRESETS.find((p) => p.key === btn.dataset.adPreset);
+      if (!preset || !adaptiveDraft) return;
+      resetInputUndoBurst();
+      pushAdaptiveUndo(schedSide, schedModeDraft, adaptiveDraft, `${preset.name.toLowerCase()} preset`);
+      adaptiveDraft.entry_temp_f = preset.entry;
+      adaptiveDraft.deep_temp_f = preset.deep;
+      adaptiveDraft.late_temp_f = preset.rem;
+      state.config[schedSide].adaptive = structuredClone(adaptiveDraft);
+      renderScheduleView();
+      persistAdaptiveDraft(true);
+      toast(`${preset.name} baseline applied (${fmtTemp(preset.entry)} / ${fmtTemp(preset.deep)} / ${fmtTemp(preset.rem)})`);
+    };
+  });
 
   ed.querySelectorAll("[data-sched-mode]").forEach((btn) => {
     btn.onclick = () => {
