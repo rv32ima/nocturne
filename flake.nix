@@ -7,6 +7,7 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    crane.url = "github:ipetkov/crane";
   };
 
   outputs =
@@ -14,6 +15,7 @@
       self,
       nixpkgs,
       rust-overlay,
+      crane,
     }:
     let
       systems = [
@@ -61,41 +63,49 @@
       );
 
       packages = forAllSystems (
-        { pkgs, system }:
+        { pkgs, ... }:
         let
           cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
           rustBin = pkgs.rust-bin.stable.latest.minimal.override {
             targets = [ "aarch64-unknown-linux-musl" ];
           };
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = rustBin;
-            rustc = rustBin;
+          craneLib = (crane.mkLib pkgs).overrideToolchain rustBin;
+
+          # Keep Cargo/Rust files plus embedded `ui/` assets (`include_str!`) while
+          # allowing `buildDepsOnly` to stay completely cached across src/ui edits.
+          uiFilter = path: _type: builtins.match ".*/ui(/.*)?$" path != null;
+          src = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type: (uiFilter path type) || (craneLib.filterCargoSources path type);
           };
-          commonAttrs = {
+
+          nativeCommon = {
+            inherit src;
+            strictDeps = true;
             pname = cargoToml.package.name;
             version = cargoToml.package.version;
-            src = self;
-            cargoLock.lockFile = ./Cargo.lock;
           };
+          nativeArtifacts = craneLib.buildDepsOnly nativeCommon;
+
+          pod4Common = nativeCommon // {
+            CARGO_BUILD_TARGET = "aarch64-unknown-linux-musl";
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = "rust-lld";
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = "-C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static";
+            doCheck = false;
+          };
+          pod4Artifacts = craneLib.buildDepsOnly pod4Common;
         in
         {
-          default = rustPlatform.buildRustPackage commonAttrs;
-          pod4 = rustPlatform.buildRustPackage (
-            commonAttrs
+          default = craneLib.buildPackage (
+            nativeCommon
             // {
-              CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = "rust-lld";
-              CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = "-C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static";
-              doCheck = false;
-              buildPhase = ''
-                runHook preBuild
-                cargo build --release --offline --target aarch64-unknown-linux-musl -j $NIX_BUILD_CORES
-                runHook postBuild
-              '';
-              installPhase = ''
-                runHook preInstall
-                install -Dm755 target/aarch64-unknown-linux-musl/release/nocturne $out/bin/nocturne
-                runHook postInstall
-              '';
+              cargoArtifacts = nativeArtifacts;
+            }
+          );
+          pod4 = craneLib.buildPackage (
+            pod4Common
+            // {
+              cargoArtifacts = pod4Artifacts;
             }
           );
         }
