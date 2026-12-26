@@ -5,6 +5,7 @@ use crate::config::{AlarmPattern, Side};
 use crate::protocol::frame::encode_frame;
 use crate::protocol::frozen::McuMode;
 
+pub const PIEZO34_HEADER_LEN: usize = 14;
 pub const PIEZO35_HEADER_LEN: usize = 16;
 
 pub fn ping() -> Vec<u8> {
@@ -143,6 +144,10 @@ pub fn parse_packet(payload: &[u8]) -> Option<SensorPacket> {
         0x90 => Some(SensorPacket::JumpAck),
         0xAE => Some(SensorPacket::VibrationEnabled),
         0xAF => Some(SensorPacket::ProbeTempAck),
+        0xAB if payload.len() >= 6 => Some(SensorPacket::PiezoGainAck(
+            u16::from_be_bytes([payload[2], payload[3]]),
+            u16::from_be_bytes([payload[4], payload[5]]),
+        )),
         0xAB if payload.len() >= 5 => Some(SensorPacket::PiezoGainAck(
             u16::from_be_bytes([payload[1], payload[2]]),
             u16::from_be_bytes([payload[3], payload[4]]),
@@ -151,9 +156,11 @@ pub fn parse_packet(payload: &[u8]) -> Option<SensorPacket> {
         0xA1 if payload.len() >= 5 => Some(SensorPacket::PiezoFreqAck(u32::from_be_bytes([
             payload[1], payload[2], payload[3], payload[4],
         ]))),
+        0xA1 if payload.len() >= 2 && payload[1] == 0 => Some(SensorPacket::PiezoFreqAck(0)),
         0xAC if payload.len() >= 2 => Some(SensorPacket::AlarmAck(payload[1])),
         0x33 => parse_capacitance(payload).map(SensorPacket::Capacitance),
         0x32 => parse_piezo32(payload).map(SensorPacket::Piezo),
+        0x34 => parse_piezo34(payload).map(SensorPacket::Piezo),
         0x35 => parse_piezo35(payload).map(SensorPacket::Piezo),
         0x36 if payload.len() >= 3 => {
             let side = Side::from_wire(payload[1])?;
@@ -223,7 +230,74 @@ fn parse_piezo32(payload: &[u8]) -> Option<PiezoBatch> {
     })
 }
 
-/// Pod 4/5 piezo-dual frame (`0x35`), verified against live Pod 4 G0 (`platform I05`) captures:
+/// Pod 4/5 true `piezo-dual` BCG frame (`0x34`), verified via live asymmetric gain (`0x2B`)
+/// probe on Pod 4 G0:
+/// Header (14 bytes): `[0x34, adc(0x41='A' ADS131M02), freq_hz(u32 BE), timestamp_ms(u32 BE), gain(u32 BE)]`.
+/// Body: N × 8-byte pairs of signed 24-bit `i32` BE = `[right, left]` at native `freq_hz` (500 Hz).
+/// Occasional `i32::MAX` (`0x7FFFFFFF`) dropped-sample sentinels are replaced with the previous
+/// valid sample so they never inject spikes into downstream BCG filters.
+fn parse_piezo34(payload: &[u8]) -> Option<PiezoBatch> {
+    if payload.len() < PIEZO34_HEADER_LEN + 8 || payload[0] != 0x34 {
+        return None;
+    }
+    let header_freq = u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    let timestamp_ms = u32::from_be_bytes([payload[6], payload[7], payload[8], payload[9]]);
+    let body = &payload[PIEZO34_HEADER_LEN..];
+    let pairs = body.len() / 8;
+    if pairs == 0 {
+        return None;
+    }
+
+    let mut left = Vec::with_capacity(pairs);
+    let mut right = Vec::with_capacity(pairs);
+    let mut last_r = 0.0f64;
+    let mut last_l = 0.0f64;
+    let mut have_r = false;
+    let mut have_l = false;
+    for p in 0..pairs {
+        let base = p * 8;
+        let rv = i32::from_be_bytes([body[base], body[base + 1], body[base + 2], body[base + 3]]);
+        let lv = i32::from_be_bytes([
+            body[base + 4],
+            body[base + 5],
+            body[base + 6],
+            body[base + 7],
+        ]);
+        let r_f = if rv == i32::MAX || rv == i32::MIN {
+            if have_r { last_r } else { continue }
+        } else {
+            last_r = f64::from(rv);
+            have_r = true;
+            last_r
+        };
+        let l_f = if lv == i32::MAX || lv == i32::MIN {
+            if have_l { last_l } else { continue }
+        } else {
+            last_l = f64::from(lv);
+            have_l = true;
+            last_l
+        };
+        right.push(r_f);
+        left.push(l_f);
+    }
+    if left.is_empty() {
+        return None;
+    }
+
+    Some(PiezoBatch {
+        tag: 0x34,
+        timestamp_ms,
+        nominal_freq_hz: if (50..=2000).contains(&header_freq) {
+            header_freq
+        } else {
+            500
+        },
+        left,
+        right,
+    })
+}
+
+/// Pod 4/5 `lps` barometric pressure frame (`0x35`), verified against live Pod 4 G0 captures:
 /// Header (16 bytes): `[0x35, version(0x02), 6B reserved/flags, freq_hz(u32 BE), timestamp_ms(u32 BE)]`.
 /// Body: N × 16-byte groups of 4 signed `i32` BE channels = `[right2, left2, right1, left1]`.
 /// `right2`/`left2` sit near `0x7FFF` on single-piezo-per-side covers; `right1` (`ch2`) and
@@ -389,5 +463,36 @@ mod tests {
         assert_eq!(parsed.timestamp_ms, 2_215_478);
         assert_eq!(parsed.right, vec![2_188_507.0]);
         assert_eq!(parsed.left, vec![1_103_863.0]);
+    }
+
+    #[test]
+    fn parses_pod4_piezo34_dual_500hz_and_acks() {
+        // Real Pod 4 G0 0x34 piezo-dual header + 2 sample pairs (plus a sentinel)
+        let mut p = Vec::new();
+        p.extend_from_slice(&[0x34, 0x41]);
+        p.extend_from_slice(&500u32.to_be_bytes());
+        p.extend_from_slice(&36_630_519u32.to_be_bytes());
+        p.extend_from_slice(&400u32.to_be_bytes());
+        p.extend_from_slice(&(-495_033i32).to_be_bytes()); // right
+        p.extend_from_slice(&(-451_798i32).to_be_bytes()); // left
+        p.extend_from_slice(&i32::MAX.to_be_bytes()); // sentinel -> hold previous right
+        p.extend_from_slice(&(-451_800i32).to_be_bytes()); // left
+
+        let parsed = parse_piezo34(&p).unwrap();
+        assert_eq!(parsed.tag, 0x34);
+        assert_eq!(parsed.nominal_freq_hz, 500);
+        assert_eq!(parsed.timestamp_ms, 36_630_519);
+        assert_eq!(parsed.right, vec![-495_033.0, -495_033.0]);
+        assert_eq!(parsed.left, vec![-451_798.0, -451_800.0]);
+
+        // Pod 4 6-byte 0xAB gain ack + 2-byte 0xA1 freq ack
+        match parse_packet(&[0xAB, 0x00, 0x01, 0x90, 0x01, 0x90]) {
+            Some(SensorPacket::PiezoGainAck(400, 400)) => {}
+            other => panic!("unexpected gain ack: {other:?}"),
+        }
+        assert!(matches!(
+            parse_packet(&[0xA1, 0x00]),
+            Some(SensorPacket::PiezoFreqAck(0))
+        ));
     }
 }

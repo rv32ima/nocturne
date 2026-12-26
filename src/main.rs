@@ -162,14 +162,17 @@ async fn main() {
         if let Some(bl) = presence.baseline().cloned() {
             evt_state.inner.write().await.hardware.cap_baseline = Some(bl);
         }
-        let mut hr_left = BcgTracker::new(200.0);
-        let mut hr_right = BcgTracker::new(200.0);
+        let mut hr_left = BcgTracker::new(500.0);
+        let mut hr_right = BcgTracker::new(500.0);
         let mut br_left = BreathingTracker::new(200.0);
         let mut br_right = BreathingTracker::new(200.0);
         let mut motion_left = MotionTracker::new(200);
         let mut motion_right = MotionTracker::new(200);
-        let mut last_nominal_hz: u32 = 200;
-        let mut piezo_decim_idx: usize = 0;
+        let mut last_hr_hz: u32 = 500;
+        let mut last_lps_hz: u32 = 200;
+        let mut saw_piezo34 = false;
+        let mut piezo34_acc: (f64, f64, usize) = (0.0, 0.0, 0);
+        let mut lps_decim_idx: usize = 0;
         let mut last_broadcast = Instant::now() - Duration::from_secs(10);
         let mut wake_empty_since: [Option<Instant>; 2] = [None, None];
 
@@ -428,48 +431,113 @@ async fn main() {
                             }
                         }
                         HardwareEvent::Piezo(batch) => {
-                            let ts = if batch.tag == 0x35 { Some(batch.timestamp_ms) } else { None };
-                            if batch.tag == 0x35 {
+                            let is_piezo34 = batch.tag == 0x34;
+                            let is_lps35 = batch.tag == 0x35;
+                            if is_piezo34 {
+                                saw_piezo34 = true;
+                            }
+                            let ts = if is_piezo34 || is_lps35 {
+                                Some(batch.timestamp_ms)
+                            } else {
+                                None
+                            };
+                            if is_lps35 {
                                 presence.update_piezo(&batch.left, &batch.right, batch.nominal_freq_hz);
                             }
                             if evt_state.raw_tx.receiver_count() > 0 {
-                                // Pod 4 0x35 piezo repeats each 50 Hz ADC sample 4x inside the 200 Hz
-                                // frame; decimate by 4x (~50 Hz) to keep off-device archives compact.
-                                let stride = if batch.tag == 0x35 && batch.nominal_freq_hz >= 180 { 4 } else { 1 };
-                                let mut l_out = Vec::with_capacity(batch.left.len() / stride + 1);
-                                let mut r_out = Vec::with_capacity(batch.right.len() / stride + 1);
-                                for (&lv, &rv) in batch.left.iter().zip(batch.right.iter()) {
-                                    if piezo_decim_idx % stride == 0 {
-                                        l_out.push(lv.round() as i32);
-                                        r_out.push(rv.round() as i32);
+                                if is_piezo34 {
+                                    // Pod 4 0x34 true 500 Hz piezo-dual BCG: 5x block-average to 100 Hz
+                                    // anti-aliased archive (preserves full 5-40 Hz J-wave harmonics).
+                                    let stride: usize = if batch.nominal_freq_hz >= 400 { 5 } else { 1 };
+                                    let mut l_out = Vec::with_capacity(batch.left.len() / stride + 1);
+                                    let mut r_out = Vec::with_capacity(batch.right.len() / stride + 1);
+                                    for (&lv, &rv) in batch.left.iter().zip(batch.right.iter()) {
+                                        piezo34_acc.0 += lv;
+                                        piezo34_acc.1 += rv;
+                                        piezo34_acc.2 += 1;
+                                        if piezo34_acc.2 >= stride {
+                                            let d = piezo34_acc.2 as f64;
+                                            l_out.push((piezo34_acc.0 / d).round() as i32);
+                                            r_out.push((piezo34_acc.1 / d).round() as i32);
+                                            piezo34_acc = (0.0, 0.0, 0);
+                                        }
                                     }
-                                    piezo_decim_idx = piezo_decim_idx.wrapping_add(1);
-                                }
-                                if !l_out.is_empty() {
-                                    let hz = (batch.nominal_freq_hz / stride as u32).max(1);
-                                    let _ = evt_state.raw_tx.send(RawSensorEvent::Piezo {
-                                        ts: chrono::Utc::now().timestamp_millis(),
-                                        fw_ts: batch.timestamp_ms,
-                                        hz,
-                                        l: l_out,
-                                        r: r_out,
-                                    });
+                                    if !l_out.is_empty() {
+                                        let hz = (batch.nominal_freq_hz / stride as u32).max(1);
+                                        let _ = evt_state.raw_tx.send(RawSensorEvent::Piezo {
+                                            ts: chrono::Utc::now().timestamp_millis(),
+                                            fw_ts: batch.timestamp_ms,
+                                            hz,
+                                            l: l_out,
+                                            r: r_out,
+                                        });
+                                    }
+                                } else if is_lps35 {
+                                    // Pod 4 0x35 `lps` barometric pressure repeats each 50 Hz sample 4x
+                                    // inside the 200 Hz frame; decimate by 4x (~50 Hz).
+                                    let stride = if batch.nominal_freq_hz >= 180 { 4 } else { 1 };
+                                    let mut l_out = Vec::with_capacity(batch.left.len() / stride + 1);
+                                    let mut r_out = Vec::with_capacity(batch.right.len() / stride + 1);
+                                    for (&lv, &rv) in batch.left.iter().zip(batch.right.iter()) {
+                                        if lps_decim_idx % stride == 0 {
+                                            l_out.push(lv.round() as i32);
+                                            r_out.push(rv.round() as i32);
+                                        }
+                                        lps_decim_idx = lps_decim_idx.wrapping_add(1);
+                                    }
+                                    if !l_out.is_empty() {
+                                        let hz = (batch.nominal_freq_hz / stride as u32).max(1);
+                                        let _ = evt_state.raw_tx.send(RawSensorEvent::Lps {
+                                            ts: chrono::Utc::now().timestamp_millis(),
+                                            fw_ts: batch.timestamp_ms,
+                                            hz,
+                                            l: l_out,
+                                            r: r_out,
+                                        });
+                                    }
+                                } else {
+                                    let l_out: Vec<i32> = batch.left.iter().map(|v| v.round() as i32).collect();
+                                    let r_out: Vec<i32> = batch.right.iter().map(|v| v.round() as i32).collect();
+                                    if !l_out.is_empty() {
+                                        let _ = evt_state.raw_tx.send(RawSensorEvent::Piezo {
+                                            ts: chrono::Utc::now().timestamp_millis(),
+                                            fw_ts: batch.timestamp_ms,
+                                            hz: batch.nominal_freq_hz.max(1),
+                                            l: l_out,
+                                            r: r_out,
+                                        });
+                                    }
                                 }
                             }
-                            if batch.nominal_freq_hz > 0 && batch.nominal_freq_hz != last_nominal_hz {
-                                last_nominal_hz = batch.nominal_freq_hz;
+
+                            let feed_hr = is_piezo34 || !is_lps35 || !saw_piezo34;
+                            let feed_br_motion = !is_piezo34;
+
+                            if feed_hr && batch.nominal_freq_hz > 0 && batch.nominal_freq_hz != last_hr_hz {
+                                last_hr_hz = batch.nominal_freq_hz;
                                 let fs = f64::from(batch.nominal_freq_hz);
                                 hr_left.set_nominal_fs(fs);
                                 hr_right.set_nominal_fs(fs);
+                            }
+                            if feed_br_motion && batch.nominal_freq_hz > 0 && batch.nominal_freq_hz != last_lps_hz {
+                                last_lps_hz = batch.nominal_freq_hz;
+                                let fs = f64::from(batch.nominal_freq_hz);
                                 br_left.set_nominal_fs(fs);
                                 br_right.set_nominal_fs(fs);
                             }
+
                             let (left_present, right_present) = {
                                 let g = evt_state.inner.read().await;
                                 (g.left.present, g.right.present)
                             };
-                            let ml = if left_present {
-                                if batch.tag == 0x35 {
+
+                            let hr_l = (left_present && feed_hr)
+                                .then(|| hr_left.push_batch(&batch.left, ts));
+                            let hr_r = (right_present && feed_hr)
+                                .then(|| hr_right.push_batch(&batch.right, ts));
+
+                            let bm_l = if left_present && feed_br_motion {
+                                if is_lps35 {
                                     motion_left.push_with_partner(
                                         &batch.left,
                                         &batch.right,
@@ -477,7 +545,6 @@ async fn main() {
                                     );
                                 }
                                 Some((
-                                    hr_left.push_batch(&batch.left, ts),
                                     br_left.push_batch(&batch.left),
                                     motion_left.motion_15s(),
                                     motion_left.restlessness_5m(),
@@ -486,8 +553,8 @@ async fn main() {
                             } else {
                                 None
                             };
-                            let mr = if right_present {
-                                if batch.tag == 0x35 {
+                            let bm_r = if right_present && feed_br_motion {
+                                if is_lps35 {
                                     motion_right.push_with_partner(
                                         &batch.right,
                                         &batch.left,
@@ -495,7 +562,6 @@ async fn main() {
                                     );
                                 }
                                 Some((
-                                    hr_right.push_batch(&batch.right, ts),
                                     br_right.push_batch(&batch.right),
                                     motion_right.motion_15s(),
                                     motion_right.restlessness_5m(),
@@ -504,14 +570,27 @@ async fn main() {
                             } else {
                                 None
                             };
-                            if ml.is_some() || mr.is_some() {
+
+                            if hr_l.is_some() || hr_r.is_some() || bm_l.is_some() || bm_r.is_some() {
                                 let mut g = evt_state.inner.write().await;
-                                if let Some((m, br, mot, rest, mature)) = ml {
+                                if let Some(m) = hr_l {
                                     if g.left.present {
                                         g.left.heart_rate_bpm = m.bpm;
                                         g.left.hrv_rmssd_ms = m.rmssd_ms;
                                         g.left.fresh_hr_bpm = m.fresh_bpm;
                                         g.left.fresh_hr_seq = m.fresh_seq;
+                                    }
+                                }
+                                if let Some(m) = hr_r {
+                                    if g.right.present {
+                                        g.right.heart_rate_bpm = m.bpm;
+                                        g.right.hrv_rmssd_ms = m.rmssd_ms;
+                                        g.right.fresh_hr_bpm = m.fresh_bpm;
+                                        g.right.fresh_hr_seq = m.fresh_seq;
+                                    }
+                                }
+                                if let Some((br, mot, rest, mature)) = bm_l {
+                                    if g.left.present {
                                         g.left.breathing_rate_rpm = br.rpm;
                                         g.left.fresh_br_rpm = br.fresh_rpm;
                                         g.left.fresh_br_r = br.fresh_r;
@@ -521,12 +600,8 @@ async fn main() {
                                         g.left.motion_mature_5m = mature;
                                     }
                                 }
-                                if let Some((m, br, mot, rest, mature)) = mr {
+                                if let Some((br, mot, rest, mature)) = bm_r {
                                     if g.right.present {
-                                        g.right.heart_rate_bpm = m.bpm;
-                                        g.right.hrv_rmssd_ms = m.rmssd_ms;
-                                        g.right.fresh_hr_bpm = m.fresh_bpm;
-                                        g.right.fresh_hr_seq = m.fresh_seq;
                                         g.right.breathing_rate_rpm = br.rpm;
                                         g.right.fresh_br_rpm = br.fresh_rpm;
                                         g.right.fresh_br_r = br.fresh_r;

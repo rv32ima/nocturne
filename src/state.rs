@@ -508,6 +508,13 @@ pub enum RawSensorEvent {
         l: Vec<i32>,
         r: Vec<i32>,
     },
+    Lps {
+        ts: i64,
+        fw_ts: u32,
+        hz: u32,
+        l: Vec<i32>,
+        r: Vec<i32>,
+    },
     Cap {
         ts: i64,
         z: [u16; 6],

@@ -449,12 +449,21 @@ async fn run_sensor_loop(
                     while let Some(payload) = decoder.next_payload() {
                         last_rx = Instant::now();
                         link_up = true;
-                        if matches!(sensor::parse_packet(&payload), Some(SensorPacket::Piezo(_))) {
+                        if let Some(SensorPacket::Piezo(p)) = sensor::parse_packet(&payload) {
                             last_piezo = Some(Instant::now());
                             fw_ready = true;
-                            if !stream_already_live {
+                            // Only 0x34 (Pod 4 500 Hz piezo-dual) or 0x32 (Pod 3 piezo) means piezo
+                            // BCG sampling is already active. 0x35 is the Pod 4 `lps` barometric
+                            // pressure stream which runs on boot even before 0x28 startSampling!
+                            if (p.tag == 0x32 || p.tag == 0x34) && !stream_already_live {
                                 stream_already_live = true;
-                                tracing::info!(port = %port_path, baud = fw_baud, "Sensor: live piezo stream detected passively (skipping init & bootloader probe)");
+                                tracing::info!(
+                                    port = %port_path,
+                                    baud = fw_baud,
+                                    tag = format_args!("0x{:02x}", p.tag),
+                                    freq_hz = p.nominal_freq_hz,
+                                    "Sensor: live piezo BCG stream detected passively (skipping init & bootloader probe)"
+                                );
                                 vib_armed.store(true, Ordering::SeqCst);
                                 piezo_gain_ok.store(true, Ordering::SeqCst);
                                 piezo_enabled.store(true, Ordering::SeqCst);
@@ -624,10 +633,17 @@ async fn run_sensor_loop(
                                         SensorPacket::Piezo(p) => {
                                             last_piezo = Some(Instant::now());
                                             fw_ready = true;
-                                            vib_armed.store(true, Ordering::SeqCst);
-                                            piezo_gain_ok.store(true, Ordering::SeqCst);
-                                            piezo_enabled.store(true, Ordering::SeqCst);
-                                            piezo_freq_ok.store(true, Ordering::SeqCst);
+                                            if p.tag == 0x32 || p.tag == 0x34 {
+                                                if !piezo_enabled.swap(true, Ordering::SeqCst) {
+                                                    tracing::info!(
+                                                        tag = format_args!("0x{:02x}", p.tag),
+                                                        freq_hz = p.nominal_freq_hz,
+                                                        "Sensor: live piezo BCG stream active"
+                                                    );
+                                                }
+                                                piezo_gain_ok.store(true, Ordering::SeqCst);
+                                                piezo_freq_ok.store(true, Ordering::SeqCst);
+                                            }
                                             let _ = evt_tx.try_send(HardwareEvent::Piezo(p));
                                         }
                                         SensorPacket::Tap(t) => {
