@@ -188,6 +188,12 @@ function fmtTemp(f, decimals = 0) {
   const val = unit === "celsius" ? fToC(f) : f;
   return `${val.toFixed(decimals)}°`;
 }
+function fmtDelta(df) {
+  const unit = state?.config?.temperature_unit || "fahrenheit";
+  const val = unit === "celsius" ? (df * 5) / 9 : df;
+  const sign = val < 0 ? "−" : "+";
+  return `${sign}${Math.abs(val).toFixed(1)}°`;
+}
 function unitLabel() {
   return (state?.config?.temperature_unit || "fahrenheit") === "celsius" ? "°C" : "°F";
 }
@@ -511,8 +517,12 @@ function renderZoneCard(side) {
     }
   }
 
+  const piTrim =
+    rt.is_on && rt.wire_target_f != null && Math.abs(rt.wire_target_f - rt.target_temp_f) >= 0.3
+      ? ` · PI ${fmtDelta(rt.wire_target_f - rt.target_temp_f)}`
+      : "";
   const waterSub = rt.current_temp_f != null
-    ? `Water ${fmtTemp(rt.current_temp_f, 1)}`
+    ? `Water ${fmtTemp(rt.current_temp_f, 1)}${piTrim}`
     : "Water —";
 
   const dayKey = currentWeekdayKey();
@@ -1369,8 +1379,16 @@ function renderHardwareView() {
   const fmtLoop = (rt) => {
     if (rt.current_temp_c == null) return "—";
     const base = `${rt.current_temp_c.toFixed(2)} °C`;
+    const parts = [];
     if (rt.is_on && rt.return_temp_c != null && rt.supply_temp_c != null) {
-      return `${base} <span style="font-size:12px;color:var(--ink-dim);font-weight:400;">· TEC ${rt.supply_temp_c.toFixed(1)}°</span>`;
+      parts.push(`TEC ${rt.supply_temp_c.toFixed(1)}°`);
+    }
+    if (rt.is_on && rt.wire_target_f != null && Math.abs(rt.wire_target_f - rt.target_temp_f) >= 0.3) {
+      const df = rt.wire_target_f - rt.target_temp_f;
+      parts.push(`PI ${fmtTemp(rt.wire_target_f, 1)} (${fmtDelta(df)})`);
+    }
+    if (parts.length) {
+      return `${base} <span style="font-size:12px;color:var(--ink-dim);font-weight:400;">· ${parts.join(" · ")}</span>`;
     }
     return base;
   };

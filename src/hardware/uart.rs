@@ -195,7 +195,6 @@ async fn run_frozen_loop(
         if let Some((_, ref f)) = last_right_target {
             let _ = port.write_all(f).await;
         }
-        let _ = port.flush().await;
 
         let mut poll_tick = time::interval(Duration::from_secs(10));
         let mut keepalive_tick = time::interval(Duration::from_secs(15));
@@ -221,11 +220,9 @@ async fn run_frozen_loop(
                                         FrozenPacket::Pong(McuMode::Bootloader) => {
                                             tracing::info!("Frozen MCU in bootloader, sending JumpToFirmware");
                                             let _ = port.write_all(&frozen::jump_to_firmware()).await;
-                                            let _ = port.flush().await;
                                         }
                                         FrozenPacket::Pong(McuMode::Firmware) | FrozenPacket::JumpAck => {
                                             let _ = port.write_all(&frozen::get_temperatures()).await;
-                                            let _ = port.flush().await;
                                         }
                                         FrozenPacket::Temperatures(t) => {
                                             let _ = evt_tx.try_send(HardwareEvent::Temperatures(t));
@@ -275,7 +272,6 @@ async fn run_frozen_loop(
                         tracing::warn!(error = %e, "Frozen UART write error");
                         break;
                     }
-                    let _ = port.flush().await;
                 }
                 _ = poll_tick.tick() => {
                     if let Err(e) = port.write_all(&frozen::get_temperatures()).await {
@@ -288,11 +284,9 @@ async fn run_frozen_loop(
                     if let Some((true, ref f)) = last_right_target {
                         let _ = port.write_all(f).await;
                     }
-                    let _ = port.flush().await;
                 }
                 _ = keepalive_tick.tick() => {
                     let _ = port.write_all(&frozen::ping()).await;
-                    let _ = port.flush().await;
                     if last_rx.elapsed() > Duration::from_secs(45) {
                         tracing::warn!("Frozen UART silent >45s, reconnecting");
                         break;
@@ -319,7 +313,6 @@ async fn run_bootloader_handshake(
     let mut bootloader_answered = false;
     for _ in 0..4 {
         let _ = port.write_all(&sensor::ping()).await;
-        let _ = port.flush().await;
         let bl_deadline = Instant::now() + Duration::from_millis(350);
         while Instant::now() < bl_deadline {
             let rem = bl_deadline.saturating_duration_since(Instant::now());
@@ -354,7 +347,6 @@ async fn run_bootloader_handshake(
         "Sensor MCU answered in bootloader @ 38400; querying hwinfo & sending JumpToFirmware"
     );
     let _ = port.write_all(&sensor::get_hardware_info()).await;
-    let _ = port.flush().await;
     let hw_deadline = Instant::now() + Duration::from_millis(300);
     while Instant::now() < hw_deadline {
         let rem = hw_deadline.saturating_duration_since(Instant::now());
@@ -371,7 +363,6 @@ async fn run_bootloader_handshake(
 
     for _ in 0..3 {
         let _ = port.write_all(&sensor::jump_to_firmware()).await;
-        let _ = port.flush().await;
         let mut jumped = false;
         let j_deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < j_deadline {
@@ -680,7 +671,6 @@ async fn run_sensor_loop(
                             tracing::warn!(error = %e, "Sensor UART init write error");
                             break;
                         }
-                        let _ = port.flush().await;
                     }
                 }
                 Some(action) = action_rx.recv() => {
@@ -688,7 +678,6 @@ async fn run_sensor_loop(
                         SensorAction::Vibrate { side, intensity_pct, pattern, duration_secs } => {
                             if !vib_armed.load(Ordering::SeqCst) {
                                 let _ = port.write_all(&sensor::enable_vibration()).await;
-                                let _ = port.flush().await;
                                 time::sleep(Duration::from_millis(120)).await;
                             }
                             if duration_secs <= 3 {
@@ -697,7 +686,6 @@ async fn run_sensor_loop(
                                 port.write_all(&sensor::haptic_pulse(side, intensity_pct, 3)).await
                             } else {
                                 let _ = port.write_all(&sensor::cancel_alarm(side)).await;
-                                let _ = port.flush().await;
                                 time::sleep(Duration::from_millis(120)).await;
                                 port.write_all(&sensor::set_alarm(side, intensity_pct, pattern, duration_secs)).await
                             }
@@ -708,7 +696,6 @@ async fn run_sensor_loop(
                         SensorAction::TapFeedback { side, taps } => {
                             if !vib_armed.load(Ordering::SeqCst) {
                                 let _ = port.write_all(&sensor::enable_vibration()).await;
-                                let _ = port.flush().await;
                                 time::sleep(Duration::from_millis(120)).await;
                             }
                             port.write_all(&sensor::tap_feedback(side, taps)).await
@@ -718,7 +705,6 @@ async fn run_sensor_loop(
                         tracing::warn!(error = %e, "Sensor UART action write failed");
                         break;
                     }
-                    let _ = port.flush().await;
                 }
                 _ = ping_tick.tick() => {
                     // Always send 0x01 keepalive ping so G0 sensor firmware resets its 60s watchdog.
@@ -726,7 +712,6 @@ async fn run_sensor_loop(
                         tracing::warn!(error = %e, "Sensor UART ping write failed");
                         break;
                     }
-                    let _ = port.flush().await;
                     if let Some(t) = last_piezo {
                         if t.elapsed() > Duration::from_secs(30) && last_rx.elapsed() < Duration::from_secs(10) {
                             tracing::warn!("Sensor piezo stream stalled while MCU still responsive; requesting recovery");
@@ -746,7 +731,6 @@ async fn run_sensor_loop(
                             tracing::warn!(error = %e, "Sensor UART probe_temperature write failed");
                             break;
                         }
-                        let _ = port.flush().await;
                     }
                 }
             }
