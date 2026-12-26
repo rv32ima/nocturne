@@ -228,24 +228,27 @@ async fn main() {
                             }
                         }
                         HardwareEvent::FlowrateTemps { left_c, right_c } => {
-                            let mut g = evt_state.inner.write().await;
-                            g.left.return_temp_c = Some(left_c);
-                            g.left.current_temp_c = Some(left_c);
-                            g.left.current_temp_f = Some((c_to_f(left_c) * 10.0).round() / 10.0);
-                            g.right.return_temp_c = Some(right_c);
-                            g.right.current_temp_c = Some(right_c);
-                            g.right.current_temp_f = Some((c_to_f(right_c) * 10.0).round() / 10.0);
-                            if evt_state.raw_tx.receiver_count() > 0 {
-                                let _ = evt_state.raw_tx.send(RawSensorEvent::Thermal {
-                                    ts: chrono::Utc::now().timestamp_millis(),
-                                    left_on: g.left.is_on,
-                                    left_target_f: g.left.target_temp_f,
-                                    left_temp_f: g.left.current_temp_f,
-                                    right_on: g.right.is_on,
-                                    right_target_f: g.right.target_temp_f,
-                                    right_temp_f: g.right.current_temp_f,
-                                });
+                            {
+                                let mut g = evt_state.inner.write().await;
+                                g.left.return_temp_c = Some(left_c);
+                                g.left.current_temp_c = Some(left_c);
+                                g.left.current_temp_f = Some((c_to_f(left_c) * 10.0).round() / 10.0);
+                                g.right.return_temp_c = Some(right_c);
+                                g.right.current_temp_c = Some(right_c);
+                                g.right.current_temp_f = Some((c_to_f(right_c) * 10.0).round() / 10.0);
+                                if evt_state.raw_tx.receiver_count() > 0 {
+                                    let _ = evt_state.raw_tx.send(RawSensorEvent::Thermal {
+                                        ts: chrono::Utc::now().timestamp_millis(),
+                                        left_on: g.left.is_on,
+                                        left_target_f: g.left.target_temp_f,
+                                        left_temp_f: g.left.current_temp_f,
+                                        right_on: g.right.is_on,
+                                        right_target_f: g.right.target_temp_f,
+                                        right_temp_f: g.right.current_temp_f,
+                                    });
+                                }
                             }
+                            evt_state.step_thermal_cascade(left_c, right_c).await;
                         }
                         HardwareEvent::WaterTankPresent(v) => {
                             let changed = {

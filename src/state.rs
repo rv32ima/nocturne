@@ -85,6 +85,8 @@ pub struct SideRuntime {
     pub supply_temp_c: Option<f32>,
     #[serde(default)]
     pub return_temp_c: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_target_f: Option<f32>,
     pub present: bool,
     pub heart_rate_bpm: Option<f32>,
     pub hrv_rmssd_ms: Option<f32>,
@@ -138,6 +140,7 @@ impl Default for SideRuntime {
             current_temp_c: None,
             supply_temp_c: None,
             return_temp_c: None,
+            wire_target_f: None,
             present: false,
             heart_rate_bpm: None,
             hrv_rmssd_ms: None,
@@ -300,6 +303,131 @@ pub struct ThermalWakeTracker {
     pub start_temp_f: Option<f32>,
 }
 
+/// Outer-loop cascade PI controller compensating for Frozen MCU's supply-only
+/// proportional droop and body heat load across the mattress cover.
+#[derive(Debug, Clone, Default)]
+pub struct ThermalCascade {
+    integral_f: f32,
+    last_target_f: Option<f32>,
+    last_tick: Option<Instant>,
+    last_wire_target_f: Option<f32>,
+}
+
+impl ThermalCascade {
+    const DEADBAND_F: f32 = 0.25;
+    const KP: f32 = 0.85;
+    const KI_PER_SEC: f32 = 0.0045;
+    const MIN_TRIM_F: f32 = -6.0;
+    const MAX_TRIM_F: f32 = 4.0;
+    const DEW_MARGIN_F: f32 = 3.0;
+    const SEND_HYSTERESIS_F: f32 = 0.25;
+
+    pub fn reset(&mut self) {
+        self.integral_f = 0.0;
+        self.last_target_f = None;
+        self.last_tick = None;
+        self.last_wire_target_f = None;
+    }
+
+    fn safe_floor(dew_point_f: Option<f32>) -> f32 {
+        dew_point_f
+            .map(|dp| (dp + Self::DEW_MARGIN_F).clamp(55.0, 75.0))
+            .unwrap_or(55.0)
+    }
+
+    pub fn on_user_target(&mut self, enabled: bool, target_f: f32, dew_point_f: Option<f32>) -> f32 {
+        if !enabled {
+            self.reset();
+            return target_f;
+        }
+        if let Some(prev) = self.last_target_f {
+            if (target_f - prev).abs() >= 2.0 {
+                self.integral_f *= 0.5;
+            }
+        }
+        self.last_target_f = Some(target_f);
+        let floor_f = Self::safe_floor(dew_point_f);
+        let trim = self.integral_f.clamp(Self::MIN_TRIM_F, Self::MAX_TRIM_F);
+        let wire = ((target_f + trim).clamp(floor_f, 110.0) * 10.0).round() / 10.0;
+        self.last_wire_target_f = Some(wire);
+        wire
+    }
+
+    /// Advance the cascade PI loop using the latest mattress return water temp.
+    /// Returns `Some(wire_target_f)` when the `0x40` wire setpoint shifted enough to re-send.
+    pub fn step(
+        &mut self,
+        now: Instant,
+        enabled: bool,
+        target_f: f32,
+        return_f: f32,
+        supply_f: Option<f32>,
+        dew_point_f: Option<f32>,
+    ) -> Option<f32> {
+        if !enabled {
+            self.reset();
+            return None;
+        }
+        if let Some(prev) = self.last_target_f {
+            if (target_f - prev).abs() >= 2.0 {
+                self.integral_f *= 0.5;
+            }
+        }
+        self.last_target_f = Some(target_f);
+
+        let dt = self
+            .last_tick
+            .map(|t| now.saturating_duration_since(t).as_secs_f32().clamp(1.0, 30.0))
+            .unwrap_or(10.0);
+        self.last_tick = Some(now);
+
+        let raw_err = return_f - target_f;
+        let err = if raw_err.abs() <= Self::DEADBAND_F {
+            0.0
+        } else {
+            raw_err
+        };
+
+        let floor_f = Self::safe_floor(dew_point_f);
+        let p_term = -Self::KP * err;
+        let prelim_trim = p_term + self.integral_f;
+        let prelim_wire = target_f + prelim_trim;
+
+        let cooling_sat = prelim_trim <= Self::MIN_TRIM_F
+            || prelim_wire <= floor_f
+            || supply_f
+                .zip(self.last_wire_target_f)
+                .map(|(sup, wire)| sup > wire + 3.5)
+                .unwrap_or(false);
+        let heating_sat = prelim_trim >= Self::MAX_TRIM_F
+            || prelim_wire >= 110.0
+            || supply_f
+                .zip(self.last_wire_target_f)
+                .map(|(sup, wire)| sup < wire - 3.5)
+                .unwrap_or(false);
+
+        // Conditional anti-windup: only integrate when not pushing deeper into saturation.
+        if (err > 0.0 && !cooling_sat) || (err < 0.0 && !heating_sat) {
+            self.integral_f = (self.integral_f - Self::KI_PER_SEC * err * dt)
+                .clamp(Self::MIN_TRIM_F, Self::MAX_TRIM_F);
+        }
+
+        let trim = (p_term + self.integral_f).clamp(Self::MIN_TRIM_F, Self::MAX_TRIM_F);
+        let wire = ((target_f + trim).clamp(floor_f, 110.0) * 10.0).round() / 10.0;
+
+        let should_send = self
+            .last_wire_target_f
+            .map(|prev| (wire - prev).abs() >= Self::SEND_HYSTERESIS_F)
+            .unwrap_or(true);
+        if should_send {
+            self.last_wire_target_f = Some(wire);
+            Some(wire)
+        } else {
+            None
+        }
+    }
+}
+
 pub struct AppInner {
     pub config: Config,
     pub config_path: PathBuf,
@@ -313,6 +441,8 @@ pub struct AppInner {
     pub right_wake: ThermalWakeTracker,
     pub left_adaptive_cp: Option<AdaptiveCheckpoint>,
     pub right_adaptive_cp: Option<AdaptiveCheckpoint>,
+    pub left_cascade: ThermalCascade,
+    pub right_cascade: ThermalCascade,
     pub hardware: HardwareTelemetry,
     pub logs: VecDeque<McuLogEntry>,
 }
@@ -475,6 +605,8 @@ impl AppState {
             right_wake: ThermalWakeTracker::default(),
             left_adaptive_cp: persisted.left_adaptive,
             right_adaptive_cp: persisted.right_adaptive,
+            left_cascade: ThermalCascade::default(),
+            right_cascade: ThermalCascade::default(),
             hardware,
             logs: VecDeque::with_capacity(64),
         };
@@ -540,11 +672,17 @@ impl AppState {
     }
 
     pub async fn set_side_thermal(&self, side: Side, enabled: Option<bool>, temp_f: Option<f32>) {
-        let (final_on, final_temp, ps, state_path) = {
-            let mut g = self.inner.write().await;
-            let s = match side {
-                Side::Left => &mut g.left,
-                Side::Right => &mut g.right,
+        let (final_on, wire_temp, ps, state_path) = {
+            let mut guard = self.inner.write().await;
+            let g = &mut *guard;
+            let dew_point_f = g
+                .hardware
+                .condensation
+                .as_ref()
+                .map(|c| c_to_f(c.dew_point_c));
+            let (s, cascade) = match side {
+                Side::Left => (&mut g.left, &mut g.left_cascade),
+                Side::Right => (&mut g.right, &mut g.right_cascade),
             };
             if let Some(on) = enabled {
                 s.is_on = on;
@@ -552,7 +690,9 @@ impl AppState {
             if let Some(t) = temp_f {
                 s.target_temp_f = t.clamp(55.0, 110.0);
             }
-            let out = (s.is_on, s.target_temp_f);
+            let wire = cascade.on_user_target(s.is_on, s.target_temp_f, dew_point_f);
+            s.wire_target_f = if s.is_on { Some(wire) } else { None };
+            let out = (s.is_on, wire);
             let ps = g.to_persisted();
             let path = g.config.state_path.clone();
             (out.0, out.1, ps, path)
@@ -563,10 +703,66 @@ impl AppState {
             .send(HardwareCmd::SetTargetTemp {
                 side,
                 enabled: final_on,
-                temp_f: final_temp,
+                temp_f: wire_temp,
             })
             .await;
         self.broadcast().await;
+    }
+
+    pub async fn step_thermal_cascade(&self, left_return_c: f32, right_return_c: f32) {
+        let now = Instant::now();
+        let updates = {
+            let mut guard = self.inner.write().await;
+            let g = &mut *guard;
+            let dew_point_f = g
+                .hardware
+                .condensation
+                .as_ref()
+                .map(|c| c_to_f(c.dew_point_c));
+
+            let l_ret_f = c_to_f(left_return_c);
+            let l_sup_f = g.left.supply_temp_c.map(c_to_f);
+            let l_on = g.left.is_on;
+            let l_tgt = g.left.target_temp_f;
+            let l_wire = g
+                .left_cascade
+                .step(now, l_on, l_tgt, l_ret_f, l_sup_f, dew_point_f);
+            if !l_on {
+                g.left.wire_target_f = None;
+            } else if let Some(w) = l_wire {
+                g.left.wire_target_f = Some(w);
+            }
+
+            let r_ret_f = c_to_f(right_return_c);
+            let r_sup_f = g.right.supply_temp_c.map(c_to_f);
+            let r_on = g.right.is_on;
+            let r_tgt = g.right.target_temp_f;
+            let r_wire = g
+                .right_cascade
+                .step(now, r_on, r_tgt, r_ret_f, r_sup_f, dew_point_f);
+            if !r_on {
+                g.right.wire_target_f = None;
+            } else if let Some(w) = r_wire {
+                g.right.wire_target_f = Some(w);
+            }
+
+            [(Side::Left, l_on, l_wire), (Side::Right, r_on, r_wire)]
+        };
+
+        for (side, is_on, maybe_wire) in updates {
+            if let Some(wire_f) = maybe_wire {
+                if is_on {
+                    let _ = self
+                        .hw_tx
+                        .send(HardwareCmd::SetTargetTemp {
+                            side,
+                            enabled: true,
+                            temp_f: wire_f,
+                        })
+                        .await;
+                }
+            }
+        }
     }
 
     pub async fn trigger_vibrate(
@@ -1164,5 +1360,79 @@ impl AppState {
             source: source.to_string(),
             line,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn cascade_compensates_body_heat_load_and_respects_dew_point_and_anti_windup() {
+        let mut c = ThermalCascade::default();
+        let t0 = Instant::now();
+
+        // Body warms return loop to 72.1 F on a 69.0 F target (supply 70.4 F, dew point 52.5 F).
+        let w0 = c
+            .step(t0, true, 69.0, 72.1, Some(70.4), Some(52.5))
+            .expect("initial trim command");
+        assert!(w0 < 66.8 && w0 >= 63.0, "expected immediate downward bias, got {w0}");
+
+        // Sustained load over 6 minutes accumulates integral up to the -6.0 F clamp (63.0 F).
+        let mut last_w = w0;
+        for i in 1..=36 {
+            if let Some(w) = c.step(
+                t0 + Duration::from_secs(i * 10),
+                true,
+                69.0,
+                71.5,
+                Some(last_w + 1.5),
+                Some(52.5),
+            ) {
+                last_w = w;
+            }
+        }
+        assert!(
+            (last_w - 63.0).abs() <= ThermalCascade::SEND_HYSTERESIS_F,
+            "expected bounded -6F cooling trim near 63.0 F, got {last_w}"
+        );
+
+        // Dew point floor: if dew point is 63.0 F, floor is 66.0 F (63 + 3 F margin).
+        let w_dew = c
+            .step(
+                t0 + Duration::from_secs(370),
+                true,
+                69.0,
+                72.5,
+                Some(68.0),
+                Some(63.0),
+            )
+            .expect("dew-clamped update");
+        assert!(w_dew >= 66.0, "must never command below dew_point + 3F, got {w_dew}");
+
+        // Powering off resets integrator completely.
+        assert!(c
+            .step(t0 + Duration::from_secs(380), false, 69.0, 72.0, None, None)
+            .is_none());
+        let w_fresh = c.on_user_target(true, 69.0, Some(52.5));
+        assert!((w_fresh - 69.0).abs() < 0.05);
+
+        // TEC saturation anti-windup: when supply lags >3.5F behind wire target, integrator holds.
+        let mut c2 = ThermalCascade::default();
+        let w_init = c2.step(t0, true, 69.0, 72.0, Some(71.0), Some(52.5)).unwrap();
+        let i_after_first = c2.integral_f;
+        let _ = c2.step(
+            t0 + Duration::from_secs(10),
+            true,
+            69.0,
+            72.0,
+            Some(w_init + 4.5),
+            Some(52.5),
+        );
+        assert!(
+            (c2.integral_f - i_after_first).abs() < 1e-6,
+            "integrator should freeze when TEC supply lags >3.5F behind wire setpoint"
+        );
     }
 }
