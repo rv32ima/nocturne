@@ -311,40 +311,59 @@ async fn main() {
                                 ps.save_atomic(&state_path);
                                 force_broadcast = true;
                             }
-                            let mut g = evt_state.inner.write().await;
-                            g.hardware.cap_zones = pstate.zones;
-                            g.hardware.cap_calibrating = pstate.calibrating;
-                            g.hardware.piezo_ptp = presence.piezo_ptps();
-                            if g.left.present != pstate.left {
-                                g.left.present = pstate.left;
-                                if !pstate.left {
-                                    hr_left.reset();
-                                    g.left.heart_rate_bpm = None;
-                                    g.left.hrv_rmssd_ms = None;
+                            let (cancel_left_wake, cancel_right_wake) = {
+                                let mut g = evt_state.inner.write().await;
+                                g.hardware.cap_zones = pstate.zones;
+                                g.hardware.cap_calibrating = pstate.calibrating;
+                                g.hardware.piezo_ptp = presence.piezo_ptps();
+                                let mut cancel_l = false;
+                                let mut cancel_r = false;
+                                if g.left.present != pstate.left {
+                                    g.left.present = pstate.left;
+                                    if !pstate.left {
+                                        hr_left.reset();
+                                        g.left.heart_rate_bpm = None;
+                                        g.left.hrv_rmssd_ms = None;
+                                        if g.left.thermal_wake_active {
+                                            cancel_l = true;
+                                        }
+                                    }
+                                    force_broadcast = true;
                                 }
-                                force_broadcast = true;
-                            }
-                            if g.right.present != pstate.right {
-                                g.right.present = pstate.right;
-                                if !pstate.right {
-                                    hr_right.reset();
-                                    g.right.heart_rate_bpm = None;
-                                    g.right.hrv_rmssd_ms = None;
+                                if g.right.present != pstate.right {
+                                    g.right.present = pstate.right;
+                                    if !pstate.right {
+                                        hr_right.reset();
+                                        g.right.heart_rate_bpm = None;
+                                        g.right.hrv_rmssd_ms = None;
+                                        if g.right.thermal_wake_active {
+                                            cancel_r = true;
+                                        }
+                                    }
+                                    force_broadcast = true;
                                 }
-                                force_broadcast = true;
+                                if evt_state.raw_tx.receiver_count() > 0 {
+                                    let _ = evt_state.raw_tx.send(RawSensorEvent::Cap {
+                                        ts: chrono::Utc::now().timestamp_millis(),
+                                        z: pstate.zones,
+                                        lp: g.left.present,
+                                        rp: g.right.present,
+                                        lhr: g.left.heart_rate_bpm,
+                                        rhr: g.right.heart_rate_bpm,
+                                        lhrv: g.left.hrv_rmssd_ms,
+                                        rhrv: g.right.hrv_rmssd_ms,
+                                        ptp: g.hardware.piezo_ptp,
+                                    });
+                                }
+                                (cancel_l, cancel_r)
+                            };
+                            if cancel_left_wake {
+                                tracing::info!("Left bed exit during thermal wake; ending heat hold");
+                                evt_state.end_thermal_wake(crate::config::Side::Left, true, true).await;
                             }
-                            if evt_state.raw_tx.receiver_count() > 0 {
-                                let _ = evt_state.raw_tx.send(RawSensorEvent::Cap {
-                                    ts: chrono::Utc::now().timestamp_millis(),
-                                    z: pstate.zones,
-                                    lp: g.left.present,
-                                    rp: g.right.present,
-                                    lhr: g.left.heart_rate_bpm,
-                                    rhr: g.right.heart_rate_bpm,
-                                    lhrv: g.left.hrv_rmssd_ms,
-                                    rhrv: g.right.hrv_rmssd_ms,
-                                    ptp: g.hardware.piezo_ptp,
-                                });
+                            if cancel_right_wake {
+                                tracing::info!("Right bed exit during thermal wake; ending heat hold");
+                                evt_state.end_thermal_wake(crate::config::Side::Right, true, true).await;
                             }
                         }
                         HardwareEvent::Piezo(batch) => {

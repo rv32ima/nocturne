@@ -341,7 +341,13 @@ pub struct AlarmConfig {
     #[serde(default = "default_alarm_duration")]
     pub duration_secs: u32,
     #[serde(default)]
+    pub thermal_wake: bool,
+    #[serde(default)]
     pub temp_f: Option<f32>,
+    #[serde(default = "default_ramp_minutes")]
+    pub ramp_minutes: u16,
+    #[serde(default = "default_hold_minutes")]
+    pub hold_minutes: u16,
 }
 
 fn default_alarm_time() -> String {
@@ -353,6 +359,12 @@ fn default_alarm_intensity() -> u8 {
 fn default_alarm_duration() -> u32 {
     60
 }
+fn default_ramp_minutes() -> u16 {
+    30
+}
+fn default_hold_minutes() -> u16 {
+    15
+}
 
 impl Default for AlarmConfig {
     fn default() -> Self {
@@ -362,7 +374,10 @@ impl Default for AlarmConfig {
             intensity: default_alarm_intensity(),
             pattern: AlarmPattern::Double,
             duration_secs: default_alarm_duration(),
-            temp_f: Some(82.0),
+            thermal_wake: false,
+            temp_f: Some(105.0),
+            ramp_minutes: default_ramp_minutes(),
+            hold_minutes: default_hold_minutes(),
         }
     }
 }
@@ -534,7 +549,10 @@ impl Default for Config {
                         intensity: 100,
                         pattern: AlarmPattern::Double,
                         duration_secs: 60,
-                        temp_f: Some(82.0),
+                        thermal_wake: false,
+                        temp_f: Some(108.0),
+                        ramp_minutes: default_ramp_minutes(),
+                        hold_minutes: default_hold_minutes(),
                     },
                 },
             );
@@ -561,7 +579,10 @@ impl Default for Config {
                         intensity: 100,
                         pattern: AlarmPattern::Double,
                         duration_secs: 60,
-                        temp_f: Some(82.0),
+                        thermal_wake: false,
+                        temp_f: Some(110.0),
+                        ramp_minutes: default_ramp_minutes(),
+                        hold_minutes: default_hold_minutes(),
                     },
                 },
             );

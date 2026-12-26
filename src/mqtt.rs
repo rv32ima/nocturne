@@ -121,6 +121,14 @@ async fn subscribe_commands(client: &AsyncClient, cfg: &MqttConfig) {
         format!("{p}/left/target_temp/set"),
         format!("{p}/right/mode/set"),
         format!("{p}/right/target_temp/set"),
+        format!("{p}/left/away/set"),
+        format!("{p}/right/away/set"),
+        format!("{p}/left/skip_alarm/set"),
+        format!("{p}/right/skip_alarm/set"),
+        format!("{p}/left/thermal_wake/set"),
+        format!("{p}/right/thermal_wake/set"),
+        format!("{p}/left/thermal_wake_temp/set"),
+        format!("{p}/right/thermal_wake_temp/set"),
         format!("{p}/prime/press"),
         format!("{p}/left/vibrate/press"),
         format!("{p}/right/vibrate/press"),
@@ -155,6 +163,46 @@ async fn handle_command(state: &AppState, cfg: &MqttConfig, topic: &str, payload
         "right/target_temp/set" => {
             if let Ok(t) = payload.parse::<f32>() {
                 state.set_side_thermal(Side::Right, Some(true), Some(t)).await;
+            }
+        }
+        "left/away/set" => {
+            state
+                .set_side_away(Side::Left, payload.eq_ignore_ascii_case("ON"))
+                .await;
+        }
+        "right/away/set" => {
+            state
+                .set_side_away(Side::Right, payload.eq_ignore_ascii_case("ON"))
+                .await;
+        }
+        "left/skip_alarm/set" => {
+            state
+                .set_side_skip_alarm(Side::Left, payload.eq_ignore_ascii_case("ON"))
+                .await;
+        }
+        "right/skip_alarm/set" => {
+            state
+                .set_side_skip_alarm(Side::Right, payload.eq_ignore_ascii_case("ON"))
+                .await;
+        }
+        "left/thermal_wake/set" => {
+            state
+                .set_side_thermal_wake(Side::Left, payload.eq_ignore_ascii_case("ON"))
+                .await;
+        }
+        "right/thermal_wake/set" => {
+            state
+                .set_side_thermal_wake(Side::Right, payload.eq_ignore_ascii_case("ON"))
+                .await;
+        }
+        "left/thermal_wake_temp/set" => {
+            if let Ok(t) = payload.parse::<f32>() {
+                state.set_side_thermal_wake_temp(Side::Left, t).await;
+            }
+        }
+        "right/thermal_wake_temp/set" => {
+            if let Ok(t) = payload.parse::<f32>() {
+                state.set_side_thermal_wake_temp(Side::Right, t).await;
             }
         }
         "prime/press" => state.trigger_prime().await,
@@ -320,6 +368,105 @@ async fn publish_discovery(client: &AsyncClient, cfg: &MqttConfig, snap: &StateS
                 vib.to_string(),
             )
             .await;
+
+        // Away switch
+        let away_sw = json!({
+            "name": format!("{side_name} Away"),
+            "unique_id": format!("{id}_away_{side_key}"),
+            "device": dev,
+            "availability_topic": avail,
+            "icon": "mdi:airplane",
+            "state_topic": format!("{tp}/{side_key}/away"),
+            "command_topic": format!("{tp}/{side_key}/away/set"),
+        });
+        let _ = client
+            .publish(
+                format!("{dp}/switch/{id}/away_{side_key}/config"),
+                QoS::AtLeastOnce,
+                true,
+                away_sw.to_string(),
+            )
+            .await;
+
+        // Skip next alarm switch (cancels both vibration and thermal wake)
+        let skip_sw = json!({
+            "name": format!("{side_name} Skip Alarm"),
+            "unique_id": format!("{id}_skip_alarm_{side_key}"),
+            "device": dev,
+            "availability_topic": avail,
+            "icon": "mdi:alarm-off",
+            "state_topic": format!("{tp}/{side_key}/skip_alarm"),
+            "command_topic": format!("{tp}/{side_key}/skip_alarm/set"),
+        });
+        let _ = client
+            .publish(
+                format!("{dp}/switch/{id}/skip_alarm_{side_key}/config"),
+                QoS::AtLeastOnce,
+                true,
+                skip_sw.to_string(),
+            )
+            .await;
+
+        // Thermal wake switch
+        let tw_sw = json!({
+            "name": format!("{side_name} Thermal Wake"),
+            "unique_id": format!("{id}_thermal_wake_{side_key}"),
+            "device": dev,
+            "availability_topic": avail,
+            "icon": "mdi:weather-sunset-up",
+            "state_topic": format!("{tp}/{side_key}/thermal_wake"),
+            "command_topic": format!("{tp}/{side_key}/thermal_wake/set"),
+        });
+        let _ = client
+            .publish(
+                format!("{dp}/switch/{id}/thermal_wake_{side_key}/config"),
+                QoS::AtLeastOnce,
+                true,
+                tw_sw.to_string(),
+            )
+            .await;
+
+        // Thermal wake target temperature number
+        let tw_num = json!({
+            "name": format!("{side_name} Thermal Wake Temp"),
+            "unique_id": format!("{id}_thermal_wake_temp_{side_key}"),
+            "device": dev,
+            "availability_topic": avail,
+            "icon": "mdi:thermometer-chevron-up",
+            "unit_of_measurement": "°F",
+            "min": 55,
+            "max": 110,
+            "step": 1,
+            "state_topic": format!("{tp}/{side_key}/thermal_wake_temp"),
+            "command_topic": format!("{tp}/{side_key}/thermal_wake_temp/set"),
+        });
+        let _ = client
+            .publish(
+                format!("{dp}/number/{id}/thermal_wake_temp_{side_key}/config"),
+                QoS::AtLeastOnce,
+                true,
+                tw_num.to_string(),
+            )
+            .await;
+
+        // Thermal wake active binary sensor
+        let tw_act = json!({
+            "name": format!("{side_name} Thermal Wake Active"),
+            "unique_id": format!("{id}_thermal_wake_active_{side_key}"),
+            "device": dev,
+            "availability_topic": avail,
+            "device_class": "running",
+            "icon": "mdi:fire",
+            "state_topic": format!("{tp}/{side_key}/thermal_wake_active"),
+        });
+        let _ = client
+            .publish(
+                format!("{dp}/binary_sensor/{id}/thermal_wake_active_{side_key}/config"),
+                QoS::AtLeastOnce,
+                true,
+                tw_act.to_string(),
+            )
+            .await;
     }
 
     // Water tank, priming, prime button, hub LED, capwater raw, dew point, fans, ambient
@@ -438,7 +585,13 @@ async fn publish_states(
     force: bool,
 ) {
     let tp = &cfg.topic_prefix;
-    for (key, rt) in [("left", &snap.left), ("right", &snap.right)] {
+    let now_utc = chrono::Utc::now();
+    let tz = snap.config.tz();
+    let today_wd = chrono::Datelike::weekday(&now_utc.with_timezone(&tz));
+    for (key, rt, scfg) in [
+        ("left", &snap.left, &snap.config.left),
+        ("right", &snap.right, &snap.config.right),
+    ] {
         let mode = if rt.is_on { "heat_cool" } else { "off" };
         publish_if_changed(client, cache, format!("{tp}/{key}/mode"), mode.into(), force).await;
         publish_if_changed(
@@ -477,6 +630,58 @@ async fn publish_states(
             "null".into()
         };
         publish_if_changed(client, cache, format!("{tp}/{key}/hrv_ms"), hrv, force).await;
+
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/{key}/away"),
+            if scfg.away { "ON" } else { "OFF" }.into(),
+            force,
+        )
+        .await;
+        let skip_on = scfg
+            .overrides
+            .skip_alarm_until
+            .map(|u| now_utc < u)
+            .unwrap_or(false);
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/{key}/skip_alarm"),
+            if skip_on { "ON" } else { "OFF" }.into(),
+            force,
+        )
+        .await;
+        let today_alarm = scfg.schedule_for(today_wd).map(|d| &d.alarm);
+        let tw_on = today_alarm.map(|a| a.thermal_wake).unwrap_or(false);
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/{key}/thermal_wake"),
+            if tw_on { "ON" } else { "OFF" }.into(),
+            force,
+        )
+        .await;
+        let tw_temp = today_alarm
+            .and_then(|a| a.temp_f)
+            .unwrap_or(105.0)
+            .clamp(55.0, 110.0);
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/{key}/thermal_wake_temp"),
+            format!("{tw_temp:.0}"),
+            force,
+        )
+        .await;
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/{key}/thermal_wake_active"),
+            if rt.thermal_wake_active { "ON" } else { "OFF" }.into(),
+            force,
+        )
+        .await;
     }
 
     if let Some(wt) = snap.hardware.water_tank_present {

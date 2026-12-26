@@ -224,11 +224,25 @@ function buildOvernightPoints(sched) {
   return pts;
 }
 
+function scheduleTempAtNightMin(pts, nightMin) {
+  if (!pts.length) return 72;
+  let temp = pts[0].temp_f;
+  for (let i = 0; i < pts.length; i++) {
+    if (hhmmToNightMin(pts[i].time) <= nightMin) {
+      temp = pts[i].temp_f;
+    } else {
+      break;
+    }
+  }
+  return temp;
+}
+
 function renderMiniCurveSvg(sched, accent) {
   const pts = buildOvernightPoints(sched);
   if (!pts.length) return "";
   const w = 320, h = 54, padX = 8, padY = 8;
-  const mapX = (hhmm) => padX + (Math.max(0, Math.min(960, hhmmToNightMin(hhmm))) / 960) * (w - padX * 2);
+  const mapMinX = (nm) => padX + (Math.max(0, Math.min(960, nm)) / 960) * (w - padX * 2);
+  const mapX = (hhmm) => mapMinX(hhmmToNightMin(hhmm));
   const mapY = (f) => (h - padY) - (Math.max(0, Math.min(1, (f - MIN_F) / (MAX_F - MIN_F)))) * (h - padY * 2);
 
   let d = "";
@@ -246,9 +260,29 @@ function renderMiniCurveSvg(sched, accent) {
     ? `<line x1="${mapX(nowStr).toFixed(1)}" y1="2" x2="${mapX(nowStr).toFixed(1)}" y2="${h - 2}" stroke="rgba(255,255,255,0.4)" stroke-dasharray="2 3" stroke-width="1"/>`
     : "";
 
-  const alarmMark = sched.alarm?.enabled
-    ? `<circle cx="${mapX(sched.alarm.time).toFixed(1)}" cy="${mapY(pts[pts.length - 1].temp_f).toFixed(1)}" r="3.2" fill="#eab65d"/>`
-    : "";
+  let alarmMark = "";
+  if (sched.alarm?.enabled) {
+    const aMin = hhmmToNightMin(sched.alarm.time);
+    if (sched.alarm.thermal_wake) {
+      const rampMin = Math.max(0, Number(sched.alarm.ramp_minutes ?? 30));
+      const holdMin = Math.max(0, Number(sched.alarm.hold_minutes ?? 15));
+      const rStart = Math.max(0, aMin - rampMin);
+      const hEnd = Math.min(960, aMin + holdMin);
+      const startF = scheduleTempAtNightMin(pts, rStart);
+      const peakF = Number(sched.alarm.temp_f ?? 105);
+      const x0 = mapMinX(rStart).toFixed(1);
+      const y0 = mapY(startF).toFixed(1);
+      const x1 = mapMinX(aMin).toFixed(1);
+      const y1 = mapY(peakF).toFixed(1);
+      const x2 = mapMinX(hEnd).toFixed(1);
+      alarmMark = `
+        <path d="M ${x0} ${y0} L ${x1} ${y1} L ${x2} ${y1}" fill="none" stroke="#eab65d" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="${x1}" cy="${y1}" r="3.4" fill="#eab65d"/>
+      `;
+    } else {
+      alarmMark = `<circle cx="${mapMinX(aMin).toFixed(1)}" cy="${mapY(scheduleTempAtNightMin(pts, aMin)).toFixed(1)}" r="3.2" fill="#eab65d"/>`;
+    }
+  }
 
   const dots = pts.slice(0, -1).map((p) =>
     `<circle cx="${mapX(p.time).toFixed(1)}" cy="${mapY(p.temp_f).toFixed(1)}" r="2.5" fill="${accent}"/>`
@@ -300,7 +334,9 @@ function renderZoneCard(side) {
   }
 
   let statusWord = "Off";
-  if (rt.is_on) {
+  if (rt.thermal_wake_active) {
+    statusWord = rt.thermal_wake_phase === "ramp" ? "Wake ramp" : "Wake hold";
+  } else if (rt.is_on) {
     if (rt.current_temp_f != null) {
       const diff = rt.target_temp_f - rt.current_temp_f;
       statusWord = diff > 1.2 ? "Warming" : diff < -1.2 ? "Cooling" : "Holding";
@@ -315,7 +351,14 @@ function renderZoneCard(side) {
 
   const dayKey = currentWeekdayKey();
   const todaySched = cfg.schedules?.[dayKey];
-  const alarmStr = todaySched?.alarm?.enabled ? `Alarm ${todaySched.alarm.time}` : "No alarm";
+  const alarmSkipped = cfg.overrides?.skip_alarm_until && Date.parse(cfg.overrides.skip_alarm_until) > Date.now();
+  const alarmStr = !todaySched?.alarm?.enabled
+    ? "No alarm"
+    : alarmSkipped
+      ? "Alarm skipped"
+      : todaySched.alarm.thermal_wake
+        ? `Wake ${todaySched.alarm.time} · ${fmtTemp(todaySched.alarm.temp_f ?? 105)}`
+        : `Alarm ${todaySched.alarm.time}`;
   const hrHtml = rt.present && rt.heart_rate_bpm
     ? `<span class="hr-readout">${Math.round(rt.heart_rate_bpm)} bpm</span>`
     : "";
@@ -372,8 +415,8 @@ function renderZoneCard(side) {
       <button class="pill-btn" data-act="preset" data-side="${side}" data-temp="66">Cool ${fmtTemp(66)}</button>
       <button class="pill-btn" data-act="preset" data-side="${side}" data-temp="82">Neutral ${fmtTemp(82)}</button>
       <button class="pill-btn" data-act="preset" data-side="${side}" data-temp="108">Warm ${fmtTemp(108)}</button>
-      ${rt.alarm_ringing
-        ? `<button class="pill-btn alarm-hot" data-act="dismiss" data-side="${side}">Dismiss alarm</button>`
+      ${rt.alarm_ringing || rt.thermal_wake_active
+        ? `<button class="pill-btn alarm-hot" data-act="dismiss" data-side="${side}">${rt.alarm_ringing ? "Dismiss alarm" : "Stop wake"}</button>`
         : `<button class="pill-btn" data-act="vibrate" data-side="${side}">Pulse</button>`
       }
     </div>
@@ -490,8 +533,8 @@ function renderScheduleView() {
       </div>
       <div class="field-row"><label>Alarm time</label><input type="time" id="ed-alarm-time" value="${schedDraft.alarm.time}"/></div>
       <div class="field-row">
-        <label>Intensity · <span id="ed-int-val">${schedDraft.alarm.intensity}%</span></label>
-        <input type="range" id="ed-alarm-int" min="10" max="100" value="${schedDraft.alarm.intensity}"/>
+        <label>Vibration · <span id="ed-int-val">${schedDraft.alarm.intensity > 0 ? `${schedDraft.alarm.intensity}%` : "Off"}</span></label>
+        <input type="range" id="ed-alarm-int" min="0" max="100" step="5" value="${schedDraft.alarm.intensity}"/>
       </div>
       <div class="field-row">
         <label>Pattern</label>
@@ -501,15 +544,26 @@ function renderScheduleView() {
         </select>
       </div>
       <div class="field-row"><label>Duration (sec)</label><input type="number" id="ed-alarm-dur" min="5" max="300" value="${schedDraft.alarm.duration_secs}"/></div>
-      <div class="field-row"><label>Warm-up temp (°F)</label><input type="number" id="ed-alarm-temp" min="55" max="110" value="${Math.round(schedDraft.alarm.temp_f ?? 82)}"/></div>
-      <div style="display:flex;gap:8px;margin-top:4px;">
+      <div class="subcard-sub" style="margin-top:6px;">
+        <span>Thermal Wake</span>
+        <label class="toggle-label">
+          <input type="checkbox" id="ed-alarm-tw" ${schedDraft.alarm.thermal_wake ? "checked" : ""}/> Ramp heat
+        </label>
+      </div>
+      ${schedDraft.alarm.thermal_wake ? `
+        <div class="field-row"><label>Peak wake temp (°F)</label><input type="number" id="ed-alarm-temp" min="55" max="110" value="${Math.round(schedDraft.alarm.temp_f ?? 108)}"/></div>
+        <div class="field-row"><label>Ramp lead-in (min)</label><input type="number" id="ed-alarm-ramp" min="0" max="120" step="5" value="${schedDraft.alarm.ramp_minutes ?? 30}"/></div>
+        <div class="field-row"><label>Hold after wake (min)</label><input type="number" id="ed-alarm-hold" min="0" max="120" step="5" value="${schedDraft.alarm.hold_minutes ?? 15}"/></div>
+      ` : ""}
+      <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;">
         <button class="btn btn-quiet btn-sm" id="btn-test-alarm">Test alarm (10s)</button>
         <button class="btn btn-quiet btn-sm" id="btn-stop-alarm">Stop</button>
+        <button class="btn btn-quiet btn-sm ${(state.config[schedSide].overrides?.skip_alarm_until && Date.parse(state.config[schedSide].overrides.skip_alarm_until) > Date.now()) ? "alarm-hot" : ""}" id="btn-skip-alarm">${(state.config[schedSide].overrides?.skip_alarm_until && Date.parse(state.config[schedSide].overrides.skip_alarm_until) > Date.now()) ? "Alarm skipped" : "Skip next"}</button>
       </div>
     </div>
   `;
 
-  const sync = () => {
+  const sync = (e) => {
     if (!schedInputBurstOpen) {
       pushScheduleUndo(schedSide, { [schedDay]: schedDraft }, "edit");
       schedInputBurstOpen = true;
@@ -517,6 +571,7 @@ function renderScheduleView() {
     clearTimeout(schedInputBurstTimer);
     schedInputBurstTimer = setTimeout(() => { schedInputBurstOpen = false; }, 1200);
 
+    const prevTw = Boolean(schedDraft.alarm.thermal_wake);
     schedDraft.enabled = document.getElementById("ed-enabled").checked;
     schedDraft.power_on = document.getElementById("ed-on").value;
     schedDraft.on_temp_f = Number(document.getElementById("ed-on-temp").value) || 70;
@@ -524,16 +579,33 @@ function renderScheduleView() {
     schedDraft.alarm.enabled = document.getElementById("ed-alarm-en").checked;
     schedDraft.alarm.time = document.getElementById("ed-alarm-time").value;
     schedDraft.alarm.intensity = Number(document.getElementById("ed-alarm-int").value);
-    document.getElementById("ed-int-val").textContent = `${schedDraft.alarm.intensity}%`;
+    document.getElementById("ed-int-val").textContent = schedDraft.alarm.intensity > 0 ? `${schedDraft.alarm.intensity}%` : "Off";
     schedDraft.alarm.pattern = document.getElementById("ed-alarm-pat").value;
     schedDraft.alarm.duration_secs = Number(document.getElementById("ed-alarm-dur").value) || 60;
-    schedDraft.alarm.temp_f = Number(document.getElementById("ed-alarm-temp").value) || 82;
+    schedDraft.alarm.thermal_wake = document.getElementById("ed-alarm-tw").checked;
+    const tempEl = document.getElementById("ed-alarm-temp");
+    if (tempEl) schedDraft.alarm.temp_f = Number(tempEl.value) || 108;
+    const rampEl = document.getElementById("ed-alarm-ramp");
+    if (rampEl) schedDraft.alarm.ramp_minutes = Math.max(0, Math.min(120, Number(rampEl.value) || 0));
+    const holdEl = document.getElementById("ed-alarm-hold");
+    if (holdEl) schedDraft.alarm.hold_minutes = Math.max(0, Math.min(120, Number(holdEl.value) || 0));
+    if (schedDraft.alarm.thermal_wake && !prevTw) {
+      if (schedDraft.alarm.temp_f == null || schedDraft.alarm.temp_f <= 85) schedDraft.alarm.temp_f = 108;
+      if (schedDraft.alarm.ramp_minutes == null) schedDraft.alarm.ramp_minutes = 30;
+      if (schedDraft.alarm.hold_minutes == null) schedDraft.alarm.hold_minutes = 15;
+    }
     ed.querySelectorAll("[data-pt-time]").forEach((inp) => {
       schedDraft.points[Number(inp.dataset.ptTime)].time = inp.value;
     });
     ed.querySelectorAll("[data-pt-temp]").forEach((inp) => {
       schedDraft.points[Number(inp.dataset.ptTemp)].temp_f = Number(inp.value) || 82;
     });
+    if (e?.target?.id === "ed-alarm-tw") {
+      resetInputUndoBurst();
+      renderScheduleView();
+      persistScheduleDraft(true);
+      return;
+    }
     renderScheduleCurveSvg(schedDraft);
     persistScheduleDraft(false);
   };
@@ -556,13 +628,21 @@ function renderScheduleView() {
   });
   document.getElementById("btn-test-alarm").onclick = () => {
     api(`/api/side/${schedSide}/vibrate`, "POST", {
-      intensity: schedDraft.alarm.intensity,
+      intensity: Math.max(10, schedDraft.alarm.intensity || 80),
       pattern: schedDraft.alarm.pattern,
       duration_secs: 10,
     }).then(() => toast("Testing wake alarm (ramps in ~2.5s)"));
   };
   document.getElementById("btn-stop-alarm").onclick = () => {
-    api(`/api/side/${schedSide}/alarm/dismiss`, "POST").then(() => toast("Vibration stopped"));
+    api(`/api/side/${schedSide}/alarm/dismiss`, "POST").then(() => toast("Alarm stopped"));
+  };
+  document.getElementById("btn-skip-alarm").onclick = () => {
+    const ov = structuredClone(state.config[schedSide].overrides || {});
+    const isSkipped = ov.skip_alarm_until && Date.parse(ov.skip_alarm_until) > Date.now();
+    ov.skip_alarm_until = isSkipped ? null : new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+    api(`/api/side/${schedSide}/override`, "PUT", ov).then(() => {
+      toast(isSkipped ? "Next alarm restored" : "Skipping next alarm + heat ramp");
+    });
   };
 }
 
@@ -637,15 +717,48 @@ function renderScheduleCurveSvg(sched) {
     }
   });
 
-  // Dedicated top alarm lane
+  // Dedicated top alarm lane + integrated thermal wake ramp preview
   const alarmEl = sched.alarm?.enabled ? (() => {
-    const ax = curveMapX(sched.alarm.time, m);
-    const pillW = m.compact ? 94 : 92;
+    const aMin = hhmmToNightMin(sched.alarm.time);
+    const mapMinX = (nm) => m.padL + (Math.max(0, Math.min(960, nm)) / 960) * (m.w - m.padL - m.padR);
+    const ax = mapMinX(aMin);
+    const tw = Boolean(sched.alarm.thermal_wake);
+    const peakF = Number(sched.alarm.temp_f ?? 108);
+    const pillText = tw ? `Wake ${sched.alarm.time} · ${fmtTemp(peakF)}` : `Alarm ${sched.alarm.time}`;
+    const pillW = tw ? (m.compact ? 118 : 116) : (m.compact ? 94 : 92);
     const pillX = Math.max(m.padL, Math.min(m.w - m.padR - pillW, ax - pillW / 2));
+
+    let rampSvg = "";
+    if (tw) {
+      const rampMin = Math.max(0, Number(sched.alarm.ramp_minutes ?? 30));
+      const holdMin = Math.max(0, Number(sched.alarm.hold_minutes ?? 15));
+      const rStart = Math.max(0, aMin - rampMin);
+      const hEnd = Math.min(960, aMin + holdMin);
+      const startF = scheduleTempAtNightMin(pts, rStart);
+      const x0 = mapMinX(rStart);
+      const y0 = curveMapY(startF, m);
+      const x1 = ax;
+      const y1 = curveMapY(peakF, m);
+      const x2 = mapMinX(hEnd);
+      const baseBottom = m.h - m.padB;
+      const cx1 = (x0 + (x1 - x0) * 0.45).toFixed(1);
+      const cx2 = (x0 + (x1 - x0) * 0.65).toFixed(1);
+      const rampPath = rampMin > 0
+        ? `M ${x0.toFixed(1)} ${y0.toFixed(1)} C ${cx1} ${y0.toFixed(1)}, ${cx2} ${y1.toFixed(1)}, ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y1.toFixed(1)}`
+        : `M ${x1.toFixed(1)} ${y0.toFixed(1)} L ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y1.toFixed(1)}`;
+      const rampFill = `${rampPath} L ${x2.toFixed(1)} ${baseBottom.toFixed(1)} L ${x0.toFixed(1)} ${baseBottom.toFixed(1)} Z`;
+      rampSvg = `
+        <path d="${rampFill}" fill="rgba(234,182,93,0.12)"/>
+        <path d="${rampPath}" fill="none" stroke="#eab65d" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="5" fill="#050608" stroke="#eab65d" stroke-width="2.4"/>
+      `;
+    }
+
     return `
+      ${rampSvg}
       <line x1="${ax.toFixed(1)}" y1="28" x2="${ax.toFixed(1)}" y2="${m.h - m.padB}" stroke="rgba(234,182,93,0.55)" stroke-dasharray="3 4" stroke-width="1.25"/>
       <rect x="${pillX.toFixed(1)}" y="5" width="${pillW}" height="21" rx="10.5" fill="rgba(234,182,93,0.16)" stroke="rgba(234,182,93,0.45)" stroke-width="1"/>
-      <text x="${(pillX + pillW / 2).toFixed(1)}" y="19" text-anchor="middle" fill="#f3cd85" font-size="${axisFont}" font-weight="500">Alarm ${sched.alarm.time}</text>
+      <text x="${(pillX + pillW / 2).toFixed(1)}" y="19" text-anchor="middle" fill="#f3cd85" font-size="${axisFont}" font-weight="500">${pillText}</text>
     `;
   })() : "";
 

@@ -70,6 +70,10 @@ pub struct SideRuntime {
     pub heart_rate_bpm: Option<f32>,
     pub hrv_rmssd_ms: Option<f32>,
     pub alarm_ringing: bool,
+    #[serde(default)]
+    pub thermal_wake_active: bool,
+    #[serde(default)]
+    pub thermal_wake_phase: Option<String>,
     pub last_tap_count: Option<u8>,
     pub last_tap_at: Option<DateTime<Utc>>,
 }
@@ -87,6 +91,8 @@ impl Default for SideRuntime {
             heart_rate_bpm: None,
             hrv_rmssd_ms: None,
             alarm_ringing: false,
+            thermal_wake_active: false,
+            thermal_wake_phase: None,
             last_tap_count: None,
             last_tap_at: None,
         }
@@ -220,6 +226,13 @@ pub struct StateSnapshot {
     pub logs: Vec<McuLogEntry>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ThermalWakeTracker {
+    pub active_key: Option<String>,
+    pub dismissed_key: Option<String>,
+    pub start_temp_f: Option<f32>,
+}
+
 pub struct AppInner {
     pub config: Config,
     pub config_path: PathBuf,
@@ -229,6 +242,8 @@ pub struct AppInner {
     pub right: SideRuntime,
     pub left_alarm_gen: u64,
     pub right_alarm_gen: u64,
+    pub left_wake: ThermalWakeTracker,
+    pub right_wake: ThermalWakeTracker,
     pub hardware: HardwareTelemetry,
     pub logs: VecDeque<McuLogEntry>,
 }
@@ -359,6 +374,8 @@ impl AppState {
             right,
             left_alarm_gen: 0,
             right_alarm_gen: 0,
+            left_wake: ThermalWakeTracker::default(),
+            right_wake: ThermalWakeTracker::default(),
             hardware,
             logs: VecDeque::with_capacity(64),
         };
@@ -518,14 +535,187 @@ impl AppState {
     }
 
     pub async fn dismiss_alarm(&self, side: Side) {
-        {
+        let was_thermal_wake = {
             let mut g = self.inner.write().await;
-            match side {
-                Side::Left => g.left.alarm_ringing = false,
-                Side::Right => g.right.alarm_ringing = false,
+            let inner = &mut *g;
+            let (rt, wk) = match side {
+                Side::Left => (&mut inner.left, &mut inner.left_wake),
+                Side::Right => (&mut inner.right, &mut inner.right_wake),
+            };
+            rt.alarm_ringing = false;
+            let tw = rt.thermal_wake_active;
+            if tw {
+                rt.thermal_wake_active = false;
+                rt.thermal_wake_phase = None;
+                wk.dismissed_key = wk.active_key.take();
+                wk.start_temp_f = None;
+            }
+            tw
+        };
+        let _ = self.hw_tx.send(HardwareCmd::CancelVibration { side }).await;
+        if was_thermal_wake {
+            tracing::info!(
+                side = side.as_str(),
+                "Alarm dismissed during thermal wake; turning side off"
+            );
+            self.set_side_thermal(side, Some(false), None).await;
+        } else {
+            self.broadcast().await;
+        }
+    }
+
+    pub async fn is_wake_dismissed(&self, side: Side, alarm_key: &str) -> bool {
+        let g = self.inner.read().await;
+        let wk = match side {
+            Side::Left => &g.left_wake,
+            Side::Right => &g.right_wake,
+        };
+        wk.dismissed_key.as_deref() == Some(alarm_key)
+    }
+
+    pub async fn wake_start_temp(&self, side: Side, alarm_key: &str, fallback_f: f32) -> f32 {
+        let mut g = self.inner.write().await;
+        let inner = &mut *g;
+        let (rt, wk) = match side {
+            Side::Left => (&inner.left, &mut inner.left_wake),
+            Side::Right => (&inner.right, &mut inner.right_wake),
+        };
+        if wk.active_key.as_deref() == Some(alarm_key) {
+            if let Some(t) = wk.start_temp_f {
+                return t;
             }
         }
-        let _ = self.hw_tx.send(HardwareCmd::CancelVibration { side }).await;
+        let start = if rt.is_on {
+            rt.target_temp_f
+        } else {
+            fallback_f
+        }
+        .clamp(55.0, 110.0);
+        wk.active_key = Some(alarm_key.to_string());
+        wk.start_temp_f = Some(start);
+        start
+    }
+
+    pub async fn apply_thermal_wake_step(
+        &self,
+        side: Side,
+        alarm_key: &str,
+        phase: &str,
+        target_temp_f: Option<f32>,
+    ) {
+        let (should_push, should_broadcast) = {
+            let mut g = self.inner.write().await;
+            let inner = &mut *g;
+            let (rt, wk) = match side {
+                Side::Left => (&mut inner.left, &mut inner.left_wake),
+                Side::Right => (&mut inner.right, &mut inner.right_wake),
+            };
+            if wk.dismissed_key.as_deref() == Some(alarm_key) {
+                return;
+            }
+            wk.active_key = Some(alarm_key.to_string());
+            let changed_meta = !rt.thermal_wake_active
+                || rt.thermal_wake_phase.as_deref() != Some(phase);
+            rt.thermal_wake_active = true;
+            rt.thermal_wake_phase = Some(phase.to_string());
+            let push = match target_temp_f {
+                Some(t) => !rt.is_on || (rt.target_temp_f - t).abs() >= 0.5,
+                None => false,
+            };
+            (push, changed_meta)
+        };
+        if should_push {
+            if let Some(t) = target_temp_f {
+                self.set_side_thermal(side, Some(true), Some(t)).await;
+            }
+        } else if should_broadcast {
+            self.broadcast().await;
+        }
+    }
+
+    pub async fn end_thermal_wake(&self, side: Side, turn_off: bool, mark_dismissed: bool) {
+        let was_active = {
+            let mut g = self.inner.write().await;
+            let inner = &mut *g;
+            let (rt, wk) = match side {
+                Side::Left => (&mut inner.left, &mut inner.left_wake),
+                Side::Right => (&mut inner.right, &mut inner.right_wake),
+            };
+            let active = rt.thermal_wake_active;
+            rt.thermal_wake_active = false;
+            rt.thermal_wake_phase = None;
+            if mark_dismissed {
+                if let Some(k) = wk.active_key.take() {
+                    wk.dismissed_key = Some(k);
+                }
+            } else {
+                wk.active_key = None;
+            }
+            wk.start_temp_f = None;
+            active
+        };
+        if was_active {
+            if turn_off {
+                self.set_side_thermal(side, Some(false), None).await;
+            } else {
+                self.broadcast().await;
+            }
+        }
+    }
+
+    pub async fn set_side_away(&self, side: Side, away: bool) {
+        {
+            let mut g = self.inner.write().await;
+            g.config.side_mut(side).away = away;
+            let _ = g.config.save_atomic(&g.config_path);
+        }
+        if away {
+            self.end_thermal_wake(side, true, true).await;
+            self.set_side_thermal(side, Some(false), None).await;
+        } else {
+            self.broadcast().await;
+        }
+    }
+
+    pub async fn set_side_skip_alarm(&self, side: Side, skip: bool) {
+        {
+            let mut g = self.inner.write().await;
+            g.config.side_mut(side).overrides.skip_alarm_until = if skip {
+                Some(Utc::now() + chrono::Duration::hours(24))
+            } else {
+                None
+            };
+            let _ = g.config.save_atomic(&g.config_path);
+        }
+        if skip {
+            self.end_thermal_wake(side, true, true).await;
+        }
+        self.broadcast().await;
+    }
+
+    pub async fn set_side_thermal_wake(&self, side: Side, enabled: bool) {
+        {
+            let mut g = self.inner.write().await;
+            for sched in g.config.side_mut(side).schedules.values_mut() {
+                sched.alarm.thermal_wake = enabled;
+            }
+            let _ = g.config.save_atomic(&g.config_path);
+        }
+        if !enabled {
+            self.end_thermal_wake(side, false, false).await;
+        }
+        self.broadcast().await;
+    }
+
+    pub async fn set_side_thermal_wake_temp(&self, side: Side, temp_f: f32) {
+        let clamped = temp_f.clamp(55.0, 110.0).round();
+        {
+            let mut g = self.inner.write().await;
+            for sched in g.config.side_mut(side).schedules.values_mut() {
+                sched.alarm.temp_f = Some(clamped);
+            }
+            let _ = g.config.save_atomic(&g.config_path);
+        }
         self.broadcast().await;
     }
 
@@ -563,7 +753,7 @@ impl AppState {
     }
 
     pub async fn handle_cover_tap(&self, side: Side, count: u8) {
-        let (action, feedback, curr_on, curr_temp, ringing) = {
+        let (action, feedback, curr_on, curr_temp, ringing, thermal_wake) = {
             let mut g = self.inner.write().await;
             let inner = &mut *g;
             let (side_rt, side_cfg) = match side {
@@ -584,12 +774,14 @@ impl AppState {
                 side_rt.is_on,
                 side_rt.target_temp_f,
                 side_rt.alarm_ringing,
+                side_rt.thermal_wake_active,
             )
         };
 
         // Pod 4 Sensor MCU firmware automatically stops a ringing alarm on any >= 2 tap;
-        // mirror that here so double/triple/quad tap dismisses cleanly instead of shifting temp.
-        if ringing && count >= 2 {
+        // mirror that here (and also end a thermal wake hold on >= 2 tap) so dismissing wake
+        // alarms never shifts temperature or leaves the bed baking.
+        if (ringing || thermal_wake) && count >= 2 {
             self.dismiss_alarm(side).await;
             return;
         }

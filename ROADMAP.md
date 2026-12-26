@@ -4,15 +4,9 @@ Nocturne already replaces the stock Pod 4 cloud/C++/.NET/Node stack with a singl
 
 The next big step is closing the gap with Eight Sleep's Autopilot — without cloud ML black boxes, subscriptions, or eMMC-thrashing databases. Everything below is built on deterministic, inspectable rules driven by the live sensors Nocturne already reads in memory (6-zone capacitance presence, 24-bit piezo BCG/motion, and cover ambient temperature/humidity), with hard temperature guardrails and clear explanations for every automatic adjustment.
 
-## Phase 1: Native Thermal Wake Alarm
+## Phase 1: Native Thermal Wake Alarm (Shipped)
 
-Right now, a "heat alarm" (ramping the mattress warm to wake up gently) has to be faked as a separate manual temperature point in the thermal schedule. Moving or skipping an alarm leaves the heat blast firing at the old time.
-
-- **Unified alarm config:** Extend `AlarmConfig` with `thermal_wake: bool`, `temp_f: f32`, `ramp_minutes: u16` (default `30`), and `hold_minutes: u16` (default `15`).
-- **Smooth lead-in ramp:** Starting `ramp_minutes` before `alarm.time`, smoothly interpolate the side's target temperature from the active schedule target up to `alarm.temp_f`, peaking right at `alarm.time`.
-- **Automatic override tracking:** Shifting an alarm (`alarm_time_override`) or skipping it (`skip_alarm_until`) automatically shifts or cancels the thermal ramp too.
-- **Instant shutoff on wake:** Dismissing the alarm (cover tap or UI `Stop`) or exiting the bed (`present == false`) immediately ends the heat hold instead of baking an empty mattress.
-- **UI & MQTT:** Render the warm-up ramp directly into the amber Alarm marker on the Schedules curve editor, and expose alarm skip / thermal wake controls over Home Assistant MQTT discovery.
+Unified wake alarms now fold thermal warm-up directly into `AlarmConfig` (`thermal_wake`, `temp_f`, `ramp_minutes`, `hold_minutes`), with smooth 1 °F lead-in ramping peaking at `alarm.time`, automatic shift/cancel with alarm overrides & skips, instant heat shutoff on alarm dismissal (cover tap or UI) or bed exit (`present == false`), amber ramp visualization in the Schedules curve editor & Bedside mini-curve, and Home Assistant MQTT controls (`Away`, `Skip Alarm`, `Thermal Wake`, `Thermal Wake Temp`, `Thermal Wake Active`).
 
 ## Phase 2: Bedtime-Relative Adaptive Schedules (Local Autopilot)
 

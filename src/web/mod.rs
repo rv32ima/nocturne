@@ -211,16 +211,7 @@ async fn set_side_away(
     Json(req): Json<AwayReq>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let side = parse_side(&side)?;
-    {
-        let mut g = state.inner.write().await;
-        g.config.side_mut(side).away = req.away;
-        let _ = g.config.save_atomic(&g.config_path);
-    }
-    if req.away {
-        state.set_side_thermal(side, Some(false), None).await;
-    } else {
-        state.broadcast().await;
-    }
+    state.set_side_away(side, req.away).await;
     Ok(Json(state.snapshot().await))
 }
 
@@ -268,10 +259,17 @@ async fn update_override(
     Json(ov): Json<SideOverride>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let side = parse_side(&side)?;
+    let skipped = ov
+        .skip_alarm_until
+        .map(|u| chrono::Utc::now() < u)
+        .unwrap_or(false);
     {
         let mut g = state.inner.write().await;
         g.config.side_mut(side).overrides = ov;
         let _ = g.config.save_atomic(&g.config_path);
+    }
+    if skipped {
+        state.end_thermal_wake(side, true, true).await;
     }
     state.broadcast().await;
     Ok(Json(state.snapshot().await))
@@ -287,6 +285,12 @@ async fn update_day_schedule(
     for pt in &mut sched.points {
         pt.temp_f = pt.temp_f.clamp(55.0, 110.0);
     }
+    if let Some(t) = sched.alarm.temp_f {
+        sched.alarm.temp_f = Some(t.clamp(55.0, 110.0));
+    }
+    sched.alarm.intensity = sched.alarm.intensity.min(100);
+    sched.alarm.ramp_minutes = sched.alarm.ramp_minutes.min(120);
+    sched.alarm.hold_minutes = sched.alarm.hold_minutes.min(120);
     {
         let mut g = state.inner.write().await;
         g.config.side_mut(side).schedules.insert(day, sched);

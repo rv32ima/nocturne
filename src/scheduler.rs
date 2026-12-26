@@ -8,7 +8,7 @@ use std::time::Duration;
 use chrono::{Datelike, Timelike, Utc};
 use tokio::time;
 
-use crate::config::{DaySchedule, Side};
+use crate::config::{AlarmConfig, DaySchedule, Side};
 use crate::state::AppState;
 
 pub fn spawn(state: AppState) {
@@ -99,37 +99,194 @@ pub fn spawn(state: AppState) {
                         })
                         .unwrap_or(day_sched.alarm.time.as_str());
 
+                    // 2a. Native Thermal Wake Alarm (smooth lead-in ramp + peak + post-wake hold)
+                    if day_sched.alarm.thermal_wake {
+                        if let Some((prelim_action, rel_min)) = evaluate_thermal_wake(
+                            &day_sched.alarm,
+                            effective_alarm_time,
+                            &hhmm,
+                            day_sched.on_temp_f,
+                        ) {
+                            let alarm_dt = local - chrono::Duration::minutes(i64::from(rel_min));
+                            let alarm_key = format!(
+                                "{}-{:02}-{:02} {}",
+                                alarm_dt.year(),
+                                alarm_dt.month(),
+                                alarm_dt.day(),
+                                effective_alarm_time
+                            );
+                            if !state.is_wake_dismissed(side, &alarm_key).await {
+                                let wake_tick_key =
+                                    format!("twake:{}:{minute_stamp}", side.as_str());
+                                if fired_minute_keys.insert(wake_tick_key) {
+                                    let start_f = state
+                                        .wake_start_temp(side, &alarm_key, day_sched.on_temp_f)
+                                        .await;
+                                    let action = evaluate_thermal_wake(
+                                        &day_sched.alarm,
+                                        effective_alarm_time,
+                                        &hhmm,
+                                        start_f,
+                                    )
+                                    .map(|(a, _)| a)
+                                    .unwrap_or(prelim_action);
+                                    match action {
+                                        ThermalWakeAction::Ramp { temp_f } => {
+                                            tracing::info!(
+                                                side = side.as_str(),
+                                                time = %hhmm,
+                                                alarm = %effective_alarm_time,
+                                                temp_f,
+                                                "Thermal wake ramp step"
+                                            );
+                                            state
+                                                .apply_thermal_wake_step(
+                                                    side,
+                                                    &alarm_key,
+                                                    "ramp",
+                                                    Some(temp_f),
+                                                )
+                                                .await;
+                                        }
+                                        ThermalWakeAction::Peak { temp_f } => {
+                                            tracing::info!(
+                                                side = side.as_str(),
+                                                time = %hhmm,
+                                                temp_f,
+                                                "Thermal wake peak reached"
+                                            );
+                                            state
+                                                .apply_thermal_wake_step(
+                                                    side,
+                                                    &alarm_key,
+                                                    "hold",
+                                                    Some(temp_f),
+                                                )
+                                                .await;
+                                        }
+                                        ThermalWakeAction::Hold => {
+                                            state
+                                                .apply_thermal_wake_step(
+                                                    side,
+                                                    &alarm_key,
+                                                    "hold",
+                                                    None,
+                                                )
+                                                .await;
+                                        }
+                                        ThermalWakeAction::Finish => {
+                                            tracing::info!(
+                                                side = side.as_str(),
+                                                time = %hhmm,
+                                                "Thermal wake hold finished; turning side off"
+                                            );
+                                            state.end_thermal_wake(side, true, false).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2b. Vibration alarm at exact effective_alarm_time (skipped if intensity == 0)
                     if effective_alarm_time == hhmm {
                         let key = format!("alarm:{}:{minute_stamp}", side.as_str());
                         if fired_minute_keys.insert(key) {
-                            tracing::info!(
-                                side = side.as_str(),
-                                time = %hhmm,
-                                intensity = day_sched.alarm.intensity,
-                                "Triggering scheduled vibration alarm"
-                            );
-                            // Don't overwrite an explicit thermal schedule point at the same minute
-                            // (e.g. a manual 110F heat-alarm step at 08:00).
-                            if !sched_set_temp {
+                            // Legacy non-thermal-wake mode: apply alarm.temp_f unless a schedule
+                            // point explicitly owns this exact minute.
+                            if !day_sched.alarm.thermal_wake && !sched_set_temp {
                                 if let Some(alarm_temp) = day_sched.alarm.temp_f {
                                     state.set_side_thermal(side, Some(true), Some(alarm_temp)).await;
                                 }
                             }
-                            state
-                                .trigger_vibrate(
-                                    side,
-                                    day_sched.alarm.intensity,
-                                    day_sched.alarm.pattern,
-                                    day_sched.alarm.duration_secs,
-                                    true,
-                                )
-                                .await;
+                            if day_sched.alarm.intensity > 0 {
+                                tracing::info!(
+                                    side = side.as_str(),
+                                    time = %hhmm,
+                                    intensity = day_sched.alarm.intensity,
+                                    "Triggering scheduled vibration alarm"
+                                );
+                                state
+                                    .trigger_vibrate(
+                                        side,
+                                        day_sched.alarm.intensity,
+                                        day_sched.alarm.pattern,
+                                        day_sched.alarm.duration_secs,
+                                        true,
+                                    )
+                                    .await;
+                            }
                         }
                     }
                 }
             }
         }
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ThermalWakeAction {
+    Ramp { temp_f: f32 },
+    Peak { temp_f: f32 },
+    Hold,
+    Finish,
+}
+
+fn parse_hhmm(s: &str) -> Option<i32> {
+    let (h, m) = s.split_once(':')?;
+    let hh: i32 = h.parse().ok()?;
+    let mm: i32 = m.parse().ok()?;
+    if (0..24).contains(&hh) && (0..60).contains(&mm) {
+        Some(hh * 60 + mm)
+    } else {
+        None
+    }
+}
+
+fn signed_min_diff(now_min: i32, target_min: i32) -> i32 {
+    let mut d = now_min - target_min;
+    if d > 720 {
+        d -= 1440;
+    } else if d < -720 {
+        d += 1440;
+    }
+    d
+}
+
+/// Evaluate whether `now_hhmm` falls inside a native thermal wake ramp, peak, hold, or end minute.
+/// Returns `Some((action, rel_minutes_from_alarm))`.
+pub fn evaluate_thermal_wake(
+    alarm: &AlarmConfig,
+    effective_alarm_hhmm: &str,
+    now_hhmm: &str,
+    start_temp_f: f32,
+) -> Option<(ThermalWakeAction, i32)> {
+    if !alarm.enabled || !alarm.thermal_wake {
+        return None;
+    }
+    let now_min = parse_hhmm(now_hhmm)?;
+    let alarm_min = parse_hhmm(effective_alarm_hhmm)?;
+    let rel = signed_min_diff(now_min, alarm_min);
+    let ramp = i32::from(alarm.ramp_minutes.min(120));
+    let hold = i32::from(alarm.hold_minutes.min(120));
+    let end_min = hold.max(1);
+    let peak = alarm.temp_f.unwrap_or(105.0).clamp(55.0, 110.0);
+
+    if ramp > 0 && rel >= -ramp && rel < 0 {
+        let frac = (rel + ramp) as f32 / (ramp as f32);
+        let step = (start_temp_f + frac * (peak - start_temp_f))
+            .round()
+            .clamp(55.0, 110.0);
+        Some((ThermalWakeAction::Ramp { temp_f: step }, rel))
+    } else if rel == 0 {
+        Some((ThermalWakeAction::Peak { temp_f: peak }, rel))
+    } else if hold > 0 && rel > 0 && rel < hold {
+        Some((ThermalWakeAction::Hold, rel))
+    } else if rel == end_min {
+        Some((ThermalWakeAction::Finish, rel))
+    } else {
+        None
+    }
 }
 
 /// Returns `Some((power_on, optional_target_temp_f))` if `hhmm` matches a schedule event.
@@ -151,7 +308,7 @@ pub fn evaluate_schedule_trigger(sched: &DaySchedule, hhmm: &str) -> Option<(boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::TempPoint;
+    use crate::config::{AlarmPattern, TempPoint};
 
     #[test]
     fn matches_power_on_points_and_off() {
@@ -177,5 +334,55 @@ mod tests {
         assert_eq!(evaluate_schedule_trigger(&sched, "08:00"), Some((true, Some(110.0))));
         assert_eq!(evaluate_schedule_trigger(&sched, "10:00"), Some((false, None)));
         assert_eq!(evaluate_schedule_trigger(&sched, "03:00"), None);
+    }
+
+    #[test]
+    fn evaluates_thermal_wake_ramp_peak_hold_and_midnight_wrap() {
+        let alarm = AlarmConfig {
+            enabled: true,
+            time: "08:00".into(),
+            intensity: 100,
+            pattern: AlarmPattern::Double,
+            duration_secs: 60,
+            thermal_wake: true,
+            temp_f: Some(110.0),
+            ramp_minutes: 30,
+            hold_minutes: 15,
+        };
+        // Outside window
+        assert_eq!(evaluate_thermal_wake(&alarm, "08:00", "07:29", 70.0), None);
+        // Start of ramp (-30m)
+        assert_eq!(
+            evaluate_thermal_wake(&alarm, "08:00", "07:30", 70.0),
+            Some((ThermalWakeAction::Ramp { temp_f: 70.0 }, -30))
+        );
+        // Midpoint (-15m): 70 + 0.5*(110-70) = 90
+        assert_eq!(
+            evaluate_thermal_wake(&alarm, "08:00", "07:45", 70.0),
+            Some((ThermalWakeAction::Ramp { temp_f: 90.0 }, -15))
+        );
+        // Peak at alarm time (0m)
+        assert_eq!(
+            evaluate_thermal_wake(&alarm, "08:00", "08:00", 70.0),
+            Some((ThermalWakeAction::Peak { temp_f: 110.0 }, 0))
+        );
+        // Hold (+5m)
+        assert_eq!(
+            evaluate_thermal_wake(&alarm, "08:00", "08:05", 70.0),
+            Some((ThermalWakeAction::Hold, 5))
+        );
+        // Finish (+15m)
+        assert_eq!(
+            evaluate_thermal_wake(&alarm, "08:00", "08:15", 70.0),
+            Some((ThermalWakeAction::Finish, 15))
+        );
+        // Past finish (+16m)
+        assert_eq!(evaluate_thermal_wake(&alarm, "08:00", "08:16", 70.0), None);
+
+        // Midnight-crossing override (alarm at 00:10, now at 23:55 -> -15m -> 90F!)
+        assert_eq!(
+            evaluate_thermal_wake(&alarm, "00:10", "23:55", 70.0),
+            Some((ThermalWakeAction::Ramp { temp_f: 90.0 }, -15))
+        );
     }
 }
