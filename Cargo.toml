@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "nocturne-replay"
 path = "src/bin/nocturne-replay.rs"
 
+[[bin]]
+name = "nocturne-frozen-emu"
+path = "src/bin/nocturne-frozen-emu.rs"
+
 [dependencies]
 axum = { version = "0.8", features = ["ws", "json"] }
 chrono = { version = "0.4", features = ["serde"] }
