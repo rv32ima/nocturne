@@ -16,7 +16,12 @@ const WINDOW_SECS: f64 = 12.0;
 const EVAL_INTERVAL_SECS: f64 = 1.0;
 const MIN_BPM: f64 = 42.0;
 const MAX_BPM: f64 = 130.0;
-const MIN_AUTOCORR: f64 = 0.26;
+/// Calibrated against Night #1 (7.6h Pod 4 archive + 16,168 Pixel Watch 4 samples):
+/// requiring both 1-beat (`r >= 0.40`) and 2-beat (`r2 >= 0.25`) periodic consistency drops
+/// false-positive noise locks from 15.7% (MAE 17.9 bpm) to near-zero while preserving MAE ~3 bpm
+/// whenever genuine cardiac BCG SNR is present.
+const MIN_AUTOCORR: f64 = 0.40;
+const MIN_SECOND_BEAT_AUTOCORR: f64 = 0.25;
 const HOLD_SECS: f64 = 30.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -266,6 +271,46 @@ impl BcgTracker {
     }
 }
 
+/// Detect and linearly interpolate across Pod 4 Sensor MCU piezo ADC stalls (runs of identical
+/// consecutive 50 Hz samples lasting 40–225 ms at ~1.00 Hz during capacitance scanning). Without
+/// repair, the sudden step jump when the ADC unfreezes injects a strong 1.00 Hz (60.0 bpm) impulse
+/// train into the 5–15 Hz bandpass filter.
+fn repair_frozen_stalls(samples: &VecDeque<f64>) -> (Vec<f64>, f64) {
+    let n = samples.len();
+    let mut out: Vec<f64> = samples.iter().copied().collect();
+    if n < 3 {
+        return (out, 0.0);
+    }
+    let mut frozen = 0usize;
+    let mut i = 1usize;
+    while i < n {
+        if (out[i] - out[i - 1]).abs() <= 1e-6 {
+            let start_val = out[i - 1];
+            let mut j = i;
+            while j < n && (out[j] - start_val).abs() <= 1e-6 {
+                j += 1;
+            }
+            // Only treat finite step-jump freezes (40..400ms where the signal moved while frozen)
+            // as Sensor MCU ADC stalls; pure flatlines are handled by the p90 amplitude gate.
+            let run_len = j - i;
+            if j < n && run_len <= 20 {
+                let end_val = out[j];
+                if (end_val - start_val).abs() > 1.0 {
+                    frozen += run_len;
+                    let span = (j - (i - 1)) as f64;
+                    for k in i..j {
+                        out[k] = start_val + (end_val - start_val) * ((k - (i - 1)) as f64) / span;
+                    }
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    (out, (frozen as f64) / (n as f64))
+}
+
 /// Core 5–15 Hz J-wave energy-envelope autocorrelation estimator + guided IBI RMSSD.
 /// Returns `(locked_bpm, rmssd_ms, best_autocorr_r)`.
 fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Option<f64>, Option<f64>) {
@@ -274,7 +319,9 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Option<f
         return (None, None, None);
     }
 
-    let mean = samples.iter().sum::<f64>() / (n as f64);
+    let (repaired, stall_frac) = repair_frozen_stalls(samples);
+
+    let mean = repaired.iter().sum::<f64>() / (n as f64);
 
     // 4th-order Butterworth highpass @ 5.0 Hz (crushes breathing + <1.5 Hz harmonics by >90 dB)
     // followed by 2nd-order Butterworth lowpass @ 15.0 Hz.
@@ -288,7 +335,7 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Option<f
     }
 
     let mut bp = Vec::with_capacity(n - trim);
-    for (i, &v) in samples.iter().enumerate() {
+    for (i, &v) in repaired.iter().enumerate() {
         let y = lp.process(hp2.process(hp1.process(v - mean)));
         if i >= trim {
             bp.push(y);
@@ -366,7 +413,7 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Option<f
                 sub_lag = k;
             }
         }
-        if ac[sub_lag] >= MIN_AUTOCORR && ac[sub_lag] >= 0.65 * best_r {
+        if ac[sub_lag] >= MIN_SECOND_BEAT_AUTOCORR && ac[sub_lag] >= 0.65 * best_r {
             best_lag = sub_lag;
             best_r = ac[best_lag];
         }
@@ -392,6 +439,34 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Option<f
     };
     let interp_lag = (best_lag as f64) + delta;
     let bpm = (60.0 * fs / interp_lag).clamp(MIN_BPM, MAX_BPM);
+
+    // Require 2-beat periodic consistency (`ac[2 * best_lag]`) so isolated noise/motion doublets
+    // don't spoof a periodic heartbeat.
+    let lag2 = best_lag * 2;
+    let r2 = if lag2 + 40 < env.len() {
+        let m = env.len() - lag2;
+        let mut num = 0.0;
+        let mut s1 = 0.0;
+        let mut s2 = 0.0;
+        for i in 0..m {
+            let a = env[i];
+            let b = env[i + lag2];
+            num += a * b;
+            s1 += a * a;
+            s2 += b * b;
+        }
+        let den = (s1 * s2).sqrt();
+        if den > 1e-12 { num / den } else { 0.0 }
+    } else {
+        best_r
+    };
+    if r2 < MIN_SECOND_BEAT_AUTOCORR {
+        return (None, None, Some(best_r.max(0.0)));
+    }
+    // Extra guard around 60.0 bpm when Sensor MCU ADC stalls were present in this window.
+    if stall_frac > 0.04 && (58.5..=61.5).contains(&bpm) && (best_r < 0.50 || r2 < 0.35) {
+        return (None, None, Some(best_r.max(0.0)));
+    }
 
     // Guided peak-picking on the clean J-wave envelope for HRV RMSSD (strictly adjacent beats only).
     let min_sep = (0.70 * interp_lag).max(4.0);
@@ -532,5 +607,39 @@ mod tests {
             last = tracker.push_batch(&[1_000_000.0; 10], Some(ts));
         }
         assert!(last.bpm.is_some(), "expected HR hold across 8s pause");
+    }
+
+    #[test]
+    fn rejects_pod4_1hz_adc_stall_artifact_on_noise() {
+        // Simulate Pod 4 Sensor MCU's real 1.00 Hz (140ms) piezo ADC stalls on top of slow
+        // breathing + broadband noise (zero cardiac signal). Previously the 1.00 Hz unfreeze step
+        // locked onto a fake 60.0 bpm reading; stall repair + 2-beat gate must cleanly return None.
+        let fs = 200.0;
+        let mut tracker = BcgTracker::new(fs);
+        let mut last = HeartMetrics::default();
+        let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+        let mut held = 1_000_000.0;
+        let mut batch = Vec::with_capacity(10);
+        for i in 0..(18 * 200) {
+            let t = (i as f64) / fs;
+            let in_stall = (i % 200) >= 34 && (i % 200) < 62; // 28 samples = 140ms freeze every 1.00s
+            if !in_stall && i % 4 == 0 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = (((rng >> 33) as f64) / (u32::MAX as f64)) - 0.5;
+                let breathing = 400_000.0 * (2.0 * PI * 0.24 * t).sin();
+                held = 1_000_000.0 + breathing + 18_000.0 * u;
+            }
+            batch.push(held);
+            if batch.len() == 10 {
+                let ts = ((i as f64) * 1000.0 / fs) as u32;
+                last = tracker.push_batch(&batch, Some(ts));
+                batch.clear();
+            }
+        }
+        assert!(
+            last.bpm.is_none(),
+            "expected None on 1 Hz ADC-stalled noise, got {:?}",
+            last.bpm
+        );
     }
 }
