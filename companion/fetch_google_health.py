@@ -270,10 +270,10 @@ FILTER_FIELD = {
     "sleep": "sleep.interval.end_time",
     "heart-rate": "heart_rate.sample_time.physical_time",
     "exercise": "exercise.interval.end_time",
-    "active-zone-minutes": "active_zone_minutes.interval.end_time",
-    "steps": "steps.interval.end_time",
-    "active-minutes": "active_minutes.interval.end_time",
-    "calories-in-heart-rate-zone": "calories_in_heart_rate_zone.interval.end_time",
+    "active-zone-minutes": "active_zone_minutes.interval.start_time",
+    "steps": "steps.interval.start_time",
+    "active-minutes": "active_minutes.interval.start_time",
+    "calories-in-heart-rate-zone": "calories_in_heart_rate_zone.interval.start_time",
 }
 
 
@@ -493,20 +493,21 @@ def fetch_activity_summary(
     now = now_utc or dt.datetime.now(dt.timezone.utc)
     start_iso = (now - dt.timedelta(hours=lookback_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def _safe_fetch(dtype: str, reconcile: bool = False) -> List[Dict[str, Any]]:
+    def _safe_fetch(dtype: str, reconcile: bool = True) -> List[Dict[str, Any]]:
         try:
             return fetch_datapoints(access_token, dtype, start_iso, reconcile=reconcile, max_pages=10)
         except RuntimeError as exc:
             # 403 means scope missing; surface that clearly so callers know to re-run --auth
             if "HTTP 403" in str(exc) or "PERMISSION_DENIED" in str(exc):
                 raise
+            print(f"[health] {dtype} fetch skipped: {exc}", file=sys.stderr, flush=True)
             return []
 
     exercises = _safe_fetch("exercise", reconcile=False)
-    azm = _safe_fetch("active-zone-minutes", reconcile=False)
+    azm = _safe_fetch("active-zone-minutes", reconcile=True)
     if not azm:
         azm = _safe_fetch("active-minutes", reconcile=False)
-    steps = _safe_fetch("steps", reconcile=False)
+    steps = _safe_fetch("steps", reconcile=True)
     return summarize_activity(exercises, azm, steps, now_utc=now)
 
 
