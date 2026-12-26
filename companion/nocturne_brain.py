@@ -16,9 +16,13 @@ SPDX-License-Identifier: GPL-3.0-only
 import argparse
 import base64
 import datetime
+import hashlib
+import html
+import http.server
 import json
 import math
 import os
+import secrets
 import signal
 import socket
 import struct
@@ -469,9 +473,40 @@ class GoogleHealthSync:
         self.sleep_interval_secs = max(1800.0, sleep_interval_secs)
         self._lock = threading.Lock()
         self._activity: Optional[Dict[str, Any]] = None
+        self._last_sync_at: Optional[str] = None
+        self._last_error: Optional[str] = None
         self._last_sleep_sync = 0.0
+        self._last_sleep_segments = 0
+        self._last_hr_samples = 0
         self._warned_missing = False
         self._load_cached_activity()
+
+    def status_dict(self) -> Dict[str, Any]:
+        with self._lock:
+            act = dict(self._activity) if self._activity else None
+            last_sync = self._last_sync_at
+            last_err = self._last_error
+            sleep_segs = self._last_sleep_segments
+            hr_n = self._last_hr_samples
+        has_token = self.token_path.exists()
+        scopes = ""
+        if has_token:
+            try:
+                tok = json.loads(self.token_path.read_text(encoding="utf-8"))
+                scopes = str(tok.get("scope", ""))
+            except Exception:
+                pass
+        return {
+            "side": self.side,
+            "connected": has_token and last_err is None,
+            "has_token": has_token,
+            "scopes": scopes,
+            "last_sync_at": last_sync,
+            "last_error": last_err,
+            "sleep_segments": sleep_segs,
+            "hr_samples": hr_n,
+            "activity": act,
+        }
 
     def _activity_cache_path(self) -> Path:
         return self.data_dir / f"health-activity-{self.side}.json"
@@ -530,6 +565,8 @@ class GoogleHealthSync:
             act = ghealth.fetch_activity_summary(access, now_utc=now, lookback_hours=24)
             with self._lock:
                 self._activity = act
+                self._last_sync_at = now.isoformat()
+                self._last_error = None
             self._write_atomic(self._activity_cache_path(), act)
             print(
                 f"[health:{self.side}] activity synced: strain={act['day_strain']:.2f} "
@@ -549,12 +586,17 @@ class GoogleHealthSync:
                     self._write_atomic(self.data_dir / f"health-labels-{self.side}.json", labels)
                 if hr_rows:
                     self._write_atomic(self.data_dir / f"health-hr-{self.side}.json", hr_rows)
+                with self._lock:
+                    self._last_sleep_segments = len(labels)
+                    self._last_hr_samples = len(hr_rows)
                 self._last_sleep_sync = now_ts
                 print(
                     f"[health:{self.side}] sleep/HR synced: {len(labels)} stage segments, {len(hr_rows)} HR samples",
                     flush=True,
                 )
         except Exception as exc:
+            with self._lock:
+                self._last_error = str(exc)
             print(f"[health:{self.side}] poll warning: {exc}", flush=True)
 
     def start(self) -> threading.Thread:
@@ -597,11 +639,288 @@ def ws_send_frame(sock: socket.socket, opcode: int, payload: bytes = b""):
     sock.sendall(bytes(header) + masked)
 
 
+def _load_oauth_client_env(token_path: Path) -> Tuple[Optional[str], Optional[str]]:
+    cid = os.environ.get("GOOGLE_HEALTH_CLIENT_ID")
+    csec = os.environ.get("GOOGLE_HEALTH_CLIENT_SECRET")
+    if cid and csec:
+        return cid.strip(), csec.strip()
+    if token_path.exists():
+        try:
+            tok = json.loads(token_path.read_text(encoding="utf-8"))
+            if tok.get("client_id") and tok.get("client_secret"):
+                return str(tok["client_id"]).strip(), str(tok["client_secret"]).strip()
+        except Exception:
+            pass
+    return None, None
+
+
+def start_control_http_server(
+    bind_addr: str,
+    public_url: str,
+    brains: Dict[str, SideBrain],
+    health_sync: GoogleHealthSync,
+) -> Optional[threading.Thread]:
+    """Serve pitch-black OLED status & self-service Google Health OAuth over loopback (behind Tailscale HTTPS)."""
+    if not bind_addr:
+        return None
+    host, _, port_s = bind_addr.rpartition(":")
+    host = host or "127.0.0.1"
+    port = int(port_s) if port_s else 8765
+    pub = public_url.rstrip("/")
+    pending_oauth: Dict[str, Tuple[str, float]] = {}
+    oauth_lock = threading.Lock()
+
+    class BrainHttpHandler(http.server.BaseHTTPRequestHandler):
+        def _send_html(self, status: int, body: str) -> None:
+            raw = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_json(self, status: int, obj: Any) -> None:
+            raw = json.dumps(obj, indent=2).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _redirect(self, location: str) -> None:
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/api/status":
+                self._send_json(
+                    200,
+                    {
+                        "public_url": pub,
+                        "health": health_sync.status_dict(),
+                        "sides": {
+                            s: {
+                                "present": b.present,
+                                "last_stage": b.last_stage,
+                                "last_pushed_offset": b.last_pushed_offset,
+                                "n_explicit": b.thermal.n_explicit,
+                                "n_implicit": b.thermal.n_implicit,
+                                "n_nights": b.thermal.n_nights,
+                                "weights": b.thermal.human_summary(),
+                                "bedtime": b.bedtime.to_dict()["predictions"],
+                            }
+                            for s, b in brains.items()
+                        },
+                    },
+                )
+                return
+
+            if path == "/privacy":
+                self._send_html(
+                    200,
+                    "<html><body style='background:#000;color:#ddd;font-family:system-ui;max-width:640px;margin:48px auto;line-height:1.6'>"
+                    "<h2>Nocturne Brain — Privacy Policy</h2>"
+                    "<p>Nocturne Brain is a private, self-hosted personal automation service running on the owner's own hardware. "
+                    "Google Health sleep, heart-rate, and activity data is read strictly to personalize local mattress temperature "
+                    "control and train local sleep-stage models. Data is never sold, shared with third parties, or uploaded to external servers.</p>"
+                    "</body></html>",
+                )
+                return
+
+            if path == "/terms":
+                self._send_html(
+                    200,
+                    "<html><body style='background:#000;color:#ddd;font-family:system-ui;max-width:640px;margin:48px auto;line-height:1.6'>"
+                    "<h2>Nocturne Brain — Terms of Service</h2>"
+                    "<p>Personal, non-commercial, self-hosted open-source software (GPL-3.0-only). Provided as-is.</p>"
+                    "</body></html>",
+                )
+                return
+
+            if path == "/auth/start":
+                if ghealth is None:
+                    self._send_html(500, "<pre>fetch_google_health module unavailable</pre>")
+                    return
+                cid, csec = _load_oauth_client_env(health_sync.token_path)
+                if not cid or not csec:
+                    self._send_html(
+                        500,
+                        "<html><body style='background:#000;color:#f88;font-family:system-ui;padding:40px'>"
+                        "<h2>Missing OAuth client credentials</h2>"
+                        "<p>Set GOOGLE_HEALTH_CLIENT_ID and GOOGLE_HEALTH_CLIENT_SECRET via sops EnvironmentFile.</p>"
+                        "</body></html>",
+                    )
+                    return
+                state = secrets.token_urlsafe(24)
+                verifier = secrets.token_urlsafe(48)
+                challenge = (
+                    base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+                    .decode("ascii")
+                    .rstrip("=")
+                )
+                now_ts = time.time()
+                with oauth_lock:
+                    # Prune stale pending flows (>10 min)
+                    for k in [k for k, (_, ts) in pending_oauth.items() if now_ts - ts > 600]:
+                        pending_oauth.pop(k, None)
+                    pending_oauth[state] = (verifier, now_ts)
+                params = {
+                    "client_id": cid,
+                    "redirect_uri": f"{pub}/auth/callback",
+                    "response_type": "code",
+                    "scope": " ".join(ghealth.SCOPES),
+                    "access_type": "offline",
+                    "prompt": "consent",
+                    "state": state,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                }
+                self._redirect(f"{ghealth.AUTH_URL}?{urllib.parse.urlencode(params)}")
+                return
+
+            if path == "/auth/callback":
+                if ghealth is None:
+                    self._send_html(500, "<pre>fetch_google_health module unavailable</pre>")
+                    return
+                err = (qs.get("error") or [None])[0]
+                code = (qs.get("code") or [None])[0]
+                state = (qs.get("state") or [None])[0]
+                if err:
+                    self._send_html(400, f"<body style='background:#000;color:#f88;padding:40px'>OAuth error: {html.escape(err)}</body>")
+                    return
+                with oauth_lock:
+                    entry = pending_oauth.pop(state or "", None)
+                if not code or entry is None:
+                    self._send_html(400, "<body style='background:#000;color:#f88;padding:40px'>Invalid or expired OAuth state — try Connect again.</body>")
+                    return
+                verifier, _ = entry
+                cid, csec = _load_oauth_client_env(health_sync.token_path)
+                if not cid or not csec:
+                    self._send_html(500, "<body style='background:#000;color:#f88;padding:40px'>Missing OAuth client credentials.</body>")
+                    return
+                try:
+                    tok = ghealth.post_form(
+                        ghealth.TOKEN_URL,
+                        {
+                            "code": code,
+                            "client_id": cid,
+                            "client_secret": csec,
+                            "redirect_uri": f"{pub}/auth/callback",
+                            "grant_type": "authorization_code",
+                            "code_verifier": verifier,
+                        },
+                    )
+                    tok["obtained_at"] = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+                    tok["client_id"] = cid
+                    tok["client_secret"] = csec
+                    ghealth.save_token(health_sync.token_path, tok)
+                    # Force immediate sync in background
+                    health_sync._last_sleep_sync = 0.0
+                    threading.Thread(target=health_sync.poll_once, daemon=True).start()
+                    self._redirect("/?connected=1")
+                except Exception as exc:
+                    self._send_html(500, f"<body style='background:#000;color:#f88;padding:40px'>Token exchange failed: {html.escape(str(exc))}</body>")
+                return
+
+            if path == "/":
+                hs = health_sync.status_dict()
+                act = hs.get("activity") or {}
+                connected_banner = (
+                    "<div style='padding:10px 14px;border-radius:10px;background:#0a2a16;border:1px solid #1e6b3a;color:#86efac;margin-bottom:16px'>"
+                    "Google Health connected & syncing in background :3</div>"
+                    if qs.get("connected")
+                    else ""
+                )
+                status_color = "#4ade80" if hs["connected"] else ("#f87171" if hs["last_error"] else "#9ca3af")
+                status_text = (
+                    "Connected"
+                    if hs["connected"]
+                    else (f"Error: {hs['last_error']}" if hs["last_error"] else "Not connected")
+                )
+                workouts_html = ""
+                for w in act.get("workouts") or []:
+                    workouts_html += (
+                        f"<div style='color:#cbd5e1;font-size:13px'>• {html.escape(str(w.get('type')))} — "
+                        f"{w.get('duration_mins')}m · {w.get('azm')} AZM · {w.get('kcal')} kcal</div>"
+                    )
+                if not workouts_html:
+                    workouts_html = "<div style='color:#64748b;font-size:13px'>No structured workouts in last 24h</div>"
+
+                side_cards = ""
+                for s, b in brains.items():
+                    w_items = " ".join(f"{k}:{v:+.2f}" for k, v in b.thermal.human_summary().items() if abs(v) > 0.01)
+                    side_cards += (
+                        f"<div class='card'><div class='lbl'>{s.upper()} SIDE</div>"
+                        f"<div class='val'>{b.last_pushed_offset:+.1f}°F · {html.escape(str(b.last_stage or 'idle'))}</div>"
+                        f"<div class='sub'>nights={b.thermal.n_nights} explicit={b.thermal.n_explicit} implicit={b.thermal.n_implicit}</div>"
+                        f"<div class='sub' style='font-family:monospace;margin-top:6px'>{html.escape(w_items or 'prior baseline')}</div></div>"
+                    )
+
+                page = f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nocturne Brain</title>
+<style>
+body{{background:#000;color:#e5e7eb;font-family:-apple-system,system-ui,sans-serif;max-width:680px;margin:0 auto;padding:28px 18px}}
+h1{{font-size:22px;font-weight:600;margin:0 0 6px;letter-spacing:-0.02em}}
+.sub{{color:#8892a6;font-size:13px}}
+.card{{background:#0a0a0c;border:1px solid #1c1f26;border-radius:16px;padding:18px;margin-top:14px}}
+.lbl{{font-size:11px;letter-spacing:0.08em;color:#6b7280;margin-bottom:6px}}
+.val{{font-size:18px;font-weight:600}}
+.row{{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}}
+.btn{{display:inline-block;padding:10px 16px;border-radius:10px;text-decoration:none;font-weight:600;font-size:14px;border:none;cursor:pointer}}
+.primary{{background:#2563eb;color:#fff}}
+.ghost{{background:#14171f;color:#cbd5e1;border:1px solid #262b36}}
+</style></head><body>
+<h1>Nocturne Brain</h1>
+<div class="sub">Companion ML &amp; Google Health Sync · {html.escape(pub)}</div>
+{connected_banner}
+<div class="card">
+  <div class="lbl">GOOGLE HEALTH ({html.escape(hs['side'].upper())} SIDE)</div>
+  <div class="val" style="color:{status_color}">{html.escape(status_text)}</div>
+  <div class="sub" style="margin-top:4px">Last sync: {html.escape(str(hs['last_sync_at'] or 'never'))} · Sleep segments: {hs['sleep_segments']} · HR samples: {hs['hr_samples']}</div>
+  <div class="sub" style="margin-top:8px">24h Strain: <b>{act.get('day_strain', 0.0)}</b> · Late workout: <b>{act.get('late_workout', 0.0)}</b> · AZM: <b>{act.get('active_zone_mins_24h', 0)}</b> · Steps: <b>{act.get('steps_24h', 0)}</b></div>
+  <div style="margin-top:8px">{workouts_html}</div>
+  <div class="row">
+    <a class="btn primary" href="/auth/start">{'Re-authorize Google Health' if hs['has_token'] else 'Connect Google Health'}</a>
+    <form method="post" action="/health/sync" style="margin:0"><button class="btn ghost" type="submit">Sync Now</button></form>
+  </div>
+</div>
+{side_cards}
+</body></html>"""
+                self._send_html(200, page)
+                return
+
+            self._send_html(404, "Not found")
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/health/sync":
+                threading.Thread(target=health_sync.poll_once, daemon=True).start()
+                self._redirect("/")
+                return
+            self._send_html(404, "Not found")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer((host, port), BrainHttpHandler)
+    t = threading.Thread(target=server.serve_forever, name="brain-http", daemon=True)
+    t.start()
+    print(f"[brain] control/OAuth HTTP listening on http://{host}:{port} (public: {pub})", flush=True)
+    return t
+
+
 def run_loop(
     base_url: str,
     data_dir: Path,
     push_interval_secs: float,
     health_sync: Optional[GoogleHealthSync] = None,
+    http_bind: str = "",
+    public_url: str = "",
 ):
     u = urllib.parse.urlparse(base_url)
     host = u.hostname or "eight-pod"
@@ -612,6 +931,13 @@ def run_loop(
     }
     if health_sync is not None:
         health_sync.start()
+        if http_bind:
+            start_control_http_server(
+                http_bind,
+                public_url or f"http://{http_bind}",
+                brains,
+                health_sync,
+            )
     ambient_f: Optional[float] = None
     humidity_pct: Optional[float] = None
     last_state_poll = 0.0
@@ -816,6 +1142,16 @@ def main():
         default=1800.0,
         help="Seconds between background Google Health activity polls (default: 1800s / 30m)",
     )
+    parser.add_argument(
+        "--http-bind",
+        default="",
+        help="Optional loopback HTTP bind for status & OAuth UI (e.g. 127.0.0.1:8765 behind Tailscale HTTPS)",
+    )
+    parser.add_argument(
+        "--public-url",
+        default="",
+        help="Public HTTPS base URL for OAuth redirect_uri (e.g. https://nocturne-brain.tail09d5b.ts.net)",
+    )
     args = parser.parse_args()
 
     signal.signal(signal.SIGINT, handle_sig)
@@ -828,7 +1164,14 @@ def main():
         side=args.google_health_side,
         activity_interval_secs=args.health_poll_interval,
     )
-    run_loop(args.url, data_dir, args.push_interval, health_sync=health_sync)
+    run_loop(
+        args.url,
+        data_dir,
+        args.push_interval,
+        health_sync=health_sync,
+        http_bind=args.http_bind,
+        public_url=args.public_url,
+    )
 
 
 if __name__ == "__main__":
