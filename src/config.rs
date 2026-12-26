@@ -442,6 +442,110 @@ pub struct SideOverride {
     pub alarm_override_expires: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleMode {
+    #[default]
+    Fixed,
+    Adaptive,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveConfig {
+    /// Bedtime prep start time ("HH:MM" local) when pre-cool/pre-warm begins.
+    #[serde(default = "default_prep_time")]
+    pub prep_time: String,
+    /// Max minutes to hold prep temp if nobody gets into bed (default 120m = 2h).
+    #[serde(default = "default_prep_timeout_minutes")]
+    pub prep_timeout_minutes: u16,
+    /// Target temperature during prep and sleep onset (°F).
+    #[serde(default = "default_entry_temp_f")]
+    pub entry_temp_f: f32,
+    /// Minutes after bed entry before deep-sleep dip begins (default 40m).
+    #[serde(default = "default_onset_minutes")]
+    pub onset_minutes: u16,
+    /// Deep-sleep phase target temperature (°F).
+    #[serde(default = "default_deep_temp_f")]
+    pub deep_temp_f: f32,
+    /// Minutes after bed entry when deep phase transitions to late-night/REM lift (default 210m).
+    #[serde(default = "default_deep_end_minutes")]
+    pub deep_end_minutes: u16,
+    /// Late-night / REM lift target temperature (°F).
+    #[serde(default = "default_late_temp_f")]
+    pub late_temp_f: f32,
+    /// Morning auto-off: turn off after this many minutes of empty bed once past min_sleep_minutes.
+    #[serde(default = "default_empty_off_minutes")]
+    pub empty_off_minutes: u16,
+    /// Minimum minutes since bed entry before morning auto-off activates (default 180m = 3h).
+    #[serde(default = "default_min_sleep_minutes")]
+    pub min_sleep_minutes: u16,
+    /// Bounded +/- 2 °F ambient room temperature/humidity compensation.
+    #[serde(default = "default_true")]
+    pub ambient_comp: bool,
+    /// Bounded +/- 2 °F restlessness nudge toward neutral (rate-limited 0.5 °F / 15m).
+    #[serde(default = "default_true")]
+    pub restlessness_guard: bool,
+}
+
+fn default_prep_time() -> String {
+    "22:00".into()
+}
+fn default_prep_timeout_minutes() -> u16 {
+    120
+}
+fn default_entry_temp_f() -> f32 {
+    70.0
+}
+fn default_onset_minutes() -> u16 {
+    40
+}
+fn default_deep_temp_f() -> f32 {
+    67.0
+}
+fn default_deep_end_minutes() -> u16 {
+    210
+}
+fn default_late_temp_f() -> f32 {
+    73.0
+}
+fn default_empty_off_minutes() -> u16 {
+    20
+}
+fn default_min_sleep_minutes() -> u16 {
+    180
+}
+
+impl Default for AdaptiveConfig {
+    fn default() -> Self {
+        Self {
+            prep_time: default_prep_time(),
+            prep_timeout_minutes: default_prep_timeout_minutes(),
+            entry_temp_f: default_entry_temp_f(),
+            onset_minutes: default_onset_minutes(),
+            deep_temp_f: default_deep_temp_f(),
+            deep_end_minutes: default_deep_end_minutes(),
+            late_temp_f: default_late_temp_f(),
+            empty_off_minutes: default_empty_off_minutes(),
+            min_sleep_minutes: default_min_sleep_minutes(),
+            ambient_comp: true,
+            restlessness_guard: true,
+        }
+    }
+}
+
+impl AdaptiveConfig {
+    pub fn clamp_in_place(&mut self) {
+        self.entry_temp_f = self.entry_temp_f.clamp(55.0, 110.0);
+        self.deep_temp_f = self.deep_temp_f.clamp(55.0, 110.0);
+        self.late_temp_f = self.late_temp_f.clamp(55.0, 110.0);
+        self.prep_timeout_minutes = self.prep_timeout_minutes.clamp(15, 360);
+        self.onset_minutes = self.onset_minutes.clamp(10, 120);
+        self.deep_end_minutes = self.deep_end_minutes.clamp(self.onset_minutes + 30, 480);
+        self.empty_off_minutes = self.empty_off_minutes.clamp(5, 120);
+        self.min_sleep_minutes = self.min_sleep_minutes.clamp(30, 480);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SideConfig {
     pub name: String,
@@ -449,6 +553,10 @@ pub struct SideConfig {
     pub away: bool,
     #[serde(default = "default_true")]
     pub tap_feedback: bool,
+    #[serde(default)]
+    pub schedule_mode: ScheduleMode,
+    #[serde(default)]
+    pub adaptive: AdaptiveConfig,
     #[serde(default)]
     pub taps: TapBindings,
     #[serde(default)]
@@ -602,6 +710,8 @@ impl Default for Config {
                 name: "Left".into(),
                 away: false,
                 tap_feedback: true,
+                schedule_mode: ScheduleMode::Fixed,
+                adaptive: AdaptiveConfig::default(),
                 taps: TapBindings::default(),
                 schedules: left_sched,
                 overrides: SideOverride::default(),
@@ -610,6 +720,8 @@ impl Default for Config {
                 name: "Right".into(),
                 away: false,
                 tap_feedback: true,
+                schedule_mode: ScheduleMode::Fixed,
+                adaptive: AdaptiveConfig::default(),
                 taps: TapBindings::default(),
                 schedules: right_sched,
                 overrides: SideOverride::default(),

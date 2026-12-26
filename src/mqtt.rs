@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time;
 
-use crate::config::{AlarmPattern, LedMode, MqttConfig, Side};
+use crate::config::{AlarmPattern, LedMode, MqttConfig, ScheduleMode, Side};
 use crate::state::{AppState, StateSnapshot};
 
 pub fn spawn(state: AppState, cfg: MqttConfig) {
@@ -129,6 +129,8 @@ async fn subscribe_commands(client: &AsyncClient, cfg: &MqttConfig) {
         format!("{p}/right/thermal_wake/set"),
         format!("{p}/left/thermal_wake_temp/set"),
         format!("{p}/right/thermal_wake_temp/set"),
+        format!("{p}/left/schedule_mode/set"),
+        format!("{p}/right/schedule_mode/set"),
         format!("{p}/prime/press"),
         format!("{p}/left/vibrate/press"),
         format!("{p}/right/vibrate/press"),
@@ -204,6 +206,22 @@ async fn handle_command(state: &AppState, cfg: &MqttConfig, topic: &str, payload
             if let Ok(t) = payload.parse::<f32>() {
                 state.set_side_thermal_wake_temp(Side::Right, t).await;
             }
+        }
+        "left/schedule_mode/set" => {
+            let mode = if payload.eq_ignore_ascii_case("adaptive") {
+                ScheduleMode::Adaptive
+            } else {
+                ScheduleMode::Fixed
+            };
+            state.set_side_schedule_mode(Side::Left, mode).await;
+        }
+        "right/schedule_mode/set" => {
+            let mode = if payload.eq_ignore_ascii_case("adaptive") {
+                ScheduleMode::Adaptive
+            } else {
+                ScheduleMode::Fixed
+            };
+            state.set_side_schedule_mode(Side::Right, mode).await;
         }
         "prime/press" => state.trigger_prime().await,
         "left/vibrate/press" => {
@@ -467,6 +485,64 @@ async fn publish_discovery(client: &AsyncClient, cfg: &MqttConfig, snap: &StateS
                 tw_act.to_string(),
             )
             .await;
+
+        // Schedule mode select (fixed / adaptive)
+        let sched_sel = json!({
+            "name": format!("{side_name} Schedule Mode"),
+            "unique_id": format!("{id}_schedule_mode_{side_key}"),
+            "device": dev,
+            "availability_topic": avail,
+            "icon": "mdi:auto-fix",
+            "options": ["fixed", "adaptive"],
+            "state_topic": format!("{tp}/{side_key}/schedule_mode"),
+            "command_topic": format!("{tp}/{side_key}/schedule_mode/set"),
+        });
+        let _ = client
+            .publish(
+                format!("{dp}/select/{id}/schedule_mode_{side_key}/config"),
+                QoS::AtLeastOnce,
+                true,
+                sched_sel.to_string(),
+            )
+            .await;
+
+        // Motion / restlessness sensor (0-100)
+        let mot = json!({
+            "name": format!("{side_name} Motion Index"),
+            "unique_id": format!("{id}_motion_{side_key}"),
+            "device": dev,
+            "availability_topic": avail,
+            "state_class": "measurement",
+            "icon": "mdi:motion-sensor",
+            "value_template": "{{ None if value == 'null' else value }}",
+            "state_topic": format!("{tp}/{side_key}/motion_index"),
+        });
+        let _ = client
+            .publish(
+                format!("{dp}/sensor/{id}/motion_{side_key}/config"),
+                QoS::AtLeastOnce,
+                true,
+                mot.to_string(),
+            )
+            .await;
+
+        // Autopilot reason sensor
+        let reason_s = json!({
+            "name": format!("{side_name} Autopilot"),
+            "unique_id": format!("{id}_autopilot_{side_key}"),
+            "device": dev,
+            "availability_topic": avail,
+            "icon": "mdi:bed-clock",
+            "state_topic": format!("{tp}/{side_key}/autopilot_reason"),
+        });
+        let _ = client
+            .publish(
+                format!("{dp}/sensor/{id}/autopilot_{side_key}/config"),
+                QoS::AtLeastOnce,
+                true,
+                reason_s.to_string(),
+            )
+            .await;
     }
 
     // Water tank, priming, prime button, hub LED, capwater raw, dew point, fans, ambient
@@ -679,6 +755,38 @@ async fn publish_states(
             cache,
             format!("{tp}/{key}/thermal_wake_active"),
             if rt.thermal_wake_active { "ON" } else { "OFF" }.into(),
+            force,
+        )
+        .await;
+        let smode = match scfg.schedule_mode {
+            ScheduleMode::Fixed => "fixed",
+            ScheduleMode::Adaptive => "adaptive",
+        };
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/{key}/schedule_mode"),
+            smode.into(),
+            force,
+        )
+        .await;
+        let mot_val = if rt.present {
+            rt.motion_index
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "null".into())
+        } else {
+            "null".into()
+        };
+        publish_if_changed(client, cache, format!("{tp}/{key}/motion_index"), mot_val, force).await;
+        let ap_reason = rt
+            .adaptive_reason
+            .clone()
+            .unwrap_or_else(|| if scfg.schedule_mode == ScheduleMode::Adaptive { "Idle".into() } else { "Fixed schedule".into() });
+        publish_if_changed(
+            client,
+            cache,
+            format!("{tp}/{key}/autopilot_reason"),
+            ap_reason,
             force,
         )
         .await;

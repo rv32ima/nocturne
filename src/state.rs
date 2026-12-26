@@ -7,8 +7,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, RwLock};
 
+use crate::autopilot::AdaptiveDecision;
 use crate::biometrics::presence::PresenceBaseline;
-use crate::config::{c_to_f, AlarmPattern, Config, LedMode, Side, TapAction};
+use crate::config::{
+    c_to_f, AdaptiveConfig, AlarmPattern, Config, LedMode, ScheduleMode, Side, TapAction,
+};
 use crate::hardware::HardwareCmd;
 use crate::protocol::frozen::{CapWaterReading, HubCondensation};
 use crate::protocol::sensor::AmbientReading;
@@ -69,11 +72,21 @@ pub struct SideRuntime {
     pub present: bool,
     pub heart_rate_bpm: Option<f32>,
     pub hrv_rmssd_ms: Option<f32>,
+    #[serde(default)]
+    pub motion_index: Option<f32>,
+    #[serde(default)]
+    pub restlessness_5m: Option<f32>,
     pub alarm_ringing: bool,
     #[serde(default)]
     pub thermal_wake_active: bool,
     #[serde(default)]
     pub thermal_wake_phase: Option<String>,
+    #[serde(default)]
+    pub adaptive_phase: Option<String>,
+    #[serde(default)]
+    pub adaptive_reason: Option<String>,
+    #[serde(default)]
+    pub bed_entry_at: Option<DateTime<Utc>>,
     pub last_tap_count: Option<u8>,
     pub last_tap_at: Option<DateTime<Utc>>,
 }
@@ -90,9 +103,14 @@ impl Default for SideRuntime {
             present: false,
             heart_rate_bpm: None,
             hrv_rmssd_ms: None,
+            motion_index: None,
+            restlessness_5m: None,
             alarm_ringing: false,
             thermal_wake_active: false,
             thermal_wake_phase: None,
+            adaptive_phase: None,
+            adaptive_reason: None,
+            bed_entry_at: None,
             last_tap_count: None,
             last_tap_at: None,
         }
@@ -717,6 +735,71 @@ impl AppState {
             let _ = g.config.save_atomic(&g.config_path);
         }
         self.broadcast().await;
+    }
+
+    pub async fn set_side_schedule_mode(&self, side: Side, mode: ScheduleMode) {
+        {
+            let mut g = self.inner.write().await;
+            g.config.side_mut(side).schedule_mode = mode;
+            if mode == ScheduleMode::Fixed {
+                let rt = match side {
+                    Side::Left => &mut g.left,
+                    Side::Right => &mut g.right,
+                };
+                rt.adaptive_phase = None;
+                rt.adaptive_reason = None;
+                rt.bed_entry_at = None;
+            }
+            let _ = g.config.save_atomic(&g.config_path);
+        }
+        self.broadcast().await;
+    }
+
+    pub async fn update_side_adaptive(
+        &self,
+        side: Side,
+        mode: ScheduleMode,
+        mut adaptive: AdaptiveConfig,
+    ) {
+        adaptive.clamp_in_place();
+        {
+            let mut g = self.inner.write().await;
+            let sc = g.config.side_mut(side);
+            sc.schedule_mode = mode;
+            sc.adaptive = adaptive;
+            if mode == ScheduleMode::Fixed {
+                let rt = match side {
+                    Side::Left => &mut g.left,
+                    Side::Right => &mut g.right,
+                };
+                rt.adaptive_phase = None;
+                rt.adaptive_reason = None;
+                rt.bed_entry_at = None;
+            }
+            let _ = g.config.save_atomic(&g.config_path);
+        }
+        self.broadcast().await;
+    }
+
+    pub async fn update_adaptive_meta(&self, side: Side, dec: &AdaptiveDecision) {
+        let changed = {
+            let mut g = self.inner.write().await;
+            let rt = match side {
+                Side::Left => &mut g.left,
+                Side::Right => &mut g.right,
+            };
+            let next_phase = dec.phase.map(str::to_string);
+            let ch = rt.adaptive_phase != next_phase
+                || rt.adaptive_reason != dec.reason
+                || rt.bed_entry_at != dec.bed_entry_at;
+            rt.adaptive_phase = next_phase;
+            rt.adaptive_reason = dec.reason.clone();
+            rt.bed_entry_at = dec.bed_entry_at;
+            ch
+        };
+        if changed {
+            self.broadcast().await;
+        }
     }
 
     pub async fn trigger_prime(&self) {

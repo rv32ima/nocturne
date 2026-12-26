@@ -10,8 +10,8 @@ const ARC_SWEEP_DEG = 260;
 function curveMetrics() {
   const compact = window.innerWidth <= 760;
   return compact
-    ? { w: 400, h: 215, padL: 36, padR: 22, padT: 42, padB: 28, compact: true }
-    : { w: 680, h: 212, padL: 46, padR: 26, padT: 40, padB: 28, compact: false };
+    ? { w: 400, h: 222, padL: 36, padR: 22, padT: 48, padB: 28, compact: true }
+    : { w: 680, h: 218, padL: 46, padR: 26, padT: 46, padB: 28, compact: false };
 }
 
 let state = null;
@@ -21,9 +21,12 @@ let schedSide = "left";
 let schedDay = currentWeekdayKey();
 let schedMobileTab = "thermal"; // "thermal" | "alarm" on <=760px
 let schedDraft = null;
+let adaptiveDraft = null;
+let schedModeDraft = "fixed";
 let draggingSide = null;
-let draggingNode = null; // { kind: "on" | "pt" | "off", ptIdx?: number, startX, startY, moved, before }
+let draggingNode = null; // { kind: "on" | "pt" | "off" | "ad-prep" | "ad-deep" | "ad-late", ptIdx?: number, startX, startY, moved, before, beforeAdaptive }
 let schedSaveTimer = null;
+let adaptiveSaveTimer = null;
 let schedUndoStack = { left: [], right: [] };
 let schedInputBurstTimer = null;
 let schedInputBurstOpen = false;
@@ -116,6 +119,37 @@ function persistScheduleDraft(immediate = false) {
   };
   if (immediate) run();
   else schedSaveTimer = setTimeout(run, 380);
+}
+
+function persistAdaptiveDraft(immediate = false) {
+  if (!adaptiveDraft) return;
+  const side = schedSide;
+  const payload = {
+    schedule_mode: schedModeDraft,
+    adaptive: structuredClone(adaptiveDraft),
+  };
+  const statusEl = document.getElementById("sched-save-status");
+  if (statusEl) {
+    statusEl.textContent = "Saving…";
+    statusEl.classList.remove("saved");
+  }
+  clearTimeout(adaptiveSaveTimer);
+  const run = () => {
+    api(`/api/side/${side}/adaptive`, "PUT", payload)
+      .then(() => {
+        const el = document.getElementById("sched-save-status");
+        if (el) {
+          el.textContent = schedModeDraft === "adaptive" ? "Saved Adaptive" : "Saved Fixed";
+          el.classList.add("saved");
+        }
+      })
+      .catch(() => {
+        const el = document.getElementById("sched-save-status");
+        if (el) el.textContent = "Save failed";
+      });
+  };
+  if (immediate) run();
+  else adaptiveSaveTimer = setTimeout(run, 380);
 }
 
 function currentWeekdayKey() {
@@ -212,15 +246,45 @@ function nightMinToHhmm(nightMin) {
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
 }
 
+function isoToNightMin(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return hhmmToNightMin(hhmm);
+}
+
 function buildOvernightPoints(sched) {
   if (!sched) return [];
-  const pts = [{ time: sched.power_on, temp_f: sched.on_temp_f, kind: "on" }];
+  const pts = [{ time: sched.power_on, nightMin: hhmmToNightMin(sched.power_on), temp_f: sched.on_temp_f, kind: "on" }];
   (sched.points || []).forEach((p, idx) => {
-    pts.push({ time: p.time, temp_f: p.temp_f, kind: "pt", ptIdx: idx });
+    pts.push({ time: p.time, nightMin: hhmmToNightMin(p.time), temp_f: p.temp_f, kind: "pt", ptIdx: idx });
   });
-  pts.sort((a, b) => hhmmToNightMin(a.time) - hhmmToNightMin(b.time));
+  pts.sort((a, b) => a.nightMin - b.nightMin);
   const lastTemp = pts.length ? pts[pts.length - 1].temp_f : sched.on_temp_f;
-  pts.push({ time: sched.power_off, temp_f: lastTemp, kind: "off" });
+  pts.push({ time: sched.power_off, nightMin: hhmmToNightMin(sched.power_off), temp_f: lastTemp, kind: "off" });
+  return pts;
+}
+
+function buildAdaptiveCurvePoints(adaptive, powerOffHhmm, bedEntryAt) {
+  if (!adaptive) return [];
+  const prepMin = hhmmToNightMin(adaptive.prep_time || "22:00");
+  const liveEntry = isoToNightMin(bedEntryAt);
+  const anchorMin = liveEntry != null ? liveEntry : Math.min(900, prepMin + 15);
+  const deepMin = Math.min(930, anchorMin + Number(adaptive.onset_minutes ?? 40));
+  const lateMin = Math.min(945, anchorMin + Number(adaptive.deep_end_minutes ?? 210));
+  const offMin = Math.max(lateMin + 20, Math.min(960, hhmmToNightMin(powerOffHhmm || "10:00")));
+
+  const pts = [];
+  if (liveEntry != null && prepMin < anchorMin - 5) {
+    pts.push({ time: adaptive.prep_time, nightMin: prepMin, temp_f: adaptive.entry_temp_f, kind: "ad-prep", tag: "Prep" });
+    pts.push({ time: nightMinToHhmm(anchorMin), nightMin: anchorMin, temp_f: adaptive.entry_temp_f, kind: "ad-anchor", tag: "In bed" });
+  } else {
+    pts.push({ time: adaptive.prep_time, nightMin: prepMin, temp_f: adaptive.entry_temp_f, kind: "ad-prep", tag: "Prep" });
+  }
+  pts.push({ time: nightMinToHhmm(deepMin), nightMin: deepMin, temp_f: adaptive.deep_temp_f, kind: "ad-deep", tag: "Deep" });
+  pts.push({ time: nightMinToHhmm(lateMin), nightMin: lateMin, temp_f: adaptive.late_temp_f, kind: "ad-late", tag: "REM" });
+  pts.push({ time: powerOffHhmm || "10:00", nightMin: offMin, temp_f: adaptive.late_temp_f, kind: "off" });
   return pts;
 }
 
@@ -228,7 +292,8 @@ function scheduleTempAtNightMin(pts, nightMin) {
   if (!pts.length) return 72;
   let temp = pts[0].temp_f;
   for (let i = 0; i < pts.length; i++) {
-    if (hhmmToNightMin(pts[i].time) <= nightMin) {
+    const nm = pts[i].nightMin ?? hhmmToNightMin(pts[i].time);
+    if (nm <= nightMin) {
       temp = pts[i].temp_f;
     } else {
       break;
@@ -237,37 +302,63 @@ function scheduleTempAtNightMin(pts, nightMin) {
   return temp;
 }
 
-function renderMiniCurveSvg(sched, accent) {
-  const pts = buildOvernightPoints(sched);
+function renderMiniCurveSvg(sched, accent, mode = "fixed", adaptive = null, bedEntryAt = null) {
+  const pts = mode === "adaptive" && adaptive
+    ? buildAdaptiveCurvePoints(adaptive, sched?.power_off || "10:00", bedEntryAt)
+    : buildOvernightPoints(sched);
   if (!pts.length) return "";
   const w = 320, h = 54, padX = 8, padY = 8;
   const mapMinX = (nm) => padX + (Math.max(0, Math.min(960, nm)) / 960) * (w - padX * 2);
-  const mapX = (hhmm) => mapMinX(hhmmToNightMin(hhmm));
   const mapY = (f) => (h - padY) - (Math.max(0, Math.min(1, (f - MIN_F) / (MAX_F - MIN_F)))) * (h - padY * 2);
 
+  const hasTw = Boolean(sched?.alarm?.enabled && sched?.alarm?.thermal_wake);
+  const aMin = hasTw ? hhmmToNightMin(sched.alarm.time) : null;
+  const rStart = hasTw ? Math.max(0, aMin - Math.max(0, Number(sched.alarm.ramp_minutes ?? 30))) : null;
+  const hEnd = hasTw ? Math.min(960, aMin + Math.max(0, Number(sched.alarm.hold_minutes ?? 15))) : null;
+  const offMin = pts[pts.length - 1].nightMin;
+
+  const prePts = hasTw
+    ? [
+        ...pts.filter((p) => p.nightMin < rStart),
+        { nightMin: rStart, temp_f: scheduleTempAtNightMin(pts, rStart), kind: "join" },
+      ]
+    : pts;
+
   let d = "";
-  pts.forEach((p, i) => {
-    const x = mapX(p.time);
+  prePts.forEach((p, i) => {
+    const x = mapMinX(p.nightMin);
     const y = mapY(p.temp_f);
     if (i === 0) d += `M ${x.toFixed(1)} ${y.toFixed(1)}`;
-    else d += ` L ${x.toFixed(1)} ${mapY(pts[i - 1].temp_f).toFixed(1)} L ${x.toFixed(1)} ${y.toFixed(1)}`;
+    else d += ` L ${x.toFixed(1)} ${mapY(prePts[i - 1].temp_f).toFixed(1)} L ${x.toFixed(1)} ${y.toFixed(1)}`;
   });
+
+  let postD = "";
+  if (hasTw && offMin > hEnd) {
+    const peakF = Number(sched.alarm.temp_f ?? 105);
+    const afterF = scheduleTempAtNightMin(pts, hEnd);
+    const afterPts = [
+      { nightMin: hEnd, temp_f: peakF },
+      { nightMin: hEnd, temp_f: afterF },
+      ...pts.filter((p) => p.nightMin > hEnd),
+    ];
+    afterPts.forEach((p, i) => {
+      const x = mapMinX(p.nightMin);
+      const y = mapY(p.temp_f);
+      if (i === 0) postD += `M ${x.toFixed(1)} ${y.toFixed(1)}`;
+      else postD += ` L ${x.toFixed(1)} ${mapY(afterPts[i - 1].temp_f).toFixed(1)} L ${x.toFixed(1)} ${y.toFixed(1)}`;
+    });
+  }
 
   const now = new Date();
   const nowStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
   const nowMin = hhmmToNightMin(nowStr);
   const nowLine = nowMin >= 0 && nowMin <= 960
-    ? `<line x1="${mapX(nowStr).toFixed(1)}" y1="2" x2="${mapX(nowStr).toFixed(1)}" y2="${h - 2}" stroke="rgba(255,255,255,0.4)" stroke-dasharray="2 3" stroke-width="1"/>`
+    ? `<line x1="${mapMinX(nowMin).toFixed(1)}" y1="2" x2="${mapMinX(nowMin).toFixed(1)}" y2="${h - 2}" stroke="rgba(255,255,255,0.4)" stroke-dasharray="2 3" stroke-width="1"/>`
     : "";
 
   let alarmMark = "";
-  if (sched.alarm?.enabled) {
-    const aMin = hhmmToNightMin(sched.alarm.time);
-    if (sched.alarm.thermal_wake) {
-      const rampMin = Math.max(0, Number(sched.alarm.ramp_minutes ?? 30));
-      const holdMin = Math.max(0, Number(sched.alarm.hold_minutes ?? 15));
-      const rStart = Math.max(0, aMin - rampMin);
-      const hEnd = Math.min(960, aMin + holdMin);
+  if (sched?.alarm?.enabled) {
+    if (hasTw) {
       const startF = scheduleTempAtNightMin(pts, rStart);
       const peakF = Number(sched.alarm.temp_f ?? 105);
       const x0 = mapMinX(rStart).toFixed(1);
@@ -280,17 +371,21 @@ function renderMiniCurveSvg(sched, accent) {
         <circle cx="${x1}" cy="${y1}" r="3.4" fill="#eab65d"/>
       `;
     } else {
-      alarmMark = `<circle cx="${mapMinX(aMin).toFixed(1)}" cy="${mapY(scheduleTempAtNightMin(pts, aMin)).toFixed(1)}" r="3.2" fill="#eab65d"/>`;
+      const am = hhmmToNightMin(sched.alarm.time);
+      alarmMark = `<circle cx="${mapMinX(am).toFixed(1)}" cy="${mapY(scheduleTempAtNightMin(pts, am)).toFixed(1)}" r="3.2" fill="#eab65d"/>`;
     }
   }
 
-  const dots = pts.slice(0, -1).map((p) =>
-    `<circle cx="${mapX(p.time).toFixed(1)}" cy="${mapY(p.temp_f).toFixed(1)}" r="2.5" fill="${accent}"/>`
-  ).join("");
+  const dots = pts.slice(0, -1)
+    .filter((p) => !hasTw || p.nightMin < rStart || p.nightMin > hEnd)
+    .map((p) =>
+      `<circle cx="${mapMinX(p.nightMin).toFixed(1)}" cy="${mapY(p.temp_f).toFixed(1)}" r="2.5" fill="${accent}"/>`
+    ).join("");
 
   return `
     <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
       <line x1="${padX}" y1="${mapY(82.5).toFixed(1)}" x2="${w - padX}" y2="${mapY(82.5).toFixed(1)}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 4"/>
+      ${postD ? `<path d="${postD}" fill="none" stroke="${accent}" stroke-width="1.6" stroke-dasharray="3 3" opacity="0.35"/>` : ""}
       <path d="${d}" fill="none" stroke="${accent}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.88"/>
       ${dots}
       ${alarmMark}
@@ -423,10 +518,13 @@ function renderZoneCard(side) {
 
     <div class="mini-curve">
       <div class="mini-curve-head">
-        <span>Tonight · ${todaySched?.enabled ? `${todaySched.power_on} – ${todaySched.power_off}` : "Schedule off"}</span>
+        ${cfg.schedule_mode === "adaptive"
+          ? `<span class="autopilot-reason">${escapeHtml(rt.adaptive_reason || `Adaptive · prep ${cfg.adaptive?.prep_time || "22:00"}`)}</span>`
+          : `<span>Tonight · ${todaySched?.enabled ? `${todaySched.power_on} – ${todaySched.power_off}` : "Schedule off"}</span>`
+        }
         <span>${alarmStr}</span>
       </div>
-      ${renderMiniCurveSvg(todaySched, colors.stroke)}
+      ${renderMiniCurveSvg(todaySched, colors.stroke, cfg.schedule_mode || "fixed", cfg.adaptive, rt.bed_entry_at)}
     </div>
 
     ${mockHtml}
@@ -470,6 +568,21 @@ function attachDialDrag(el, side) {
   };
 }
 
+function defaultCurveHint() {
+  if (schedModeDraft === "adaptive") {
+    const rt = state?.[schedSide];
+    if (rt?.bed_entry_at) {
+      const d = new Date(rt.bed_entry_at);
+      const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+      return rt.adaptive_reason
+        ? `In bed ${hhmm} · ${rt.adaptive_reason}`
+        : `Anchored to bed entry ${hhmm} · drag points to tune`;
+    }
+    return "Adaptive preview · shifts live when you get into bed";
+  }
+  return "Drag any point to adjust time or temperature";
+}
+
 function renderScheduleView() {
   if (!state) return;
   document.getElementById("sched-side-left").textContent = state.config.left.name;
@@ -486,10 +599,29 @@ function renderScheduleView() {
   if (!schedDraft) {
     schedDraft = structuredClone(state.config[schedSide].schedules[schedDay]);
   }
+  if (!adaptiveDraft) {
+    adaptiveDraft = structuredClone(state.config[schedSide].adaptive || {
+      prep_time: "22:00",
+      prep_timeout_minutes: 120,
+      entry_temp_f: 70,
+      onset_minutes: 40,
+      deep_temp_f: 67,
+      deep_end_minutes: 210,
+      late_temp_f: 73,
+      empty_off_minutes: 20,
+      min_sleep_minutes: 180,
+      ambient_comp: true,
+      restlessness_guard: true,
+    });
+    schedModeDraft = state.config[schedSide].schedule_mode || "fixed";
+  }
+  const hint = document.getElementById("curve-hint");
+  if (hint && !draggingNode) hint.textContent = defaultCurveHint();
   updateScheduleUndoButton();
   renderScheduleCurveSvg(schedDraft);
 
   const ed = document.getElementById("sched-editor");
+  const isAdaptive = schedModeDraft === "adaptive";
   const ptsHtml = (schedDraft.points || []).map((p, idx) => `
     <div class="point-row">
       <input type="time" value="${p.time}" data-pt-time="${idx}" />
@@ -501,19 +633,27 @@ function renderScheduleView() {
 
   const alarmLabel = schedDraft.alarm.enabled ? `Alarm · ${schedDraft.alarm.time}` : "Wake Alarm";
 
-  ed.innerHTML = `
-    <div class="mobile-sched-tabs">
-      <button class="side-tab ${schedMobileTab === "thermal" ? "active" : ""}" data-sched-tab="thermal">Thermal</button>
-      <button class="side-tab ${schedMobileTab === "alarm" ? "active" : ""}" data-sched-tab="alarm">${alarmLabel}</button>
-    </div>
-
-    <div class="subcard ${schedMobileTab !== "thermal" ? "mobile-tab-hidden" : ""}">
-      <div class="subcard-title">
-        <span>Thermal Schedule</span>
-        <label class="toggle-label">
-          <input type="checkbox" id="ed-enabled" ${schedDraft.enabled ? "checked" : ""}/> Active
-        </label>
+  const thermalBodyHtml = isAdaptive
+    ? `
+      <div class="field-row"><label>Bedtime prep</label><input type="time" id="ad-prep-time" value="${adaptiveDraft.prep_time}"/></div>
+      <div class="field-row"><label>Prep timeout (min)</label><input type="number" id="ad-prep-to" min="15" max="360" step="15" value="${adaptiveDraft.prep_timeout_minutes}"/></div>
+      <div class="field-row"><label>Entry / onset temp (°F)</label><input type="number" id="ad-entry-temp" min="55" max="110" value="${Math.round(adaptiveDraft.entry_temp_f)}"/></div>
+      <div class="field-row"><label>Onset duration (min)</label><input type="number" id="ad-onset-min" min="10" max="120" step="5" value="${adaptiveDraft.onset_minutes}"/></div>
+      <div class="field-row"><label>Deep sleep temp (°F)</label><input type="number" id="ad-deep-temp" min="55" max="110" value="${Math.round(adaptiveDraft.deep_temp_f)}"/></div>
+      <div class="field-row"><label>Deep phase end (min)</label><input type="number" id="ad-deep-end" min="45" max="480" step="15" value="${adaptiveDraft.deep_end_minutes}"/></div>
+      <div class="field-row"><label>Late / REM temp (°F)</label><input type="number" id="ad-late-temp" min="55" max="110" value="${Math.round(adaptiveDraft.late_temp_f)}"/></div>
+      <div class="field-row"><label>Empty-bed auto-off (min)</label><input type="number" id="ad-empty-off" min="5" max="120" step="5" value="${adaptiveDraft.empty_off_minutes}"/></div>
+      <div class="field-row"><label>Morning cutoff</label><input type="time" id="ed-off" value="${schedDraft.power_off}"/></div>
+      <div class="subcard-sub" style="margin-top:4px;">
+        <span>Room ambient comp (±2°)</span>
+        <input type="checkbox" id="ad-ambient" ${adaptiveDraft.ambient_comp ? "checked" : ""}/>
       </div>
+      <div class="subcard-sub">
+        <span>Restlessness guard (±2°)</span>
+        <input type="checkbox" id="ad-restless" ${adaptiveDraft.restlessness_guard ? "checked" : ""}/>
+      </div>
+    `
+    : `
       <div class="field-row"><label>Bedtime on</label><input type="time" id="ed-on" value="${schedDraft.power_on}"/></div>
       <div class="field-row"><label>Bedtime temp (°F)</label><input type="number" id="ed-on-temp" min="55" max="110" value="${Math.round(schedDraft.on_temp_f)}"/></div>
       <div class="field-row"><label>Morning off</label><input type="time" id="ed-off" value="${schedDraft.power_off}"/></div>
@@ -522,6 +662,28 @@ function renderScheduleView() {
         <button class="btn btn-quiet btn-sm" id="btn-add-pt">+ Add step</button>
       </div>
       ${ptsHtml || `<div style="color:var(--ink-dim);font-size:12.5px;">No intermediate steps</div>`}
+    `;
+
+  ed.innerHTML = `
+    <div class="mobile-sched-tabs">
+      <button class="side-tab ${schedMobileTab === "thermal" ? "active" : ""}" data-sched-tab="thermal">Thermal</button>
+      <button class="side-tab ${schedMobileTab === "alarm" ? "active" : ""}" data-sched-tab="alarm">${alarmLabel}</button>
+    </div>
+
+    <div class="subcard ${schedMobileTab !== "thermal" ? "mobile-tab-hidden" : ""}">
+      <div class="subcard-title">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span>Thermal</span>
+          <div class="mode-seg" id="sched-mode-seg">
+            <button type="button" class="${!isAdaptive ? "active" : ""}" data-sched-mode="fixed">Fixed</button>
+            <button type="button" class="${isAdaptive ? "active" : ""}" data-sched-mode="adaptive">Adaptive</button>
+          </div>
+        </div>
+        <label class="toggle-label">
+          <input type="checkbox" id="ed-enabled" ${schedDraft.enabled ? "checked" : ""}/> Active
+        </label>
+      </div>
+      ${thermalBodyHtml}
     </div>
 
     <div class="subcard ${schedMobileTab !== "alarm" ? "mobile-tab-hidden" : ""}">
@@ -563,7 +725,37 @@ function renderScheduleView() {
     </div>
   `;
 
+  ed.querySelectorAll("[data-sched-mode]").forEach((btn) => {
+    btn.onclick = () => {
+      const next = btn.dataset.schedMode;
+      if (next === schedModeDraft) return;
+      schedModeDraft = next;
+      state.config[schedSide].schedule_mode = next;
+      renderScheduleView();
+      persistAdaptiveDraft(true);
+      toast(next === "adaptive" ? "Adaptive Autopilot enabled" : "Fixed wall-clock schedule enabled");
+    };
+  });
+
   const sync = (e) => {
+    const targetId = e?.target?.id || "";
+    if (targetId.startsWith("ad-")) {
+      adaptiveDraft.prep_time = document.getElementById("ad-prep-time").value || "22:00";
+      adaptiveDraft.prep_timeout_minutes = Math.max(15, Math.min(360, Number(document.getElementById("ad-prep-to").value) || 120));
+      adaptiveDraft.entry_temp_f = Math.max(55, Math.min(110, Number(document.getElementById("ad-entry-temp").value) || 70));
+      adaptiveDraft.onset_minutes = Math.max(10, Math.min(120, Number(document.getElementById("ad-onset-min").value) || 40));
+      adaptiveDraft.deep_temp_f = Math.max(55, Math.min(110, Number(document.getElementById("ad-deep-temp").value) || 67));
+      adaptiveDraft.deep_end_minutes = Math.max(adaptiveDraft.onset_minutes + 30, Math.min(480, Number(document.getElementById("ad-deep-end").value) || 210));
+      adaptiveDraft.late_temp_f = Math.max(55, Math.min(110, Number(document.getElementById("ad-late-temp").value) || 73));
+      adaptiveDraft.empty_off_minutes = Math.max(5, Math.min(120, Number(document.getElementById("ad-empty-off").value) || 20));
+      adaptiveDraft.ambient_comp = document.getElementById("ad-ambient").checked;
+      adaptiveDraft.restlessness_guard = document.getElementById("ad-restless").checked;
+      state.config[schedSide].adaptive = structuredClone(adaptiveDraft);
+      renderScheduleCurveSvg(schedDraft);
+      persistAdaptiveDraft(false);
+      return;
+    }
+
     if (!schedInputBurstOpen) {
       pushScheduleUndo(schedSide, { [schedDay]: schedDraft }, "edit");
       schedInputBurstOpen = true;
@@ -573,9 +765,12 @@ function renderScheduleView() {
 
     const prevTw = Boolean(schedDraft.alarm.thermal_wake);
     schedDraft.enabled = document.getElementById("ed-enabled").checked;
-    schedDraft.power_on = document.getElementById("ed-on").value;
-    schedDraft.on_temp_f = Number(document.getElementById("ed-on-temp").value) || 70;
-    schedDraft.power_off = document.getElementById("ed-off").value;
+    const onEl = document.getElementById("ed-on");
+    if (onEl) schedDraft.power_on = onEl.value;
+    const onTempEl = document.getElementById("ed-on-temp");
+    if (onTempEl) schedDraft.on_temp_f = Number(onTempEl.value) || 70;
+    const offEl = document.getElementById("ed-off");
+    if (offEl) schedDraft.power_off = offEl.value;
     schedDraft.alarm.enabled = document.getElementById("ed-alarm-en").checked;
     schedDraft.alarm.time = document.getElementById("ed-alarm-time").value;
     schedDraft.alarm.intensity = Number(document.getElementById("ed-alarm-int").value);
@@ -600,7 +795,7 @@ function renderScheduleView() {
     ed.querySelectorAll("[data-pt-temp]").forEach((inp) => {
       schedDraft.points[Number(inp.dataset.ptTemp)].temp_f = Number(inp.value) || 82;
     });
-    if (e?.target?.id === "ed-alarm-tw") {
+    if (targetId === "ed-alarm-tw") {
       resetInputUndoBurst();
       renderScheduleView();
       persistScheduleDraft(true);
@@ -610,13 +805,16 @@ function renderScheduleView() {
     persistScheduleDraft(false);
   };
   ed.querySelectorAll("input, select").forEach((el) => el.addEventListener("input", sync));
-  document.getElementById("btn-add-pt").onclick = () => {
-    resetInputUndoBurst();
-    pushScheduleUndo(schedSide, { [schedDay]: schedDraft }, "add step");
-    schedDraft.points.push({ time: "04:00", temp_f: 76 });
-    renderScheduleView();
-    persistScheduleDraft(true);
-  };
+  const addBtn = document.getElementById("btn-add-pt");
+  if (addBtn) {
+    addBtn.onclick = () => {
+      resetInputUndoBurst();
+      pushScheduleUndo(schedSide, { [schedDay]: schedDraft }, "add step");
+      schedDraft.points.push({ time: "04:00", temp_f: 76 });
+      renderScheduleView();
+      persistScheduleDraft(true);
+    };
+  }
   ed.querySelectorAll("[data-del-pt]").forEach((btn) => {
     btn.onclick = () => {
       resetInputUndoBurst();
@@ -646,8 +844,12 @@ function renderScheduleView() {
   };
 }
 
+function curveMapMinX(nightMin, m) {
+  return m.padL + (Math.max(0, Math.min(960, nightMin)) / 960) * (m.w - m.padL - m.padR);
+}
+
 function curveMapX(hhmm, m) {
-  return m.padL + (Math.max(0, Math.min(960, hhmmToNightMin(hhmm))) / 960) * (m.w - m.padL - m.padR);
+  return curveMapMinX(hhmmToNightMin(hhmm), m);
 }
 
 function curveMapY(f, m) {
@@ -658,16 +860,46 @@ function curveUnmap(svgX, svgY, m) {
   const fracX = Math.max(0, Math.min(1, (svgX - m.padL) / (m.w - m.padL - m.padR)));
   const fracY = Math.max(0, Math.min(1, ((m.h - m.padB) - svgY) / (m.h - m.padT - m.padB)));
   return {
+    nightMin: Math.max(0, Math.min(960, Math.round((fracX * 960) / 15) * 15)),
     time: nightMinToHhmm(fracX * 960),
     temp_f: Math.round(MIN_F + fracY * (MAX_F - MIN_F)),
   };
+}
+
+function buildSmoothCurvePaths(segPts, m) {
+  if (!segPts.length) return { lineD: "", fillD: "" };
+  const baseBottom = m.h - m.padB;
+  let lineD = "";
+  let fillD = "";
+  segPts.forEach((p, i) => {
+    const x = curveMapMinX(p.nightMin, m);
+    const y = curveMapY(p.temp_f, m);
+    if (i === 0) {
+      lineD += `M ${x.toFixed(1)} ${y.toFixed(1)}`;
+      fillD += `M ${x.toFixed(1)} ${baseBottom.toFixed(1)} L ${x.toFixed(1)} ${y.toFixed(1)}`;
+    } else {
+      const px = curveMapMinX(segPts[i - 1].nightMin, m);
+      const py = curveMapY(segPts[i - 1].temp_f, m);
+      const span = Math.max(0, x - px);
+      const bend = Math.min(18, span * 0.25);
+      lineD += ` L ${(x - bend).toFixed(1)} ${py.toFixed(1)} C ${(x - bend * 0.3).toFixed(1)} ${py.toFixed(1)}, ${(x - bend * 0.2).toFixed(1)} ${y.toFixed(1)}, ${x.toFixed(1)} ${y.toFixed(1)}`;
+      fillD += ` L ${(x - bend).toFixed(1)} ${py.toFixed(1)} C ${(x - bend * 0.3).toFixed(1)} ${py.toFixed(1)}, ${(x - bend * 0.2).toFixed(1)} ${y.toFixed(1)}, ${x.toFixed(1)} ${y.toFixed(1)}`;
+    }
+    if (i === segPts.length - 1) {
+      fillD += ` L ${x.toFixed(1)} ${baseBottom.toFixed(1)} Z`;
+    }
+  });
+  return { lineD, fillD };
 }
 
 function renderScheduleCurveSvg(sched) {
   const svg = document.getElementById("sched-curve-svg");
   const m = curveMetrics();
   svg.setAttribute("viewBox", `0 0 ${m.w} ${m.h}`);
-  const pts = buildOvernightPoints(sched);
+  const isAdaptive = schedModeDraft === "adaptive" && Boolean(adaptiveDraft);
+  const pts = isAdaptive
+    ? buildAdaptiveCurvePoints(adaptiveDraft, sched.power_off, state?.[schedSide]?.bed_entry_at)
+    : buildOvernightPoints(sched);
 
   const axisFont = m.compact ? 11.5 : 11;
   const nodeFont = m.compact ? 12.5 : 11.5;
@@ -695,51 +927,66 @@ function renderScheduleCurveSvg(sched) {
     `;
   }).join("");
 
-  // Smooth step path with gentle transitions
-  let lineD = "";
-  let fillD = "";
-  pts.forEach((p, i) => {
-    const x = curveMapX(p.time, m);
-    const y = curveMapY(p.temp_f, m);
-    if (i === 0) {
-      lineD += `M ${x.toFixed(1)} ${y.toFixed(1)}`;
-      fillD += `M ${x.toFixed(1)} ${(m.h - m.padB).toFixed(1)} L ${x.toFixed(1)} ${y.toFixed(1)}`;
-    } else {
-      const px = curveMapX(pts[i - 1].time, m);
-      const py = curveMapY(pts[i - 1].temp_f, m);
-      const span = Math.max(0, x - px);
+  const hasTw = Boolean(sched.alarm?.enabled && sched.alarm?.thermal_wake);
+  const aMin = sched.alarm?.enabled ? hhmmToNightMin(sched.alarm.time) : null;
+  const rampMin = hasTw ? Math.max(0, Number(sched.alarm.ramp_minutes ?? 30)) : 0;
+  const holdMin = hasTw ? Math.max(0, Number(sched.alarm.hold_minutes ?? 15)) : 0;
+  const rStart = hasTw ? Math.max(0, aMin - rampMin) : null;
+  const hEnd = hasTw ? Math.min(960, aMin + holdMin) : null;
+  const peakF = Number(sched.alarm?.temp_f ?? 108);
+  const offMin = pts.length ? pts[pts.length - 1].nightMin : 960;
+
+  // Split base curve cleanly at thermal wake rampStart so the solid base line NEVER runs under the amber wake ramp
+  const prePts = hasTw
+    ? (pts.length && pts[0].nightMin < rStart
+        ? [
+            ...pts.filter((p) => p.nightMin < rStart),
+            { nightMin: rStart, temp_f: scheduleTempAtNightMin(pts, rStart), kind: "join" },
+          ]
+        : [])
+    : pts;
+  const { lineD, fillD } = buildSmoothCurvePaths(prePts, m);
+
+  // Subtle dashed post-wake fallback curve connecting cleanly out of holdEnd (if schedule runs past holdEnd)
+  let postLineD = "";
+  if (hasTw && offMin > hEnd) {
+    const afterF = scheduleTempAtNightMin(pts, hEnd);
+    const x2 = curveMapMinX(hEnd, m);
+    const yPeak = curveMapY(peakF, m);
+    const yAfter = curveMapY(afterF, m);
+    const tailPts = pts.filter((p) => p.nightMin > hEnd);
+    const nextX = tailPts.length ? curveMapMinX(tailPts[0].nightMin, m) : x2;
+    const dropSpan = Math.min(18, Math.max(8, (nextX - x2) * 0.22));
+    postLineD = `M ${x2.toFixed(1)} ${yPeak.toFixed(1)} C ${(x2 + dropSpan * 0.4).toFixed(1)} ${yPeak.toFixed(1)}, ${(x2 + dropSpan * 0.6).toFixed(1)} ${yAfter.toFixed(1)}, ${(x2 + dropSpan).toFixed(1)} ${yAfter.toFixed(1)}`;
+    let prevTemp = afterF;
+    let prevX = x2 + dropSpan;
+    tailPts.forEach((p) => {
+      const tx = curveMapMinX(p.nightMin, m);
+      const ty = curveMapY(p.temp_f, m);
+      const span = Math.max(0, tx - prevX);
       const bend = Math.min(18, span * 0.25);
-      lineD += ` L ${(x - bend).toFixed(1)} ${py.toFixed(1)} C ${(x - bend * 0.3).toFixed(1)} ${py.toFixed(1)}, ${(x - bend * 0.2).toFixed(1)} ${y.toFixed(1)}, ${x.toFixed(1)} ${y.toFixed(1)}`;
-      fillD += ` L ${(x - bend).toFixed(1)} ${py.toFixed(1)} C ${(x - bend * 0.3).toFixed(1)} ${py.toFixed(1)}, ${(x - bend * 0.2).toFixed(1)} ${y.toFixed(1)}, ${x.toFixed(1)} ${y.toFixed(1)}`;
-    }
-    if (i === pts.length - 1) {
-      fillD += ` L ${x.toFixed(1)} ${(m.h - m.padB).toFixed(1)} Z`;
-    }
-  });
+      const py = curveMapY(prevTemp, m);
+      postLineD += ` L ${(tx - bend).toFixed(1)} ${py.toFixed(1)} C ${(tx - bend * 0.3).toFixed(1)} ${py.toFixed(1)}, ${(tx - bend * 0.2).toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+      prevTemp = p.temp_f;
+      prevX = tx;
+    });
+  }
 
   // Dedicated top alarm lane + integrated thermal wake ramp preview
   const alarmEl = sched.alarm?.enabled ? (() => {
-    const aMin = hhmmToNightMin(sched.alarm.time);
-    const mapMinX = (nm) => m.padL + (Math.max(0, Math.min(960, nm)) / 960) * (m.w - m.padL - m.padR);
-    const ax = mapMinX(aMin);
-    const tw = Boolean(sched.alarm.thermal_wake);
-    const peakF = Number(sched.alarm.temp_f ?? 108);
-    const pillText = tw ? `Wake ${sched.alarm.time} · ${fmtTemp(peakF)}` : `Alarm ${sched.alarm.time}`;
-    const pillW = tw ? (m.compact ? 118 : 116) : (m.compact ? 94 : 92);
+    const ax = curveMapMinX(aMin, m);
+    const pillText = hasTw ? `Wake ${sched.alarm.time} · ${fmtTemp(peakF)}` : `Alarm ${sched.alarm.time}`;
+    const pillW = hasTw ? (m.compact ? 120 : 118) : (m.compact ? 94 : 92);
     const pillX = Math.max(m.padL, Math.min(m.w - m.padR - pillW, ax - pillW / 2));
 
     let rampSvg = "";
-    if (tw) {
-      const rampMin = Math.max(0, Number(sched.alarm.ramp_minutes ?? 30));
-      const holdMin = Math.max(0, Number(sched.alarm.hold_minutes ?? 15));
-      const rStart = Math.max(0, aMin - rampMin);
-      const hEnd = Math.min(960, aMin + holdMin);
+    if (hasTw) {
       const startF = scheduleTempAtNightMin(pts, rStart);
-      const x0 = mapMinX(rStart);
+      const x0 = curveMapMinX(rStart, m);
       const y0 = curveMapY(startF, m);
       const x1 = ax;
       const y1 = curveMapY(peakF, m);
-      const x2 = mapMinX(hEnd);
+      const x2 = curveMapMinX(hEnd, m);
       const baseBottom = m.h - m.padB;
       const cx1 = (x0 + (x1 - x0) * 0.45).toFixed(1);
       const cx2 = (x0 + (x1 - x0) * 0.65).toFixed(1);
@@ -748,49 +995,64 @@ function renderScheduleCurveSvg(sched) {
         : `M ${x1.toFixed(1)} ${y0.toFixed(1)} L ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y1.toFixed(1)}`;
       const rampFill = `${rampPath} L ${x2.toFixed(1)} ${baseBottom.toFixed(1)} L ${x0.toFixed(1)} ${baseBottom.toFixed(1)} Z`;
       rampSvg = `
-        <path d="${rampFill}" fill="rgba(234,182,93,0.12)"/>
+        <path d="${rampFill}" fill="url(#wakeFill)"/>
         <path d="${rampPath}" fill="none" stroke="#eab65d" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
         <circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="5" fill="#050608" stroke="#eab65d" stroke-width="2.4"/>
+        ${holdMin > 0 ? `<circle cx="${x2.toFixed(1)}" cy="${y1.toFixed(1)}" r="2.8" fill="#eab65d"/>` : ""}
       `;
     }
 
     return `
+      <line x1="${ax.toFixed(1)}" y1="28" x2="${ax.toFixed(1)}" y2="${m.h - m.padB}" stroke="rgba(234,182,93,0.45)" stroke-dasharray="3 4" stroke-width="1.2"/>
       ${rampSvg}
-      <line x1="${ax.toFixed(1)}" y1="28" x2="${ax.toFixed(1)}" y2="${m.h - m.padB}" stroke="rgba(234,182,93,0.55)" stroke-dasharray="3 4" stroke-width="1.25"/>
       <rect x="${pillX.toFixed(1)}" y="5" width="${pillW}" height="21" rx="10.5" fill="rgba(234,182,93,0.16)" stroke="rgba(234,182,93,0.45)" stroke-width="1"/>
       <text x="${(pillX + pillW / 2).toFixed(1)}" y="19" text-anchor="middle" fill="#f3cd85" font-size="${axisFont}" font-weight="500">${pillText}</text>
     `;
   })() : "";
 
   // Interactive draggable nodes with collision-safe placement + background halo
-  const nodes = pts.map((p) => {
-    const x = curveMapX(p.time, m);
-    const y = curveMapY(p.temp_f, m);
-    const col = p.kind === "off" ? "#6e7785" : thermalColors(p.temp_f).stroke;
-    let labelX = x;
-    let labelY = y - 13;
-    let anchor = "middle";
-    if (p.kind === "off") {
-      // Place "Off HH:MM" below its node so it stays completely clear of the top alarm pill
-      labelY = y + 20;
-      if (x > m.w - 62) anchor = "end";
-    } else if (p.temp_f >= 98) {
-      labelX = x - 13;
-      labelY = y + 4;
-      anchor = "end";
-    }
-    const labelText = p.kind === "off" ? `Off ${p.time}` : fmtTemp(p.temp_f);
-    const dataAttrs = p.kind === "pt"
-      ? `data-node-kind="pt" data-pt-idx="${p.ptIdx}"`
-      : `data-node-kind="${p.kind}"`;
-    return `
-      <g class="curve-node" ${dataAttrs}>
-        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="18" fill="transparent"/>
-        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="6" fill="#050608" stroke="${col}" stroke-width="2.6"/>
-        <text class="svg-label-halo" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" fill="${p.kind === "off" ? "#7e8796" : "#e4e9f0"}" font-size="${nodeFont}" font-weight="500">${labelText}</text>
-      </g>
-    `;
-  }).join("");
+  const nodes = pts
+    .filter((p) => !hasTw || p.kind === "off" || p.nightMin < rStart || p.nightMin > hEnd)
+    .map((p) => {
+      const x = curveMapMinX(p.nightMin, m);
+      const y = curveMapY(p.temp_f, m);
+      const isAnchor = p.kind === "ad-anchor";
+      const col = p.kind === "off"
+        ? "#6e7785"
+        : isAnchor
+          ? "#5cd6a0"
+          : thermalColors(p.temp_f).stroke;
+      let labelX = x;
+      let labelY = y - 13;
+      let anchor = "middle";
+      if (p.kind === "off") {
+        labelY = y + 20;
+        if (x > m.w - 62) anchor = "end";
+      } else if (isAnchor) {
+        labelY = y + 20;
+      } else if (p.temp_f >= 98) {
+        labelX = x - 13;
+        labelY = y + 4;
+        anchor = "end";
+      }
+      const labelText = p.kind === "off"
+        ? `Off ${p.time}`
+        : isAnchor
+          ? "In bed"
+          : p.tag && !m.compact
+            ? `${p.tag} ${fmtTemp(p.temp_f)}`
+            : fmtTemp(p.temp_f);
+      const dataAttrs = p.kind === "pt"
+        ? `data-node-kind="pt" data-pt-idx="${p.ptIdx}"`
+        : `data-node-kind="${p.kind}"`;
+      return `
+        <g class="${isAnchor ? "curve-marker" : "curve-node"}" ${dataAttrs}>
+          <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="18" fill="transparent"/>
+          <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${isAnchor ? 4.8 : 6}" fill="#050608" stroke="${col}" stroke-width="2.6"/>
+          <text class="svg-label-halo" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" fill="${p.kind === "off" ? "#7e8796" : isAnchor ? "#5cd6a0" : "#e4e9f0"}" font-size="${nodeFont}" font-weight="500">${labelText}</text>
+        </g>
+      `;
+    }).join("");
 
   svg.innerHTML = `
     <defs>
@@ -804,11 +1066,16 @@ function renderScheduleCurveSvg(sched) {
         <stop offset="0%" stop-color="rgba(242,166,90,0.14)"/>
         <stop offset="100%" stop-color="rgba(110,181,255,0.015)"/>
       </linearGradient>
+      <linearGradient id="wakeFill" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="rgba(234,182,93,0.20)"/>
+        <stop offset="100%" stop-color="rgba(234,182,93,0.0)"/>
+      </linearGradient>
     </defs>
     ${hGrid}
     ${vGrid}
-    <path d="${fillD}" fill="url(#curveFill)"/>
-    <path d="${lineD}" fill="none" stroke="url(#curveGrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+    ${fillD ? `<path d="${fillD}" fill="url(#curveFill)"/>` : ""}
+    ${postLineD ? `<path d="${postLineD}" fill="none" stroke="url(#curveGrad)" stroke-width="2.2" stroke-dasharray="4 4" stroke-linecap="round" opacity="0.34"/>` : ""}
+    ${lineD ? `<path d="${lineD}" fill="none" stroke="url(#curveGrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
     ${alarmEl}
     ${nodes}
   `;
@@ -837,6 +1104,7 @@ function attachCurveDrag(svg) {
       startY: e.clientY,
       moved: false,
       before: structuredClone(schedDraft),
+      beforeAdaptive: adaptiveDraft ? structuredClone(adaptiveDraft) : null,
     };
     svg.setPointerCapture(e.pointerId);
   };
@@ -850,7 +1118,35 @@ function attachCurveDrag(svg) {
       draggingNode.moved = true;
     }
     const { m, x, y } = toSvgCoords(e);
-    const { time, temp_f } = curveUnmap(x, y, m);
+    const { nightMin, time, temp_f } = curveUnmap(x, y, m);
+    const hint = document.getElementById("curve-hint");
+
+    if (draggingNode.kind.startsWith("ad-") && adaptiveDraft) {
+      const liveEntry = isoToNightMin(state?.[schedSide]?.bed_entry_at);
+      const anchorMin = liveEntry != null ? liveEntry : hhmmToNightMin(adaptiveDraft.prep_time) + 15;
+      if (draggingNode.kind === "ad-prep") {
+        adaptiveDraft.prep_time = time;
+        adaptiveDraft.entry_temp_f = temp_f;
+        if (hint) hint.textContent = `Prep ${time} · ${fmtTemp(temp_f)}`;
+      } else if (draggingNode.kind === "ad-deep") {
+        adaptiveDraft.onset_minutes = Math.max(10, Math.min(120, Math.round((nightMin - anchorMin) / 5) * 5));
+        adaptiveDraft.deep_temp_f = temp_f;
+        if (adaptiveDraft.deep_end_minutes < adaptiveDraft.onset_minutes + 30) {
+          adaptiveDraft.deep_end_minutes = adaptiveDraft.onset_minutes + 30;
+        }
+        if (hint) hint.textContent = `Deep +${adaptiveDraft.onset_minutes}m · ${fmtTemp(temp_f)}`;
+      } else if (draggingNode.kind === "ad-late") {
+        adaptiveDraft.deep_end_minutes = Math.max(
+          adaptiveDraft.onset_minutes + 30,
+          Math.min(480, Math.round((nightMin - anchorMin) / 15) * 15)
+        );
+        adaptiveDraft.late_temp_f = temp_f;
+        if (hint) hint.textContent = `REM +${adaptiveDraft.deep_end_minutes}m · ${fmtTemp(temp_f)}`;
+      }
+      renderScheduleCurveSvg(schedDraft);
+      return;
+    }
+
     if (draggingNode.kind === "on") {
       schedDraft.power_on = time;
       schedDraft.on_temp_f = temp_f;
@@ -860,7 +1156,6 @@ function attachCurveDrag(svg) {
       schedDraft.points[draggingNode.ptIdx].time = time;
       schedDraft.points[draggingNode.ptIdx].temp_f = temp_f;
     }
-    const hint = document.getElementById("curve-hint");
     if (hint) {
       hint.textContent = draggingNode.kind === "off"
         ? `Morning off · ${time}`
@@ -871,10 +1166,18 @@ function attachCurveDrag(svg) {
 
   const finishDrag = () => {
     if (!draggingNode) return;
-    const { moved, before } = draggingNode;
+    const { kind, moved, before, beforeAdaptive } = draggingNode;
     draggingNode = null;
     const hint = document.getElementById("curve-hint");
-    if (hint) hint.textContent = "Drag any point to adjust time or temperature";
+    if (hint) hint.textContent = defaultCurveHint();
+    if (moved && kind.startsWith("ad-") && adaptiveDraft) {
+      if (JSON.stringify(beforeAdaptive) !== JSON.stringify(adaptiveDraft)) {
+        state.config[schedSide].adaptive = structuredClone(adaptiveDraft);
+        renderScheduleView();
+        persistAdaptiveDraft(true);
+      }
+      return;
+    }
     if (moved && JSON.stringify(before) !== JSON.stringify(schedDraft)) {
       resetInputUndoBurst();
       pushScheduleUndo(schedSide, { [schedDay]: before }, "curve drag");
@@ -1100,6 +1403,7 @@ document.addEventListener("click", (e) => {
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${activeView}`));
     if (activeView === "schedules") {
       schedDraft = null;
+      adaptiveDraft = null;
       renderScheduleView();
     } else {
       render();
@@ -1130,6 +1434,7 @@ document.addEventListener("click", (e) => {
     resetInputUndoBurst();
     schedSide = btn.dataset.side;
     schedDraft = null;
+    adaptiveDraft = null;
     renderScheduleView();
     return;
   }

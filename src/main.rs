@@ -1,3 +1,4 @@
+mod autopilot;
 mod biometrics;
 mod config;
 mod hardware;
@@ -16,6 +17,7 @@ use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
 use crate::biometrics::heart_rate::BcgTracker;
+use crate::biometrics::motion::MotionTracker;
 use crate::biometrics::presence::PresenceDetector;
 use crate::config::{c_to_f, Config, LedMode};
 use crate::hardware::{HardwareCmd, HardwareEvent};
@@ -160,6 +162,8 @@ async fn main() {
         }
         let mut hr_left = BcgTracker::new(200.0);
         let mut hr_right = BcgTracker::new(200.0);
+        let mut motion_left = MotionTracker::new(200);
+        let mut motion_right = MotionTracker::new(200);
         let mut piezo_decim_idx: usize = 0;
         let mut last_broadcast = Instant::now() - Duration::from_secs(10);
 
@@ -322,8 +326,11 @@ async fn main() {
                                     g.left.present = pstate.left;
                                     if !pstate.left {
                                         hr_left.reset();
+                                        motion_left.reset();
                                         g.left.heart_rate_bpm = None;
                                         g.left.hrv_rmssd_ms = None;
+                                        g.left.motion_index = None;
+                                        g.left.restlessness_5m = None;
                                         if g.left.thermal_wake_active {
                                             cancel_l = true;
                                         }
@@ -334,8 +341,11 @@ async fn main() {
                                     g.right.present = pstate.right;
                                     if !pstate.right {
                                         hr_right.reset();
+                                        motion_right.reset();
                                         g.right.heart_rate_bpm = None;
                                         g.right.hrv_rmssd_ms = None;
+                                        g.right.motion_index = None;
+                                        g.right.restlessness_5m = None;
                                         if g.right.thermal_wake_active {
                                             cancel_r = true;
                                         }
@@ -405,27 +415,45 @@ async fn main() {
                                 (g.left.present, g.right.present)
                             };
                             let ml = if left_present {
-                                Some(hr_left.push_batch(&batch.left, ts))
+                                if batch.tag == 0x35 {
+                                    motion_left.push(&batch.left, batch.nominal_freq_hz);
+                                }
+                                Some((
+                                    hr_left.push_batch(&batch.left, ts),
+                                    motion_left.motion_15s(),
+                                    motion_left.restlessness_5m(),
+                                ))
                             } else {
                                 None
                             };
                             let mr = if right_present {
-                                Some(hr_right.push_batch(&batch.right, ts))
+                                if batch.tag == 0x35 {
+                                    motion_right.push(&batch.right, batch.nominal_freq_hz);
+                                }
+                                Some((
+                                    hr_right.push_batch(&batch.right, ts),
+                                    motion_right.motion_15s(),
+                                    motion_right.restlessness_5m(),
+                                ))
                             } else {
                                 None
                             };
                             if ml.is_some() || mr.is_some() {
                                 let mut g = evt_state.inner.write().await;
-                                if let Some(m) = ml {
+                                if let Some((m, mot, rest)) = ml {
                                     if g.left.present {
                                         g.left.heart_rate_bpm = m.bpm;
                                         g.left.hrv_rmssd_ms = m.rmssd_ms;
+                                        g.left.motion_index = Some(mot);
+                                        g.left.restlessness_5m = Some(rest);
                                     }
                                 }
-                                if let Some(m) = mr {
+                                if let Some((m, mot, rest)) = mr {
                                     if g.right.present {
                                         g.right.heart_rate_bpm = m.bpm;
                                         g.right.hrv_rmssd_ms = m.rmssd_ms;
+                                        g.right.motion_index = Some(mot);
+                                        g.right.restlessness_5m = Some(rest);
                                     }
                                 }
                             }

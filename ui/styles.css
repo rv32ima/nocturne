@@ -458,9 +458,43 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   font-size: 12px;
   color: var(--ink-dim);
   margin-bottom: 6px;
+}
+
+.mini-curve-head .autopilot-reason {
+  color: var(--ink-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mode-seg {
+  display: inline-flex;
+  background: #050608;
+  border-radius: 10px;
+  padding: 3px;
+  gap: 2px;
+}
+
+.mode-seg button {
+  border: none;
+  background: transparent;
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.mode-seg button.active {
+  background: var(--surface-3);
+  color: var(--ink);
 }
 
 .mini-curve svg {

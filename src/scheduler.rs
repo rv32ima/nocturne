@@ -8,13 +8,16 @@ use std::time::Duration;
 use chrono::{Datelike, Timelike, Utc};
 use tokio::time;
 
-use crate::config::{AlarmConfig, DaySchedule, Side};
+use crate::autopilot::{AdaptiveInputs, AdaptiveSideState};
+use crate::config::{AlarmConfig, DaySchedule, ScheduleMode, Side};
 use crate::state::AppState;
 
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         let mut fired_minute_keys: HashSet<String> = HashSet::new();
         let mut last_minute_stamp = String::new();
+        let mut adaptive_states = [AdaptiveSideState::default(), AdaptiveSideState::default()];
+        let mut last_adaptive_cmd: [Option<(bool, Option<f32>)>; 2] = [None, None];
         let mut tick = time::interval(Duration::from_secs(5));
 
         loop {
@@ -41,15 +44,23 @@ pub fn spawn(state: AppState) {
             }
 
             // 2. Per-side schedules & alarms
-            for side in [Side::Left, Side::Right] {
+            for (idx, side) in [Side::Left, Side::Right].into_iter().enumerate() {
                 let side_cfg = snap.config.side(side);
+                let side_rt = match side {
+                    Side::Left => &snap.left,
+                    Side::Right => &snap.right,
+                };
                 if side_cfg.away {
+                    adaptive_states[idx].reset();
+                    last_adaptive_cmd[idx] = None;
                     continue;
                 }
                 let Some(day_sched) = side_cfg.schedule_for(local.weekday()) else {
                     continue;
                 };
                 if !day_sched.enabled {
+                    adaptive_states[idx].reset();
+                    last_adaptive_cmd[idx] = None;
                     continue;
                 }
 
@@ -61,19 +72,73 @@ pub fn spawn(state: AppState) {
 
                 let mut sched_set_temp = false;
                 if !skip_sched {
-                    if let Some((on, temp_f)) = evaluate_schedule_trigger(day_sched, &hhmm) {
-                        let key = format!("sched:{}:{minute_stamp}", side.as_str());
-                        if fired_minute_keys.insert(key) {
-                            tracing::info!(
-                                side = side.as_str(),
-                                enabled = on,
-                                ?temp_f,
-                                time = %hhmm,
-                                "Applying scheduled thermal step"
-                            );
-                            state.set_side_thermal(side, Some(on), temp_f).await;
-                            if temp_f.is_some() {
-                                sched_set_temp = true;
+                    match side_cfg.schedule_mode {
+                        ScheduleMode::Fixed => {
+                            adaptive_states[idx].reset();
+                            last_adaptive_cmd[idx] = None;
+                            if let Some((on, temp_f)) = evaluate_schedule_trigger(day_sched, &hhmm) {
+                                let key = format!("sched:{}:{minute_stamp}", side.as_str());
+                                if fired_minute_keys.insert(key) {
+                                    tracing::info!(
+                                        side = side.as_str(),
+                                        enabled = on,
+                                        ?temp_f,
+                                        time = %hhmm,
+                                        "Applying scheduled thermal step"
+                                    );
+                                    state.set_side_thermal(side, Some(on), temp_f).await;
+                                    if temp_f.is_some() {
+                                        sched_set_temp = true;
+                                    }
+                                }
+                            }
+                        }
+                        ScheduleMode::Adaptive => {
+                            let dec = adaptive_states[idx].step(AdaptiveInputs {
+                                cfg: &side_cfg.adaptive,
+                                now_utc,
+                                local_hhmm: &hhmm,
+                                power_off_hhmm: &day_sched.power_off,
+                                present: side_rt.present,
+                                restlessness_5m: side_rt.restlessness_5m.unwrap_or(0.0),
+                                ambient_f: snap.hardware.ambient.as_ref().map(|a| a.temp_f),
+                                ambient_humidity_pct: snap
+                                    .hardware
+                                    .ambient
+                                    .as_ref()
+                                    .map(|a| a.humidity_pct),
+                                thermal_wake_active: side_rt.thermal_wake_active,
+                            });
+                            state.update_adaptive_meta(side, &dec).await;
+                            if dec.power_off {
+                                let cmd = Some((false, None));
+                                if last_adaptive_cmd[idx] != cmd {
+                                    last_adaptive_cmd[idx] = cmd;
+                                    tracing::info!(
+                                        side = side.as_str(),
+                                        reason = ?dec.reason,
+                                        "Adaptive schedule turning side off"
+                                    );
+                                    state.set_side_thermal(side, Some(false), None).await;
+                                }
+                            } else if dec.power_on {
+                                let cmd = Some((true, dec.target_temp_f));
+                                if last_adaptive_cmd[idx] != cmd {
+                                    last_adaptive_cmd[idx] = cmd;
+                                    tracing::info!(
+                                        side = side.as_str(),
+                                        phase = ?dec.phase,
+                                        target = ?dec.target_temp_f,
+                                        reason = ?dec.reason,
+                                        "Applying adaptive thermal step"
+                                    );
+                                    state
+                                        .set_side_thermal(side, Some(true), dec.target_temp_f)
+                                        .await;
+                                    if dec.target_temp_f.is_some() {
+                                        sched_set_temp = true;
+                                    }
+                                }
                             }
                         }
                     }

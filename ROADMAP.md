@@ -8,29 +8,14 @@ The next big step is closing the gap with Eight Sleep's Autopilot — without cl
 
 Unified wake alarms now fold thermal warm-up directly into `AlarmConfig` (`thermal_wake`, `temp_f`, `ramp_minutes`, `hold_minutes`), with smooth 1 °F lead-in ramping peaking at `alarm.time`, automatic shift/cancel with alarm overrides & skips, instant heat shutoff on alarm dismissal (cover tap or UI) or bed exit (`present == false`), amber ramp visualization in the Schedules curve editor & Bedside mini-curve, and Home Assistant MQTT controls (`Away`, `Skip Alarm`, `Thermal Wake`, `Thermal Wake Temp`, `Thermal Wake Active`).
 
-## Phase 2: Bedtime-Relative Adaptive Schedules (Local Autopilot)
+## Phase 2: Bedtime-Relative Adaptive Schedules (Local Autopilot — Shipped)
 
-Wall-clock schedules break down the moment your bedtime varies from night to night. Going to bed at 1:00 AM shouldn't drop you straight into a 4:00 AM curve step or run cooling for three hours after you've already gotten up.
+Each side can now switch between `fixed` (wall-clock curve) and `adaptive` (anchored to actual `bed_entry_at` detected by capacitance + piezo presence), with zero cloud black boxes:
 
-### Bedtime-relative sleep phases
-
-Each side can choose between `fixed` (wall-clock curve) and `adaptive` (anchored to actual `bed_entry_at` detected by capacitance presence):
-
-1. **Bedtime prep (pre-cool / pre-warm):** Starts at a configurable prep window (or manual/HA trigger) and holds `entry_temp_f` until you get into bed, with a max idle timeout (e.g., 2 hours) so an un-triggered Away night doesn't run all night.
-2. **Sleep onset (`0..onset_minutes`, ~30-45 min after entry):** Holds `entry_temp_f` while settling in, optionally advancing once piezo motion stays quiet and heart rate drops toward resting baseline.
-3. **Early-night / deep-sleep dip (`+45m..+3.5h`):** Shifts cooler (`deep_temp_f`, e.g., -2 to -4 F from entry) during the primary slow-wave sleep window.
-4. **Late-night / REM lift (`+4h` to wake ramp):** Gently warms (`late_temp_f`, e.g., +2 to +4 F) as core body temperature bottoms out in the second half of the night.
-5. **Wake handoff:** Transitions cleanly into Phase 1's thermal wake ramp (or a gentle morning warm-up if no alarm is set).
-6. **Morning auto-off:** If `present` stays `false` for >= 15-20 minutes after minimum sleep duration (or after alarm dismissal), automatically turns off that side instead of running until the wall-clock `power_off` cutoff.
-
-### Closed-loop environmental & restlessness nudges
-
-Small, bounded adjustments layered on top of the active phase target:
-
-- **Ambient compensation:** Uses the cover's live `[ambient]` temperature and humidity sensor to apply a bounded offset (clamped to +/- 2 F around a neutral room baseline like 70 F) on unusually warm/humid or cold nights.
-- **Restlessness guard:** Computes a rolling 5-minute piezo motion energy index from the 24-bit `0x35` stream (`right1` / `left1`) alongside heart-rate elevation. Sustained tossing or waking triggers a gentle nudge back toward neutral (clamped to +/- 2 F total, rate-limited to 0.5 F per 15 minutes).
-- **Zero mystery state:** Every active adjustment is exposed in `/api/state` and the Bedside UI (e.g. `Deep phase -3 F, room warm -1 F`) so you always know why the pod picked a target temperature.
-- **Live shifting curve in UI:** In Adaptive mode, the curve editor previews phases against your typical bedtime and shifts live to match actual `bed_entry_at` once you are in bed.
+1. **Bedtime prep & timeout:** Starts at `prep_time` holding `entry_temp_f` and auto-shuts off after `prep_timeout_minutes` (default 120m) if nobody gets into bed.
+2. **Bedtime-relative sleep phases:** Anchors `onset` (early-advancing to `deep` after 20m if `restlessness_5m < 12`) -> `deep` dip (`deep_temp_f`) -> `late` REM lift (`late_temp_f`) -> Phase 1 `wake` ramp handoff -> morning auto-off (`empty_off_minutes` after `min_sleep_minutes`) plus wall-clock `power_off` backstop.
+3. **Bounded closed-loop nudges:** Live cover `[ambient]` room temp/humidity compensation (`±2°F` around `70°F`) and rolling 5-minute 24-bit piezo `restlessness_guard` (`±2°F` toward neutral, rate-limited `0.5°F / 15m`).
+4. **Zero mystery state & live-shifting UI:** Every active adjustment is exposed via `adaptive_reason` in `/api/state`, Bedside cards, Home Assistant MQTT (`Schedule Mode` select, `Motion Index`, `Autopilot` sensor), and a live-shifting draggable Adaptive SVG curve in Schedules.
 
 ## Phase 3: Biometrics Polish & Low-Wear Sleep Summaries
 

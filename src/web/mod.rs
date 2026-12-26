@@ -10,7 +10,8 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use crate::config::{
-    AlarmPattern, DaySchedule, LedMode, PrimeConfig, Side, SideOverride, TapBindings, TempUnit,
+    AdaptiveConfig, AlarmPattern, DaySchedule, LedMode, PrimeConfig, ScheduleMode, Side,
+    SideOverride, TapBindings, TempUnit,
 };
 use crate::hardware::HardwareCmd;
 use crate::state::AppState;
@@ -36,6 +37,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/side/{side}/override", put(update_override))
         .route("/api/side/{side}/schedule/{day}", put(update_day_schedule))
         .route("/api/side/{side}/schedule/copy", post(copy_schedule))
+        .route("/api/side/{side}/adaptive", put(update_adaptive))
         .route("/api/side/{side}/taps", put(update_taps))
         .route("/api/unit", post(set_unit))
         .route("/api/prime", post(trigger_prime))
@@ -297,6 +299,24 @@ async fn update_day_schedule(
         let _ = g.config.save_atomic(&g.config_path);
     }
     state.broadcast().await;
+    Ok(Json(state.snapshot().await))
+}
+
+#[derive(Deserialize)]
+struct AdaptiveReq {
+    schedule_mode: ScheduleMode,
+    adaptive: AdaptiveConfig,
+}
+
+async fn update_adaptive(
+    State(state): State<AppState>,
+    Path(side): Path<String>,
+    Json(req): Json<AdaptiveReq>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let side = parse_side(&side)?;
+    state
+        .update_side_adaptive(side, req.schedule_mode, req.adaptive)
+        .await;
     Ok(Json(state.snapshot().await))
 }
 
