@@ -284,6 +284,7 @@ impl BenchmarkAccumulator {
             delta_l,
             delta_r,
             self.peak_heatsink_c,
+            self.last_heatsink_c,
             asymmetry_f,
             cool_rate_l,
             cool_rate_r,
@@ -328,6 +329,7 @@ fn evaluate_health(
     delta_l: Option<f32>,
     delta_r: Option<f32>,
     peak_hs_c: Option<f32>,
+    end_hs_c: Option<f32>,
     asym_f: Option<f32>,
     cool_rate_l: Option<f32>,
     cool_rate_r: Option<f32>,
@@ -346,16 +348,27 @@ fn evaluate_health(
     let mut degraded = false;
     let mut fair = false;
 
-    if let Some(hs) = peak_hs_c {
-        if hs >= 56.0 {
+    // Evaluate steady-state heatsink (end_hs_c) rather than the brief ~30s fan-ramp
+    // overshoot at cooling start (Frozen's pid[heatsink] naturally holds ~50°C under full
+    // dual-zone cooling in a ~74°F room). Still flag extreme transient spikes >= 59°C.
+    if let Some(hs) = end_hs_c.or(peak_hs_c) {
+        if hs >= 55.0 {
             degraded = true;
             notes.push(format!(
-                "Peak heatsink {hs:.1}°C is very hot — clean intake vents or improve clearance"
+                "Steady-state heatsink {hs:.1}°C is very hot — clean intake vents or improve clearance"
             ));
-        } else if hs >= 50.0 {
+        } else if hs >= 51.5 {
             fair = true;
             notes.push(format!(
-                "Peak heatsink {hs:.1}°C ran warm under full dual load — check intake dust"
+                "Steady-state heatsink {hs:.1}°C ran warm under full dual load — check intake clearance"
+            ));
+        }
+    }
+    if let Some(peak) = peak_hs_c {
+        if peak >= 59.0 {
+            degraded = true;
+            notes.push(format!(
+                "Peak heatsink spiked to {peak:.1}°C — check fan ramp and vent airflow"
             ));
         }
     }
@@ -363,15 +376,15 @@ fn evaluate_health(
     if cool_secs >= 1200 {
         if let (Some(dl), Some(dr)) = (delta_l, delta_r) {
             let worst = dl.min(dr);
-            if worst < 5.0 {
+            if worst < 3.0 {
                 degraded = true;
                 notes.push(format!(
-                    "Weak cooling headroom ({worst:.1}°F below room) — check airflow, prime, or TECs"
+                    "Weak dual-zone cooling headroom ({worst:.1}°F below room) — check airflow, prime, or TECs"
                 ));
-            } else if worst < 9.0 {
+            } else if worst < 5.0 {
                 fair = true;
                 notes.push(format!(
-                    "Moderate cooling headroom ({worst:.1}°F below room)"
+                    "Moderate dual-zone cooling headroom ({worst:.1}°F below room)"
                 ));
             }
         }
@@ -391,12 +404,12 @@ fn evaluate_health(
 
     if let (Some(cl), Some(cr)) = (cool_rate_l, cool_rate_r) {
         let slowest = cl.min(cr);
-        if slowest < 0.45 {
+        if slowest < 0.22 {
             degraded = true;
-            notes.push(format!("Very slow pull-down rate ({slowest:.2}°F/min)"));
-        } else if slowest < 0.75 {
+            notes.push(format!("Very slow dual-zone pull-down rate ({slowest:.2}°F/min)"));
+        } else if slowest < 0.35 {
             fair = true;
-            notes.push(format!("Modest pull-down rate ({slowest:.2}°F/min)"));
+            notes.push(format!("Modest dual-zone pull-down rate ({slowest:.2}°F/min)"));
         }
     }
 
@@ -413,7 +426,7 @@ fn evaluate_health(
         "fair"
     } else {
         if notes.is_empty() {
-            notes.push("Strong dual-side cooling, clean heatsink dissipation, balanced L/R loops".into());
+            notes.push("Healthy dual-side cooling, steady heatsink dissipation, balanced L/R loops".into());
         }
         "healthy"
     };
@@ -475,15 +488,17 @@ mod tests {
         assert_eq!(bad_res.grade, "degraded");
         assert!(bad_res.notes.len() >= 3);
 
-        // Cool-only 30m preset (heat_secs = 0) works cleanly and skips heat rate
+        // Cool-only 30m preset calibrated to real healthy Pod 4 dual-zone physics:
+        // brief 54.8°C fan-ramp overshoot settling to 49.8°C steady-state, ~0.41°F/min, -5.6°F below room -> healthy
         let mut cool_only = BenchmarkAccumulator::new(t0, 0, 1800);
-        cool_only.record_sample(0, "cooling", Some(74.0), Some(74.0), Some(24.0), Some(800), Some(74.0));
-        cool_only.record_sample(120, "cooling", Some(73.5), Some(73.5), Some(32.0), Some(1300), Some(74.0));
-        cool_only.record_sample(600, "cooling", Some(65.5), Some(65.8), Some(44.0), Some(1380), Some(74.0));
-        cool_only.record_sample(1800, "cooling", Some(61.0), Some(61.5), Some(46.0), Some(1380), Some(74.0));
+        cool_only.record_sample(0, "cooling", Some(77.6), Some(77.8), Some(30.6), Some(402), Some(74.2));
+        cool_only.record_sample(15, "cooling", Some(77.7), Some(77.8), Some(30.6), Some(402), Some(74.2));
+        cool_only.record_sample(210, "cooling", Some(76.9), Some(77.2), Some(54.8), Some(1236), Some(74.2));
+        cool_only.record_sample(495, "cooling", Some(74.3), Some(74.5), Some(50.6), Some(1380), Some(74.2));
+        cool_only.record_sample(1800, "cooling", Some(67.9), Some(68.6), Some(49.8), Some(1374), Some(74.2));
         let co_res = cool_only.finalize(t0 + Duration::seconds(1800), "completed");
         assert_eq!(co_res.grade, "healthy", "notes: {:?}", co_res.notes);
         assert!(co_res.heat_rate_left_f_per_min.is_none());
-        assert!(co_res.cool_rate_left_f_per_min.unwrap() > 0.8);
+        assert!(co_res.cool_rate_left_f_per_min.unwrap() > 0.38);
     }
 }
