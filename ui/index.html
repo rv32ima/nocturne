@@ -28,6 +28,10 @@
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M3 17c4 0 5-10 9-10s5 10 9 10"/><circle cx="12" cy="7" r="2"/></svg>
           <span>Schedules</span>
         </button>
+        <button class="nav-btn" data-view="nights">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5Z"/></svg>
+          <span>Nights</span>
+        </button>
         <button class="nav-btn" data-view="hardware">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M8 14l2.5-3 2.5 2 3-4"/></svg>
           <span>Pod</span>
@@ -90,6 +94,11 @@
         </div>
       </section>
 
+      <!-- SAVED NIGHTS VIEW -->
+      <section id="view-nights" class="view">
+        <section class="panel panel-compact" id="panel-sessions"></section>
+      </section>
+
       <!-- HARDWARE & TELEMETRY VIEW -->
       <section id="view-hardware" class="view">
         <div class="hw-grid">
@@ -99,7 +108,6 @@
           <section class="panel" id="panel-led"></section>
           <section class="panel" id="panel-taps"></section>
           <section class="panel" id="panel-brain"></section>
-          <section class="panel panel-wide" id="panel-sessions"></section>
           <section class="panel panel-wide" id="panel-logs"></section>
         </div>
       </section>

@@ -33,6 +33,7 @@ let schedInputBurstOpen = false;
 let toastTimer = null;
 let recentSessions = null;
 let sessionsLoading = false;
+let nightsSideFilter = "all";
 
 function pushScheduleUndo(side, daysMap, label) {
   const stack = schedUndoStack[side];
@@ -1538,8 +1539,6 @@ function renderHardwareView() {
     `;
   }
 
-  renderSessionsPanel();
-
   const logHtml = (state.logs || []).slice().reverse().map((l) => {
     const ts = l.ts.slice(11, 19);
     return `<div class="log-line"><span class="log-ts">${ts}</span><span class="log-src">[${l.source}]</span>${escapeHtml(l.line)}</div>`;
@@ -1558,11 +1557,37 @@ function loadRecentSessions(force = false) {
     .then((d) => {
       recentSessions = Array.isArray(d.sessions) ? d.sessions : [];
       sessionsLoading = false;
-      if (activeView === "hardware") renderSessionsPanel();
+      if (activeView === "nights") renderSessionsPanel();
     })
     .catch(() => {
       sessionsLoading = false;
     });
+}
+
+function renderSessionSparkline(trace) {
+  if (!Array.isArray(trace) || trace.length < 2) return "";
+  const w = 132;
+  const h = 28;
+  const temps = trace.map((p) => Number(p.target_f)).filter((v) => Number.isFinite(v));
+  if (temps.length < 2) return "";
+  const lo = Math.min(...temps, 64);
+  const hi = Math.max(...temps, lo + 6);
+  const span = Math.max(hi - lo, 1);
+  const pts = trace
+    .map((p, i) => {
+      const x = (i / (trace.length - 1)) * (w - 4) + 2;
+      const y = h - 3 - ((Number(p.target_f) - lo) / span) * (h - 6);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+  return `<svg class="session-spark" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-label="Overnight temperature curve"><polyline fill="none" stroke="rgba(142,202,230,0.85)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" points="${pts}"/></svg>`;
+}
+
+function fmtLocalClock(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
 function renderSessionsPanel() {
@@ -1571,7 +1596,10 @@ function renderSessionsPanel() {
   if (recentSessions === null) {
     loadRecentSessions(false);
   }
-  const list = recentSessions || [];
+  const all = recentSessions || [];
+  const list = nightsSideFilter === "all" ? all : all.filter((s) => s.side === nightsSideFilter);
+  const leftName = state?.config?.left?.name || "Left";
+  const rightName = state?.config?.right?.name || "Right";
   const fmtDur = (m) => {
     const h = Math.floor(m / 60);
     const rem = m % 60;
@@ -1588,28 +1616,45 @@ function renderSessionsPanel() {
         if (s.hrv_avg_ms != null) stats.push(`HRV ${Math.round(s.hrv_avg_ms)} ms`);
         if (s.breathing_avg_rpm != null) stats.push(`<span class="br-readout">${s.breathing_avg_rpm.toFixed(1)} br/m</span>`);
         if (s.motion_avg != null) stats.push(`Motion ${Math.round(s.motion_avg)}`);
+        const span = s.started_at && s.ended_at
+          ? `<span class="session-span">${escapeHtml(fmtLocalClock(s.started_at))} – ${escapeHtml(fmtLocalClock(s.ended_at))}</span>`
+          : "";
         return `
           <div class="session-row">
-            <div class="session-main">
-              <span class="session-date">${escapeHtml(s.date)}</span>
-              <span class="badge">${escapeHtml(s.name)}</span>
-              <span class="badge">${escapeHtml(s.schedule_mode)}</span>
+            <div class="session-left">
+              <div class="session-main">
+                <span class="session-date">${escapeHtml(s.date)}</span>
+                ${span}
+                <span class="badge">${escapeHtml(s.name)}</span>
+                <span class="badge">${escapeHtml(s.schedule_mode)}</span>
+              </div>
+              <div class="session-stats">${stats.join("<span>·</span>")}</div>
             </div>
-            <div class="session-stats">${stats.join("<span>·</span>")}</div>
+            ${renderSessionSparkline(s.trace)}
           </div>
         `;
       }).join("")}</div>`
-    : `<div style="color:var(--ink-dim);font-size:13px;">No saved nights yet — summaries flush once on morning exit after ≥45m in bed (zero continuous flash wear).</div>`;
+    : `<div class="nights-empty">No saved nights${nightsSideFilter !== "all" ? " for this side" : ""} yet — summaries flush once on morning exit after ≥45m in bed (zero continuous flash wear).</div>`;
 
   el.innerHTML = `
-    <div class="panel-title">
-      <span>Recent Nights</span>
-      <button class="btn btn-quiet btn-sm" id="btn-refresh-sessions">Refresh</button>
+    <div class="panel-head nights-head">
+      <div class="seg-group" id="nights-side-seg">
+        <button class="seg${nightsSideFilter === "all" ? " active" : ""}" data-nights-side="all">All</button>
+        <button class="seg${nightsSideFilter === "left" ? " active" : ""}" data-nights-side="left">${escapeHtml(leftName)}</button>
+        <button class="seg${nightsSideFilter === "right" ? " active" : ""}" data-nights-side="right">${escapeHtml(rightName)}</button>
+      </div>
+      <button class="btn btn-quiet btn-sm" id="btn-refresh-sessions">${sessionsLoading ? "Refreshing…" : "Refresh"}</button>
     </div>
     ${bodyHtml}
   `;
   const btn = document.getElementById("btn-refresh-sessions");
   if (btn) btn.onclick = () => loadRecentSessions(true);
+  el.querySelectorAll("[data-nights-side]").forEach((b) => {
+    b.onclick = () => {
+      nightsSideFilter = b.dataset.nightsSide;
+      renderSessionsPanel();
+    };
+  });
 }
 
 function escapeHtml(s) {
@@ -1653,6 +1698,8 @@ function render() {
     if (draggingSide !== "right") renderZoneCard("right");
   } else if (activeView === "schedules") {
     if (!schedDraft) renderScheduleView();
+  } else if (activeView === "nights") {
+    renderSessionsPanel();
   } else if (activeView === "hardware") {
     renderHardwareView();
   }
@@ -1670,6 +1717,9 @@ document.addEventListener("click", (e) => {
       schedDraft = null;
       adaptiveDraft = null;
       renderScheduleView();
+    } else if (activeView === "nights") {
+      loadRecentSessions(true);
+      renderSessionsPanel();
     } else {
       render();
     }
