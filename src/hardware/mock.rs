@@ -144,17 +144,21 @@ pub fn spawn(mut cmd_rx: mpsc::Receiver<HardwareCmd>, evt_tx: mpsc::Sender<Hardw
                     let mut right = Vec::with_capacity(11);
                     for _ in 0..11 {
                         let dt = 1.0 / 200.0;
+                        let jwave = |ph: f64| -> f64 {
+                            let u = (ph.rem_euclid(2.0 * PI)) / (2.0 * PI) - 0.25;
+                            (-(u / 0.075).powi(2)).exp() * (2.0 * PI * 9.0 * u).cos()
+                        };
                         let l_sig = if left_present {
                             let f = (58.0 / 60.0) + 0.025 * (2.0 * PI * 0.18 * phase_t).sin();
                             phase_l += 2.0 * PI * f * dt;
-                            2.2 * phase_l.sin() + 0.45 * (2.0 * phase_l).sin()
+                            4.5 * jwave(phase_l)
                         } else {
                             0.05 * (phase_t * 7.0).sin()
                         };
                         let r_sig = if right_present {
                             let f = (64.0 / 60.0) + 0.03 * (2.0 * PI * 0.22 * phase_t).sin();
                             phase_r += 2.0 * PI * f * dt;
-                            2.4 * phase_r.sin() + 0.5 * (2.0 * phase_r).sin()
+                            4.8 * jwave(phase_r)
                         } else {
                             0.05 * (phase_t * 9.0).cos()
                         };

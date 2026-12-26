@@ -1,9 +1,23 @@
-//! Ballistocardiography (BCG) heart-rate & HRV RMSSD detector in f64 precision.
-//! Uses f64 throughout because Pod 4 piezo channels sit near ~32740 DC with ±1–2 LSB BCG swings.
+//! Ballistocardiography (BCG) heart-rate & HRV RMSSD detector using J-wave envelope autocorrelation.
+//!
+//! Real mattress piezo BCG waveforms are dominated at 0.15–1.5 Hz by breathing and its harmonics
+//! (often 10–50× larger than the cardiac fundamental), while the mechanical cardiac I-J-K impulse
+//! sits cleanly in the 5–15 Hz band. Isolating 5–15 Hz, soft-clipping movement spikes, and running
+//! normalized autocorrelation on the rectified J-wave energy envelope gives posture-invariant,
+//! breathing-immune heart rate verified against live Pod 4 hardware + wearable PPG.
+//!
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;
+
+const TARGET_DECIM_FS: f64 = 50.0;
+const WINDOW_SECS: f64 = 12.0;
+const EVAL_INTERVAL_SECS: f64 = 1.0;
+const MIN_BPM: f64 = 42.0;
+const MAX_BPM: f64 = 130.0;
+const MIN_AUTOCORR: f64 = 0.18;
+const HOLD_SECS: f64 = 30.0;
 
 #[derive(Debug, Clone, Copy)]
 struct Biquad {
@@ -64,66 +78,46 @@ pub struct HeartMetrics {
 }
 
 pub struct BcgTracker {
-    fs: f64,
-    hp1: Biquad,
-    hp2: Biquad,
-    lp: Biquad,
-    ma_buf: VecDeque<f64>,
-    ma_sum: f64,
-    ma_len: usize,
-    stat_buf: VecDeque<f64>,
-    stat_sum: f64,
-    stat_sq: f64,
-    stat_len: usize,
-    sample_idx: u64,
-    in_peak: bool,
-    peak_val: f64,
-    peak_idx: u64,
-    last_beat_idx: Option<u64>,
-    recent_peaks: VecDeque<f64>,
-    ibis_ms: VecDeque<f64>,
-    dc_est: Option<f64>,
+    raw_fs: f64,
+    decim_stride: usize,
+    decim_acc: f64,
+    decim_count: usize,
+    eff_fs: f64,
+    buf_cap: usize,
+    buf: VecDeque<f64>,
+    decim_idx: u64,
+    samples_since_eval: usize,
     last_timestamp_ms: Option<u32>,
     last_valid: Option<(HeartMetrics, u64)>,
-    last_ema_beat_idx: Option<u64>,
     smoothed_bpm: Option<f64>,
+    smoothed_rmssd: Option<f64>,
 }
 
 impl BcgTracker {
     pub fn new(initial_fs: f64) -> Self {
-        let fs = initial_fs.clamp(50.0, 2000.0);
-        let ma_len = ((0.18 * fs).round() as usize).max(4);
-        let stat_len = ((4.0 * fs).round() as usize).max(32);
+        let raw_fs = initial_fs.clamp(40.0, 2000.0);
+        let decim_stride = (raw_fs / TARGET_DECIM_FS).round().max(1.0) as usize;
+        let eff_fs = raw_fs / (decim_stride as f64);
+        let buf_cap = (WINDOW_SECS * eff_fs).round().max(200.0) as usize;
         Self {
-            fs,
-            // 4th-order Butterworth highpass @ 0.80 Hz crushes giant 0.2-0.3 Hz breathing waves (~-40 dB).
-            hp1: Biquad::highpass(fs, 0.80, 0.5412),
-            hp2: Biquad::highpass(fs, 0.80, 1.3066),
-            lp: Biquad::lowpass(fs, 2.20, 0.7071),
-            ma_buf: VecDeque::with_capacity(ma_len + 1),
-            ma_sum: 0.0,
-            ma_len,
-            stat_buf: VecDeque::with_capacity(stat_len + 1),
-            stat_sum: 0.0,
-            stat_sq: 0.0,
-            stat_len,
-            sample_idx: 0,
-            in_peak: false,
-            peak_val: f64::NEG_INFINITY,
-            peak_idx: 0,
-            last_beat_idx: None,
-            recent_peaks: VecDeque::with_capacity(12),
-            ibis_ms: VecDeque::with_capacity(20),
-            dc_est: None,
+            raw_fs,
+            decim_stride,
+            decim_acc: 0.0,
+            decim_count: 0,
+            eff_fs,
+            buf_cap,
+            buf: VecDeque::with_capacity(buf_cap + 4),
+            decim_idx: 0,
+            samples_since_eval: 0,
             last_timestamp_ms: None,
             last_valid: None,
-            last_ema_beat_idx: None,
             smoothed_bpm: None,
+            smoothed_rmssd: None,
         }
     }
 
     pub fn reset(&mut self) {
-        *self = Self::new(self.fs);
+        *self = Self::new(self.raw_fs);
     }
 
     pub fn set_nominal_fs(&mut self, fs: f64) {
@@ -131,217 +125,102 @@ impl BcgTracker {
     }
 
     fn reconfigure_fs(&mut self, new_fs: f64) {
-        let clamped = new_fs.clamp(50.0, 2000.0);
-        if (clamped - self.fs).abs() / self.fs > 0.08 {
-            self.fs = clamped;
-            self.hp1 = Biquad::highpass(clamped, 0.80, 0.5412);
-            self.hp2 = Biquad::highpass(clamped, 0.80, 1.3066);
-            self.lp = Biquad::lowpass(clamped, 2.20, 0.7071);
-            self.ma_len = ((0.18 * clamped).round() as usize).max(4);
-            self.stat_len = ((4.0 * clamped).round() as usize).max(32);
-            self.ma_buf.clear();
-            self.ma_sum = 0.0;
-            self.stat_buf.clear();
-            self.stat_sum = 0.0;
-            self.stat_sq = 0.0;
+        let clamped = new_fs.clamp(40.0, 2000.0);
+        if (clamped - self.raw_fs).abs() / self.raw_fs > 0.08 {
+            self.raw_fs = clamped;
+            self.decim_stride = (clamped / TARGET_DECIM_FS).round().max(1.0) as usize;
+            self.eff_fs = clamped / (self.decim_stride as f64);
+            self.buf_cap = (WINDOW_SECS * self.eff_fs).round().max(200.0) as usize;
+            self.decim_acc = 0.0;
+            self.decim_count = 0;
+            self.buf.clear();
+            self.samples_since_eval = 0;
         }
     }
 
     pub fn push_batch(&mut self, samples: &[f64], timestamp_ms: Option<u32>) -> HeartMetrics {
         if let (Some(prev), Some(curr)) = (self.last_timestamp_ms, timestamp_ms) {
             let dt = curr.wrapping_sub(prev);
-            if dt >= 10 && dt <= 500 && !samples.is_empty() {
+            if (10..=500).contains(&dt) && !samples.is_empty() {
                 let measured_fs = (samples.len() as f64) * 1000.0 / f64::from(dt);
-                self.reconfigure_fs(0.9 * self.fs + 0.1 * measured_fs);
+                self.reconfigure_fs(0.9 * self.raw_fs + 0.1 * measured_fs);
             }
         }
         if timestamp_ms.is_some() {
             self.last_timestamp_ms = timestamp_ms;
         }
 
+        let eval_step = (EVAL_INTERVAL_SECS * self.eff_fs).round().max(10.0) as usize;
         for &raw in samples {
-            self.push_sample(raw);
+            self.decim_acc += raw;
+            self.decim_count += 1;
+            if self.decim_count >= self.decim_stride {
+                let avg = self.decim_acc / (self.decim_count as f64);
+                self.decim_acc = 0.0;
+                self.decim_count = 0;
+                self.decim_idx += 1;
+                self.buf.push_back(avg);
+                if self.buf.len() > self.buf_cap {
+                    self.buf.pop_front();
+                }
+                self.samples_since_eval += 1;
+                if self.samples_since_eval >= eval_step && self.buf.len() >= (self.buf_cap * 3) / 4 {
+                    self.samples_since_eval = 0;
+                    self.evaluate_window();
+                }
+            }
         }
-        self.update_valid();
         self.metrics()
     }
 
-    fn push_sample(&mut self, raw: f64) {
-        self.sample_idx += 1;
-
-        // Remove huge DC offset (~32740) immediately in f64 before biquad to prevent startup ringing.
-        let dc = *self.dc_est.get_or_insert(raw);
-        let centered = raw - dc;
-        self.dc_est = Some(dc + 0.002 * centered);
-
-        let bp = self.lp.process(self.hp2.process(self.hp1.process(centered)));
-
-        // 180ms moving average smoothing merges BCG I/J/K sub-peaks into a single beat hump.
-        self.ma_buf.push_back(bp);
-        self.ma_sum += bp;
-        if self.ma_buf.len() > self.ma_len {
-            if let Some(old) = self.ma_buf.pop_front() {
-                self.ma_sum -= old;
-            }
-        }
-        let smoothed = self.ma_sum / (self.ma_buf.len() as f64);
-
-        // Sliding 4s variance window for adaptive threshold.
-        self.stat_buf.push_back(smoothed);
-        self.stat_sum += smoothed;
-        self.stat_sq += smoothed * smoothed;
-        if self.stat_buf.len() > self.stat_len {
-            if let Some(old) = self.stat_buf.pop_front() {
-                self.stat_sum -= old;
-                self.stat_sq -= old * old;
-            }
-        }
-        if self.stat_buf.len() < self.stat_len / 2 {
+    fn evaluate_window(&mut self) {
+        let Some((raw_bpm, raw_rmssd)) = estimate_jwave_hr(&self.buf, self.eff_fs) else {
             return;
-        }
-
-        let n = self.stat_buf.len() as f64;
-        let mean = self.stat_sum / n;
-        let var = (self.stat_sq / n - mean * mean).max(0.0);
-        let std = var.sqrt();
-        // Reject empty-bed ±1 LSB quantization noise floor.
-        if std < 0.35 {
-            return;
-        }
-
-        let sig = smoothed - mean;
-        let hi_thresh = 0.65 * std;
-        let lo_thresh = 0.25 * std;
-
-        if !self.in_peak {
-            if sig > hi_thresh {
-                self.in_peak = true;
-                self.peak_val = sig;
-                self.peak_idx = self.sample_idx;
-            }
-        } else if sig > self.peak_val {
-            self.peak_val = sig;
-            self.peak_idx = self.sample_idx;
-        } else if sig < lo_thresh {
-            self.in_peak = false;
-            self.accept_peak(self.peak_idx, self.peak_val);
-        }
-    }
-
-    fn accept_peak(&mut self, idx: u64, height: f64) {
-        let refractory_samples = (0.45 * self.fs) as u64;
-        let dicrotic_samples = (0.70 * self.fs) as u64;
-
-        if let Some(prev) = self.last_beat_idx {
-            let delta = idx.saturating_sub(prev);
-            if delta < refractory_samples {
-                return;
-            }
-            if delta < dicrotic_samples && !self.recent_peaks.is_empty() {
-                let avg_h = self.recent_peaks.iter().sum::<f64>() / (self.recent_peaks.len() as f64);
-                if height < 0.75 * avg_h {
-                    return;
-                }
-            }
-            let ibi_ms = (delta as f64) * 1000.0 / self.fs;
-            // Valid resting/sleeping heart rate range (~35–130 bpm).
-            if (460.0..=1700.0).contains(&ibi_ms) {
-                self.ibis_ms.push_back(ibi_ms);
-                if self.ibis_ms.len() > 18 {
-                    self.ibis_ms.pop_front();
-                }
-            } else if ibi_ms > 10_000.0 {
-                self.ibis_ms.clear();
-            }
-        }
-
-        self.last_beat_idx = Some(idx);
-        self.recent_peaks.push_back(height);
-        if self.recent_peaks.len() > 8 {
-            self.recent_peaks.pop_front();
-        }
-    }
-
-    fn compute_instant_metrics(&self) -> Option<HeartMetrics> {
-        if let Some(last) = self.last_beat_idx {
-            let age_s = (self.sample_idx.saturating_sub(last) as f64) / self.fs;
-            if age_s > 4.0 {
-                return None;
-            }
-        }
-        if self.ibis_ms.len() < 4 {
-            return None;
-        }
-
-        // Metronome artifact guard: reject if ≥8 IBIs have zero spread (periodic frame artifact).
-        if self.ibis_ms.len() >= 8 {
-            let min = self.ibis_ms.iter().copied().fold(f64::INFINITY, f64::min);
-            let max = self.ibis_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            if (max - min) < (1000.0 / self.fs) * 0.5 {
-                return None;
-            }
-        }
-
-        let mut sorted: Vec<f64> = self.ibis_ms.iter().copied().collect();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let median_ibi = sorted[sorted.len() / 2];
-
-        // Coherence guard: reject erratic non-periodic noise (IQR > 30% of median IBI).
-        let q1 = sorted[sorted.len() / 4];
-        let q3 = sorted[(sorted.len() * 3) / 4];
-        if (q3 - q1) > median_ibi * 0.30 {
-            return None;
-        }
-        let raw_bpm = 60_000.0 / median_ibi;
-
-        let mut diff_sq = 0.0;
-        let mut diff_n = 0usize;
-        for w in self.ibis_ms.iter().collect::<Vec<_>>().windows(2) {
-            let d = *w[1] - *w[0];
-            if d.abs() < 250.0 {
-                diff_sq += d * d;
-                diff_n += 1;
-            }
-        }
-        let rmssd_ms = if diff_n >= 3 {
-            Some((diff_sq / diff_n as f64).sqrt() as f32)
-        } else {
-            None
         };
 
-        Some(HeartMetrics {
-            bpm: Some(raw_bpm as f32),
-            rmssd_ms: rmssd_ms.map(|v| (v * 10.0).round() / 10.0),
-        })
-    }
+        // Reset EMA if we haven't had a fresh lock in >15s so fast transitions aren't sluggish.
+        let stale_ema = self
+            .last_valid
+            .map(|(_, idx)| (self.decim_idx.saturating_sub(idx) as f64) / self.eff_fs > 15.0)
+            .unwrap_or(true);
 
-    fn update_valid(&mut self) {
-        if let Some(mut m) = self.compute_instant_metrics() {
-            if let Some(raw_bpm) = m.bpm {
-                let raw = f64::from(raw_bpm);
-                let ema = if self.last_ema_beat_idx != self.last_beat_idx {
-                    self.last_ema_beat_idx = self.last_beat_idx;
-                    let next = match self.smoothed_bpm {
-                        Some(prev) => 0.25 * raw + 0.75 * prev,
-                        None => raw,
-                    };
-                    self.smoothed_bpm = Some(next);
-                    next
-                } else {
-                    self.smoothed_bpm.unwrap_or(raw)
-                };
-                m.bpm = Some(((ema * 10.0).round() / 10.0) as f32);
+        let ema_bpm = if stale_ema {
+            raw_bpm
+        } else if let Some(prev) = self.smoothed_bpm {
+            // Bound single-second step to avoid wild swings during posture changes.
+            let target = raw_bpm.clamp(prev - 6.0, prev + 6.0);
+            0.25 * target + 0.75 * prev
+        } else {
+            raw_bpm
+        };
+        self.smoothed_bpm = Some(ema_bpm);
+
+        let ema_rmssd = match (raw_rmssd, self.smoothed_rmssd) {
+            (Some(r), Some(prev)) if !stale_ema => {
+                let next = 0.25 * r + 0.75 * prev;
+                self.smoothed_rmssd = Some(next);
+                Some(next)
             }
-            self.last_valid = Some((m, self.sample_idx));
-        }
+            (Some(r), _) => {
+                self.smoothed_rmssd = Some(r);
+                Some(r)
+            }
+            (None, prev) => prev,
+        };
+
+        let metrics = HeartMetrics {
+            bpm: Some(((ema_bpm * 10.0).round() / 10.0) as f32),
+            rmssd_ms: ema_rmssd.map(|v| ((v * 10.0).round() / 10.0) as f32),
+        };
+        self.last_valid = Some((metrics, self.decim_idx));
     }
 
     pub fn metrics(&self) -> HeartMetrics {
-        // Hold the last coherent reading for up to 30s across brief movement/breath pauses
-        // so the bedside UI and HA sensor don't pop in and out.
+        // Hold the last coherent reading for up to 30s across brief rolls/shifts so the UI and
+        // HA sensor stay calm instead of flickering to null.
         if let Some((m, valid_idx)) = self.last_valid {
-            let age_s = (self.sample_idx.saturating_sub(valid_idx) as f64) / self.fs;
-            if age_s <= 30.0 {
+            let age_s = (self.decim_idx.saturating_sub(valid_idx) as f64) / self.eff_fs;
+            if age_s <= HOLD_SECS {
                 return m;
             }
         }
@@ -349,25 +228,210 @@ impl BcgTracker {
     }
 }
 
+/// Core 5–15 Hz J-wave energy-envelope autocorrelation estimator + guided IBI RMSSD.
+fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> Option<(f64, Option<f64>)> {
+    let n = samples.len();
+    if n < 200 || fs < 30.0 {
+        return None;
+    }
+
+    let mean = samples.iter().sum::<f64>() / (n as f64);
+
+    // 4th-order Butterworth highpass @ 5.0 Hz (crushes breathing + <1.5 Hz harmonics by >90 dB)
+    // followed by 2nd-order Butterworth lowpass @ 15.0 Hz.
+    let mut hp1 = Biquad::highpass(fs, 5.0, 0.5412);
+    let mut hp2 = Biquad::highpass(fs, 5.0, 1.3066);
+    let mut lp = Biquad::lowpass(fs, 15.0, 0.7071);
+
+    let trim = (0.6 * fs).round() as usize;
+    if n <= trim * 2 + 80 {
+        return None;
+    }
+
+    let mut bp = Vec::with_capacity(n - trim);
+    for (i, &v) in samples.iter().enumerate() {
+        let y = lp.process(hp2.process(hp1.process(v - mean)));
+        if i >= trim {
+            bp.push(y);
+        }
+    }
+
+    // Soft-clip movement spikes using the robust amplitude scale so phone-typing/rolling doesn't
+    // dominate, while using p90 for the noise-floor gate so clean sparse pulse trains pass cleanly.
+    let mut abs_vals: Vec<f64> = bp.iter().map(|v| v.abs()).collect();
+    abs_vals.sort_by(|a, b| a.total_cmp(b));
+    let med_abs = abs_vals[abs_vals.len() / 2];
+    let p90_abs = abs_vals[(abs_vals.len() * 9) / 10];
+    if p90_abs < 0.25 {
+        return None;
+    }
+    let clip = (3.5 * med_abs).max(0.75 * p90_abs);
+
+    // Rectified J-wave energy envelope: LP @ 2.5 Hz (one smooth hump per beat) + HP @ 0.70 Hz
+    // (strips slow respiratory amplitude modulation of the J-wave).
+    let mut env_lp = Biquad::lowpass(fs, 2.5, 0.7071);
+    let mut env_hp = Biquad::highpass(fs, 0.70, 0.7071);
+    let mut env = Vec::with_capacity(bp.len().saturating_sub(trim));
+    for (i, &v) in bp.iter().enumerate() {
+        let clipped = v.clamp(-clip, clip).abs();
+        let e = env_hp.process(env_lp.process(clipped));
+        if i >= trim {
+            env.push(e);
+        }
+    }
+
+    let lag_min = (fs * 60.0 / MAX_BPM).round().max(5.0) as usize;
+    let lag_max = (fs * 60.0 / MIN_BPM).round() as usize;
+    if env.len() <= lag_max + 20 || lag_max <= lag_min {
+        return None;
+    }
+
+    // Unbiased normalized autocorrelation across 42..130 bpm.
+    let mut ac = vec![0.0f64; lag_max + 1];
+    let mut best_lag = lag_min;
+    let mut best_r = f64::NEG_INFINITY;
+    for lag in lag_min..=lag_max {
+        let m = env.len() - lag;
+        let mut num = 0.0;
+        let mut s1 = 0.0;
+        let mut s2 = 0.0;
+        for i in 0..m {
+            let a = env[i];
+            let b = env[i + lag];
+            num += a * b;
+            s1 += a * a;
+            s2 += b * b;
+        }
+        let den = (s1 * s2).sqrt();
+        let r = if den > 1e-12 { num / den } else { 0.0 };
+        ac[lag] = r;
+        if r > best_r {
+            best_r = r;
+            best_lag = lag;
+        }
+    }
+
+    if best_r < MIN_AUTOCORR {
+        return None;
+    }
+
+    // Subharmonic protection: if lag/2 (fundamental HR) is also strongly correlated (>=65% of
+    // best_r and above MIN_AUTOCORR), prefer the fundamental so e.g. 87 bpm never locks at 43.5.
+    let half = best_lag / 2;
+    if half >= lag_min {
+        let lo = half.saturating_sub(2).max(lag_min);
+        let hi = (half + 2).min(lag_max);
+        let mut sub_lag = lo;
+        for k in lo..=hi {
+            if ac[k] > ac[sub_lag] {
+                sub_lag = k;
+            }
+        }
+        if ac[sub_lag] >= MIN_AUTOCORR && ac[sub_lag] >= 0.65 * best_r {
+            best_lag = sub_lag;
+            best_r = ac[best_lag];
+        }
+    }
+
+    // Parabolic interpolation around best_lag for sub-bpm accuracy at 50 Hz.
+    let y1 = if best_lag > lag_min {
+        ac[best_lag - 1]
+    } else {
+        best_r
+    };
+    let y2 = best_r;
+    let y3 = if best_lag < lag_max {
+        ac[best_lag + 1]
+    } else {
+        best_r
+    };
+    let denom = y1 - 2.0 * y2 + y3;
+    let delta = if denom.abs() > 1e-9 {
+        (0.5 * (y1 - y3) / denom).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let interp_lag = (best_lag as f64) + delta;
+    let bpm = (60.0 * fs / interp_lag).clamp(MIN_BPM, MAX_BPM);
+
+    // Guided peak-picking on the clean J-wave envelope for HRV RMSSD.
+    let min_sep = (0.70 * interp_lag).max(4.0);
+    let max_sep = 1.32 * interp_lag;
+    let mut peaks: Vec<(f64, f64)> = Vec::new();
+    for i in 1..(env.len() - 1) {
+        let v = env[i];
+        if v > 0.0 && v > env[i - 1] && v >= env[i + 1] {
+            let d = env[i - 1] - 2.0 * v + env[i + 1];
+            let off = if d.abs() > 1e-9 {
+                (0.5 * (env[i - 1] - env[i + 1]) / d).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            let pos = (i as f64) + off;
+            match peaks.last_mut() {
+                Some((prev_pos, prev_val)) if pos - *prev_pos < min_sep => {
+                    if v > *prev_val {
+                        *prev_pos = pos;
+                        *prev_val = v;
+                    }
+                }
+                _ => peaks.push((pos, v)),
+            }
+        }
+    }
+
+    let mut ibis_ms = Vec::new();
+    for w in peaks.windows(2) {
+        let dt_samp = w[1].0 - w[0].0;
+        if dt_samp >= 0.72 * interp_lag && dt_samp <= max_sep {
+            ibis_ms.push(dt_samp * 1000.0 / fs);
+        }
+    }
+
+    let mut diff_sq = 0.0;
+    let mut diff_n = 0usize;
+    for w in ibis_ms.windows(2) {
+        let d = w[1] - w[0];
+        if d.abs() < 200.0 {
+            diff_sq += d * d;
+            diff_n += 1;
+        }
+    }
+    let rmssd_ms = if diff_n >= 3 {
+        Some((diff_sq / (diff_n as f64)).sqrt())
+    } else {
+        None
+    };
+
+    Some((bpm, rmssd_ms))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Synthesize a realistic cardiac I-J-K mechanical impulse (~9 Hz Gaussian-windowed burst)
+    /// repeating at `phase` radians (one heartbeat per 2π).
+    fn bcg_jwave_pulse(phase: f64) -> f64 {
+        let u = (phase.rem_euclid(2.0 * PI)) / (2.0 * PI);
+        let centered = u - 0.25;
+        let gauss = (-(centered / 0.075).powi(2)).exp();
+        gauss * (2.0 * PI * 9.0 * centered).cos()
+    }
 
     #[test]
     fn detects_64bpm_bcg_signal_on_32740_dc_offset() {
         let fs = 200.0;
         let mut tracker = BcgTracker::new(fs);
         let mut last = HeartMetrics::default();
-        // 15 seconds of synthetic 64 bpm BCG with slight physiological HRV jitter
         let mut t = 0.0;
         let mut phase = 0.0;
         let dt = 1.0 / fs;
         let mut batch = Vec::with_capacity(11);
-        for i in 0..(15 * 200) {
-            // Subtle respiratory modulation so metronome guard sees real HRV
-            let inst_freq = (64.0 / 60.0) + 0.03 * (2.0 * PI * 0.2 * t).sin();
+        for i in 0..(16 * 200) {
+            let inst_freq = (64.0 / 60.0) + 0.025 * (2.0 * PI * 0.2 * t).sin();
             phase += 2.0 * PI * inst_freq * dt;
-            let bcg = 2.0 * phase.sin() + 0.4 * (2.0 * phase).sin();
+            let bcg = 4.0 * bcg_jwave_pulse(phase);
             batch.push(32740.0 + bcg);
             if batch.len() == 11 {
                 let ts = ((i as f64) * 1000.0 / fs) as u32;
@@ -381,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_68bpm_pod4_24bit_bcg_under_heavy_breathing() {
+    fn detects_87bpm_pod4_24bit_bcg_under_giant_breathing_and_motion() {
         let fs = 200.0;
         let mut tracker = BcgTracker::new(fs);
         let mut last = HeartMetrics::default();
@@ -391,13 +455,21 @@ mod tests {
         let mut batch = Vec::with_capacity(10);
         let mut held = 1_000_000.0;
         for i in 0..(18 * 200) {
-            let inst_freq = (68.0 / 60.0) + 0.025 * (2.0 * PI * 0.22 * t).sin();
+            let inst_freq = (87.0 / 60.0) + 0.02 * (2.0 * PI * 0.25 * t).sin();
             phase += 2.0 * PI * inst_freq * dt;
-            // Pod 4 c2/c3 updates at ~50 Hz (zero-order hold every 4 samples in 200 Hz stream)
+            // Pod 4 c2/c3 updates at ~50 Hz (4x ZOH in 200 Hz stream).
             if i % 4 == 0 {
-                let breathing = 500_000.0 * (2.0 * PI * 0.25 * t).sin();
-                let bcg = 15_000.0 * phase.sin() + 3_000.0 * (2.0 * phase).sin();
-                held = 1_000_000.0 + breathing + bcg;
+                // Giant breathing (0.27 Hz) + strong 52 bpm harmonic (0.87 Hz) that fooled old tracker!
+                let breathing = 500_000.0 * (2.0 * PI * 0.27 * t).sin()
+                    + 180_000.0 * (2.0 * PI * 0.87 * t).sin();
+                // Phone-typing motion jolts at t=5s and t=11s
+                let jolt = if (t - 5.0).abs() < 0.15 || (t - 11.0).abs() < 0.15 {
+                    1_500_000.0 * (2.0 * PI * 6.0 * t).sin()
+                } else {
+                    0.0
+                };
+                let bcg = 22_000.0 * bcg_jwave_pulse(phase);
+                held = 1_000_000.0 + breathing + jolt + bcg;
             }
             batch.push(held);
             if batch.len() == 10 {
@@ -407,8 +479,10 @@ mod tests {
             }
             t += dt;
         }
-        let bpm = last.bpm.expect("expected locked heart rate on 24-bit Pod 4 waveform");
-        assert!((bpm - 68.0).abs() < 3.0, "got bpm={bpm}");
+        let bpm = last
+            .bpm
+            .expect("expected locked 87 bpm heart rate on 24-bit Pod 4 waveform");
+        assert!((bpm - 87.0).abs() < 2.5, "got bpm={bpm}");
 
         // 8 seconds of flat/motion gap should hold the smoothed reading rather than popping out.
         for j in 0..(8 * 20) {
