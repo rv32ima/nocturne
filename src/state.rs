@@ -557,9 +557,23 @@ pub enum RawSensorEvent {
         left_on: bool,
         left_target_f: f32,
         left_temp_f: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        left_wire_f: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        left_supply_f: Option<f32>,
         right_on: bool,
         right_target_f: f32,
         right_temp_f: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        right_wire_f: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        right_supply_f: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        heatsink_c: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        top_fan_rpm: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bottom_fan_rpm: Option<u16>,
     },
     Feedback {
         ts: i64,

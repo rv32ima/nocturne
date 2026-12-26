@@ -215,9 +215,16 @@ async fn main() {
                                     left_on: g.left.is_on,
                                     left_target_f: g.left.target_temp_f,
                                     left_temp_f: g.left.current_temp_f,
+                                    left_wire_f: g.left.wire_target_f,
+                                    left_supply_f: g.left.supply_temp_c.map(|c| (c_to_f(c) * 10.0).round() / 10.0),
                                     right_on: g.right.is_on,
                                     right_target_f: g.right.target_temp_f,
                                     right_temp_f: g.right.current_temp_f,
+                                    right_wire_f: g.right.wire_target_f,
+                                    right_supply_f: g.right.supply_temp_c.map(|c| (c_to_f(c) * 10.0).round() / 10.0),
+                                    heatsink_c: g.hardware.heatsink_c.map(|c| (c * 10.0).round() / 10.0),
+                                    top_fan_rpm: g.hardware.top_fan_rpm,
+                                    bottom_fan_rpm: g.hardware.bottom_fan_rpm,
                                 });
                             }
                         }
@@ -230,19 +237,27 @@ async fn main() {
                                 g.right.return_temp_c = Some(right_c);
                                 g.right.current_temp_c = Some(right_c);
                                 g.right.current_temp_f = Some((c_to_f(right_c) * 10.0).round() / 10.0);
-                                if evt_state.raw_tx.receiver_count() > 0 {
-                                    let _ = evt_state.raw_tx.send(RawSensorEvent::Thermal {
-                                        ts: chrono::Utc::now().timestamp_millis(),
-                                        left_on: g.left.is_on,
-                                        left_target_f: g.left.target_temp_f,
-                                        left_temp_f: g.left.current_temp_f,
-                                        right_on: g.right.is_on,
-                                        right_target_f: g.right.target_temp_f,
-                                        right_temp_f: g.right.current_temp_f,
-                                    });
-                                }
                             }
                             evt_state.step_thermal_cascade(left_c, right_c).await;
+                            if evt_state.raw_tx.receiver_count() > 0 {
+                                let g = evt_state.inner.read().await;
+                                let _ = evt_state.raw_tx.send(RawSensorEvent::Thermal {
+                                    ts: chrono::Utc::now().timestamp_millis(),
+                                    left_on: g.left.is_on,
+                                    left_target_f: g.left.target_temp_f,
+                                    left_temp_f: g.left.current_temp_f,
+                                    left_wire_f: g.left.wire_target_f,
+                                    left_supply_f: g.left.supply_temp_c.map(|c| (c_to_f(c) * 10.0).round() / 10.0),
+                                    right_on: g.right.is_on,
+                                    right_target_f: g.right.target_temp_f,
+                                    right_temp_f: g.right.current_temp_f,
+                                    right_wire_f: g.right.wire_target_f,
+                                    right_supply_f: g.right.supply_temp_c.map(|c| (c_to_f(c) * 10.0).round() / 10.0),
+                                    heatsink_c: g.hardware.heatsink_c.map(|c| (c * 10.0).round() / 10.0),
+                                    top_fan_rpm: g.hardware.top_fan_rpm,
+                                    bottom_fan_rpm: g.hardware.bottom_fan_rpm,
+                                });
+                            }
                         }
                         HardwareEvent::WaterTankPresent(v) => {
                             let changed = {
