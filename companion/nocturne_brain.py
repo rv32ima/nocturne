@@ -43,7 +43,8 @@ if _COMPANION_DIR not in sys.path:
     sys.path.insert(0, _COMPANION_DIR)
 try:
     import fetch_google_health as ghealth
-except Exception:
+except Exception as _ghealth_err:
+    print(f"[brain] WARNING: failed to import fetch_google_health: {_ghealth_err}", flush=True)
     ghealth = None  # type: ignore[assignment]
 
 STOP = False

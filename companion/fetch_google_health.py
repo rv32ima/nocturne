@@ -45,7 +45,14 @@ SCOPES = [
     "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly",
 ]
 
-DEFAULT_TOKEN_PATH = Path.home() / ".config" / "nocturne" / "google_health_token.json"
+def _default_token_path() -> Path:
+    try:
+        return Path.home() / ".config" / "nocturne" / "google_health_token.json"
+    except Exception:
+        return Path("/var/lib/nocturne-brain/google_health_token.json")
+
+
+DEFAULT_TOKEN_PATH = _default_token_path()
 
 STAGE_MAP = {
     "AWAKE": "awake",
