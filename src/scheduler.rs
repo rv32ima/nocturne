@@ -90,6 +90,11 @@ pub fn spawn(state: AppState) {
                 }
             }
 
+            // Pause scheduled priming & thermal transitions while a thermal benchmark owns the loop.
+            if state.is_benchmark_active().await {
+                continue;
+            }
+
             // 1. Daily priming
             if snap.config.prime.enabled && snap.config.prime.time == hhmm {
                 let key = format!("prime:{minute_stamp}");

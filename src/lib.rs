@@ -3,6 +3,7 @@
 //! SPDX-License-Identifier: GPL-3.0-only
 
 pub mod autopilot;
+pub mod benchmark;
 pub mod biometrics;
 pub mod config;
 pub mod hardware;

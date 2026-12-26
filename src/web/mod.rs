@@ -49,6 +49,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/prime/config", put(update_prime_config))
         .route("/api/led", post(update_led))
         .route("/api/calibrate-presence", post(calibrate_presence))
+        .route("/api/benchmark/start", post(start_benchmark))
+        .route("/api/benchmark/stop", post(stop_benchmark))
         .route("/api/mock/tap", post(mock_tap))
         .route("/api/mock/presence", post(mock_presence))
         .with_state(state)
@@ -503,6 +505,28 @@ async fn update_led(State(state): State<AppState>, Json(req): Json<LedReq>) -> i
 async fn calibrate_presence(State(state): State<AppState>) -> impl IntoResponse {
     let _ = state.cal_tx.send(()).await;
     StatusCode::ACCEPTED
+}
+
+#[derive(Deserialize, Default)]
+struct BenchmarkStartReq {
+    heat_secs: Option<u64>,
+    cool_secs: Option<u64>,
+}
+
+async fn start_benchmark(
+    State(state): State<AppState>,
+    body: Option<Json<BenchmarkStartReq>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match state.start_benchmark(req.heat_secs, req.cool_secs).await {
+        Ok(()) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(msg) => (StatusCode::CONFLICT, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn stop_benchmark(State(state): State<AppState>) -> impl IntoResponse {
+    let stopped = state.stop_benchmark().await;
+    Json(serde_json::json!({ "stopped": stopped }))
 }
 
 #[derive(Deserialize)]

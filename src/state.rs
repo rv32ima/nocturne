@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, RwLock};
 
 use crate::autopilot::{AdaptiveCheckpoint, AdaptiveDecision};
+use crate::benchmark::{
+    BenchmarkAccumulator, BenchmarkResult, BenchmarkStatus, COOL_TARGET_F, DEFAULT_COOL_SECS,
+    DEFAULT_HEAT_SECS, HEAT_TARGET_F, MAX_SAFE_HEATSINK_C,
+};
 use crate::biometrics::presence::PresenceBaseline;
 use crate::config::{
     c_to_f, AdaptiveConfig, AlarmPattern, Config, LedMode, ScheduleMode, Side, TapAction,
@@ -38,6 +42,8 @@ pub struct PersistedState {
     pub left_adaptive: Option<AdaptiveCheckpoint>,
     #[serde(default)]
     pub right_adaptive: Option<AdaptiveCheckpoint>,
+    #[serde(default)]
+    pub benchmarks: Vec<BenchmarkResult>,
 }
 
 impl PersistedState {
@@ -293,6 +299,7 @@ pub struct StateSnapshot {
     pub left: SideRuntime,
     pub right: SideRuntime,
     pub hardware: HardwareTelemetry,
+    pub benchmark: BenchmarkStatus,
     pub logs: Vec<McuLogEntry>,
 }
 
@@ -475,6 +482,10 @@ pub struct AppInner {
     pub left_cascade: ThermalCascade,
     pub right_cascade: ThermalCascade,
     pub hardware: HardwareTelemetry,
+    pub benchmark: Option<BenchmarkAccumulator>,
+    pub benchmark_gen: u64,
+    pub benchmark_prev_targets: Option<(f32, f32)>,
+    pub benchmark_history: Vec<BenchmarkResult>,
     pub logs: VecDeque<McuLogEntry>,
 }
 
@@ -494,6 +505,7 @@ impl AppInner {
             }),
             left_adaptive: self.left_adaptive_cp.clone(),
             right_adaptive: self.right_adaptive_cp.clone(),
+            benchmarks: self.benchmark_history.clone(),
         }
     }
 }
@@ -660,6 +672,10 @@ impl AppState {
             left_cascade: ThermalCascade::default(),
             right_cascade: ThermalCascade::default(),
             hardware,
+            benchmark: None,
+            benchmark_gen: 0,
+            benchmark_prev_targets: None,
+            benchmark_history: persisted.benchmarks,
             logs: VecDeque::with_capacity(64),
         };
         Self {
@@ -677,6 +693,33 @@ impl AppState {
     }
 
     pub fn snapshot_from_guard(g: &AppInner) -> StateSnapshot {
+        let benchmark = if let Some(b) = &g.benchmark {
+            BenchmarkStatus {
+                active: true,
+                phase: Some(b.phase.to_string()),
+                elapsed_secs: b.elapsed_secs,
+                total_secs: b.heat_secs + b.cool_secs,
+                phase_elapsed_secs: b.phase_elapsed_secs,
+                phase_total_secs: if b.phase == "cooling" {
+                    b.cool_secs
+                } else {
+                    b.heat_secs
+                },
+                live_samples: b.samples.clone(),
+                history: g.benchmark_history.clone(),
+            }
+        } else {
+            BenchmarkStatus {
+                active: false,
+                phase: None,
+                elapsed_secs: 0,
+                total_secs: 0,
+                phase_elapsed_secs: 0,
+                phase_total_secs: 0,
+                live_samples: Vec::new(),
+                history: g.benchmark_history.clone(),
+            }
+        };
         StateSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             mock_mode: g.mock_mode,
@@ -686,6 +729,7 @@ impl AppState {
             left: g.left.clone(),
             right: g.right.clone(),
             hardware: g.hardware.clone(),
+            benchmark,
             logs: g.logs.iter().cloned().collect(),
         }
     }
@@ -766,6 +810,9 @@ impl AppState {
         let updates = {
             let mut guard = self.inner.write().await;
             let g = &mut *guard;
+            if g.benchmark.is_some() {
+                return;
+            }
             let dew_point_f = g
                 .hardware
                 .condensation
@@ -1358,6 +1405,225 @@ impl AppState {
             rt.external_autopilot.take().is_some()
         };
         if changed {
+            self.broadcast().await;
+        }
+    }
+
+    pub async fn is_benchmark_active(&self) -> bool {
+        self.inner.read().await.benchmark.is_some()
+    }
+
+    pub async fn start_benchmark(
+        &self,
+        heat_secs: Option<u64>,
+        cool_secs: Option<u64>,
+    ) -> Result<(), String> {
+        let heat = heat_secs.unwrap_or(DEFAULT_HEAT_SECS).clamp(60, 1200);
+        let cool = cool_secs.unwrap_or(DEFAULT_COOL_SECS).clamp(120, 1800);
+        let gen = {
+            let mut guard = self.inner.write().await;
+            let g = &mut *guard;
+            if g.benchmark.is_some() {
+                return Err("Thermal benchmark is already running".into());
+            }
+            if g.hardware.priming {
+                return Err("Cannot run thermal benchmark while priming".into());
+            }
+            if g.hardware.water_tank_present == Some(false) {
+                return Err("Water tank low or missing — refill before running benchmark".into());
+            }
+            if g.left.present || g.right.present {
+                return Err("Bed must be empty to run thermal benchmark".into());
+            }
+            g.benchmark_gen = g.benchmark_gen.wrapping_add(1);
+            g.benchmark_prev_targets = Some((g.left.target_temp_f, g.right.target_temp_f));
+            let mut acc = BenchmarkAccumulator::new(Utc::now(), heat, cool);
+            acc.record_sample(
+                0,
+                "heating",
+                g.left.current_temp_f,
+                g.right.current_temp_f,
+                g.hardware.heatsink_c,
+                g.hardware.top_fan_rpm,
+                g.hardware.ambient.as_ref().map(|a| a.temp_f),
+            );
+            g.benchmark = Some(acc);
+            g.left.is_on = true;
+            g.left.target_temp_f = HEAT_TARGET_F;
+            g.left.wire_target_f = Some(HEAT_TARGET_F);
+            g.right.is_on = true;
+            g.right.target_temp_f = HEAT_TARGET_F;
+            g.right.wire_target_f = Some(HEAT_TARGET_F);
+            g.left_cascade.reset();
+            g.right_cascade.reset();
+            g.benchmark_gen
+        };
+
+        tracing::info!(
+            heat_secs = heat,
+            cool_secs = cool,
+            "Starting thermal benchmark (heating phase)"
+        );
+        for side in [Side::Left, Side::Right] {
+            let _ = self
+                .hw_tx
+                .send(HardwareCmd::SetTargetTemp {
+                    side,
+                    enabled: true,
+                    temp_f: HEAT_TARGET_F,
+                })
+                .await;
+        }
+        self.broadcast().await;
+
+        let st = self.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let mut in_cooling = false;
+            let mut last_sample_s: u64 = 0;
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            tick.tick().await;
+
+            loop {
+                tick.tick().await;
+                let elapsed = started.elapsed().as_secs();
+                let mut switch_to_cool = false;
+                let mut finish_reason: Option<&'static str> = None;
+
+                {
+                    let mut guard = st.inner.write().await;
+                    let g = &mut *guard;
+                    if g.benchmark_gen != gen || g.benchmark.is_none() {
+                        return;
+                    }
+                    let l_f = g.left.current_temp_f;
+                    let r_f = g.right.current_temp_f;
+                    let hs_c = g.hardware.heatsink_c;
+                    let fan_rpm = g.hardware.top_fan_rpm;
+                    let amb_f = g.hardware.ambient.as_ref().map(|a| a.temp_f);
+                    let occupied = g.left.present || g.right.present;
+
+                    if occupied {
+                        finish_reason = Some("aborted_occupied");
+                    } else if hs_c.map(|h| h > MAX_SAFE_HEATSINK_C).unwrap_or(false) {
+                        finish_reason = Some("aborted_heatsink");
+                    } else if !in_cooling && elapsed >= heat {
+                        in_cooling = true;
+                        switch_to_cool = true;
+                        g.left.target_temp_f = COOL_TARGET_F;
+                        g.left.wire_target_f = Some(COOL_TARGET_F);
+                        g.right.target_temp_f = COOL_TARGET_F;
+                        g.right.wire_target_f = Some(COOL_TARGET_F);
+                    } else if elapsed >= heat + cool {
+                        finish_reason = Some("completed");
+                    }
+
+                    let phase = if in_cooling { "cooling" } else { "heating" };
+                    if let Some(acc) = &mut g.benchmark {
+                        acc.phase = phase;
+                        acc.elapsed_secs = elapsed;
+                        acc.phase_elapsed_secs = if in_cooling {
+                            elapsed.saturating_sub(heat)
+                        } else {
+                            elapsed
+                        };
+                        if switch_to_cool
+                            || finish_reason.is_some()
+                            || elapsed >= last_sample_s + 15
+                        {
+                            last_sample_s = elapsed;
+                            acc.record_sample(elapsed, phase, l_f, r_f, hs_c, fan_rpm, amb_f);
+                        }
+                    }
+                }
+
+                if let Some(reason) = finish_reason {
+                    st.finish_benchmark(gen, reason).await;
+                    return;
+                }
+
+                if switch_to_cool {
+                    tracing::info!("Thermal benchmark switching to dual max-cooling phase (55°F)");
+                    for side in [Side::Left, Side::Right] {
+                        let _ = st
+                            .hw_tx
+                            .send(HardwareCmd::SetTargetTemp {
+                                side,
+                                enabled: true,
+                                temp_f: COOL_TARGET_F,
+                            })
+                            .await;
+                    }
+                }
+                st.broadcast().await;
+            }
+        });
+
+        Ok(())
+    }
+
+    pub async fn stop_benchmark(&self) -> bool {
+        let gen = {
+            let g = self.inner.read().await;
+            if g.benchmark.is_none() {
+                return false;
+            }
+            g.benchmark_gen
+        };
+        self.finish_benchmark(gen, "stopped").await;
+        true
+    }
+
+    async fn finish_benchmark(&self, expected_gen: u64, status: &str) {
+        let restore = {
+            let mut guard = self.inner.write().await;
+            let g = &mut *guard;
+            if g.benchmark_gen != expected_gen {
+                return;
+            }
+            let Some(acc) = g.benchmark.take() else {
+                return;
+            };
+            g.benchmark_gen = g.benchmark_gen.wrapping_add(1);
+            let elapsed = acc.elapsed_secs;
+            let result = acc.finalize(Utc::now(), status);
+            if status != "stopped" || elapsed >= 60 {
+                g.benchmark_history.insert(0, result);
+                g.benchmark_history.truncate(10);
+            }
+            let (prev_l, prev_r) = g.benchmark_prev_targets.take().unwrap_or((70.0, 70.0));
+            g.left.is_on = false;
+            g.left.target_temp_f = prev_l;
+            g.left.wire_target_f = None;
+            g.left_cascade.reset();
+            g.right.is_on = false;
+            g.right.target_temp_f = prev_r;
+            g.right.wire_target_f = None;
+            g.right_cascade.reset();
+            let ps = g.to_persisted();
+            let path = g.config.state_path.clone();
+            Some((prev_l, prev_r, ps, path))
+        };
+
+        if let Some((prev_l, prev_r, ps, path)) = restore {
+            tracing::info!(status, "Thermal benchmark finished; restoring both sides off");
+            ps.save_atomic(&path);
+            let _ = self
+                .hw_tx
+                .send(HardwareCmd::SetTargetTemp {
+                    side: Side::Left,
+                    enabled: false,
+                    temp_f: prev_l,
+                })
+                .await;
+            let _ = self
+                .hw_tx
+                .send(HardwareCmd::SetTargetTemp {
+                    side: Side::Right,
+                    enabled: false,
+                    temp_f: prev_r,
+                })
+                .await;
             self.broadcast().await;
         }
     }

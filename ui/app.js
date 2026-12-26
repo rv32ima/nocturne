@@ -1429,6 +1429,97 @@ function renderHardwareView() {
     : hw.water_tank_present === false
       ? "Tank low · next sample ≤30m"
       : "Waiting for 30m MCU sample…";
+  const bm = state.benchmark || { active: false, history: [], live_samples: [] };
+  const fmtMMSS = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  const renderBenchSvg = (samples) => {
+    if (!samples || samples.length < 2) return "";
+    const W = 320, H = 76, pad = 6;
+    const maxT = Math.max(60, samples[samples.length - 1].t_s || 1);
+    const vals = [];
+    samples.forEach((p) => { if (p.l_f != null) vals.push(p.l_f); if (p.r_f != null) vals.push(p.r_f); });
+    if (!vals.length) return "";
+    const minY = Math.min(55, ...vals) - 2, maxY = Math.max(110, ...vals) + 2;
+    const xOf = (t) => pad + (t / maxT) * (W - 2 * pad);
+    const yOf = (v) => H - pad - ((v - minY) / Math.max(1, maxY - minY)) * (H - 2 * pad);
+    const poly = (key) => samples
+      .filter((p) => p[key] != null)
+      .map((p) => `${xOf(p.t_s).toFixed(1)},${yOf(p[key]).toFixed(1)}`)
+      .join(" ");
+    const coolPt = samples.find((p) => p.phase === "cooling");
+    const splitX = coolPt ? xOf(coolPt.t_s).toFixed(1) : null;
+    return `
+      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:76px;display:block;margin:8px 0 4px;background:rgba(255,255,255,0.02);border-radius:8px;">
+        ${splitX ? `<line x1="${splitX}" y1="4" x2="${splitX}" y2="${H - 4}" stroke="rgba(255,255,255,0.16)" stroke-dasharray="3 3"/>` : ""}
+        <polyline fill="none" stroke="#6eb5ff" stroke-width="1.8" points="${poly("l_f")}"/>
+        <polyline fill="none" stroke="#f2a65a" stroke-width="1.8" points="${poly("r_f")}"/>
+      </svg>`;
+  };
+  const gradeColor = (g) => g === "healthy" ? "#5cd6a0" : g === "fair" ? "#f2a65a" : g === "degraded" ? "#e87a64" : "var(--ink-dim)";
+  const lastBm = bm.history && bm.history.length ? bm.history[0] : null;
+  const bmPanel = document.getElementById("panel-benchmark");
+  if (bmPanel) {
+    if (bm.active) {
+      const pct = bm.total_secs > 0 ? Math.min(100, (bm.elapsed_secs / bm.total_secs) * 100) : 0;
+      const phaseLbl = bm.phase === "cooling" ? "Cooling (55°F)" : "Heating (110°F)";
+      bmPanel.innerHTML = `
+        <div class="panel-title"><span>Thermal Benchmark</span><span class="panel-title-meta" style="color:#f2a65a;">${phaseLbl}</span></div>
+        <div class="metric-box">
+          <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--ink-dim);margin-bottom:6px;">
+            <span>Phase ${fmtMMSS(bm.phase_elapsed_secs)} / ${fmtMMSS(bm.phase_total_secs)}</span>
+            <span>Total ${fmtMMSS(bm.elapsed_secs)} / ${fmtMMSS(bm.total_secs)}</span>
+          </div>
+          <div class="capwater-bar"><div class="capwater-marker" style="left:0;width:${pct.toFixed(1)}%;background:#6eb5ff;border-radius:4px;"></div></div>
+          ${renderBenchSvg(bm.live_samples)}
+          <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--ink-dim);margin-top:4px;">
+            <span>L ${state.left.current_temp_f != null ? fmtTemp(state.left.current_temp_f) : "—"} · R ${state.right.current_temp_f != null ? fmtTemp(state.right.current_temp_f) : "—"}</span>
+            <span>Heatsink ${hw.heatsink_c != null ? `${hw.heatsink_c.toFixed(1)}°C` : "—"}</span>
+          </div>
+        </div>
+        <button class="btn btn-quiet" id="btn-bench-stop" style="color:#e87a64;">Stop benchmark</button>
+      `;
+      document.getElementById("btn-bench-stop").onclick = () =>
+        api("/api/benchmark/stop", "POST").then(() => toast("Thermal benchmark stopped"));
+    } else {
+      const histHtml = lastBm ? `
+        <div class="metric-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+            <span style="color:var(--ink-dim);">Last run · ${new Date(lastBm.started_at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</span>
+            <span style="color:${gradeColor(lastBm.grade)};font-weight:600;text-transform:uppercase;font-size:11px;">${lastBm.grade}</span>
+          </div>
+          ${renderBenchSvg(lastBm.samples)}
+          <div class="metrics-grid" style="margin-top:6px;">
+            <div><div class="metric-label">Peak / Min L</div><div style="font-size:13px;">${lastBm.peak_left_f != null ? fmtTemp(lastBm.peak_left_f) : "—"} / ${lastBm.min_left_f != null ? fmtTemp(lastBm.min_left_f) : "—"}</div></div>
+            <div><div class="metric-label">Peak / Min R</div><div style="font-size:13px;">${lastBm.peak_right_f != null ? fmtTemp(lastBm.peak_right_f) : "—"} / ${lastBm.min_right_f != null ? fmtTemp(lastBm.min_right_f) : "—"}</div></div>
+            <div><div class="metric-label">Cool vs Room</div><div style="font-size:13px;">${lastBm.delta_below_ambient_left_f != null ? `-${lastBm.delta_below_ambient_left_f}° / -${lastBm.delta_below_ambient_right_f}°` : "—"}</div></div>
+            <div><div class="metric-label">Peak Heatsink</div><div style="font-size:13px;">${lastBm.peak_heatsink_c != null ? `${lastBm.peak_heatsink_c.toFixed(1)}°C` : "—"}${lastBm.peak_top_fan_rpm ? ` · ${lastBm.peak_top_fan_rpm} rpm` : ""}</div></div>
+            <div><div class="metric-label">Cool Rate</div><div style="font-size:13px;">${lastBm.cool_rate_left_f_per_min != null ? `${lastBm.cool_rate_left_f_per_min} / ${lastBm.cool_rate_right_f_per_min} °/m` : "—"}</div></div>
+            <div><div class="metric-label">L/R Gap</div><div style="font-size:13px;">${lastBm.asymmetry_f != null ? `${lastBm.asymmetry_f.toFixed(1)}°F` : "—"}</div></div>
+          </div>
+          ${(lastBm.notes || []).length ? `<div style="font-size:11.5px;color:var(--ink-dim);margin-top:6px;line-height:1.4;">${lastBm.notes.join(" · ")}</div>` : ""}
+        </div>` : `<div style="font-size:12.5px;color:var(--ink-dim);line-height:1.5;">6m dual heat (110°F) then 12m dual max cool (55°F) to measure cooling rate, heatsink dissipation, and L/R balance. Bed must be empty.</div>`;
+      bmPanel.innerHTML = `
+        <div class="panel-title"><span>Thermal Benchmark</span><span class="panel-title-meta">${bm.history.length ? `${bm.history.length} saved` : "Ready"}</span></div>
+        ${histHtml}
+        <button class="btn btn-primary" id="btn-bench-start" ${(state.left.present || state.right.present || hw.priming) ? "disabled" : ""}>
+          ${(state.left.present || state.right.present) ? "Bed must be empty" : "Run thermal test (18m)"}
+        </button>
+      `;
+      document.getElementById("btn-bench-start").onclick = async () => {
+        try {
+          const r = await fetch("/api/benchmark/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok) {
+            toast(j.error || "Could not start benchmark");
+          } else {
+            toast("Thermal benchmark started (6m heat → 12m cool)");
+          }
+        } catch (e) {
+          toast("Benchmark request failed");
+        }
+      };
+    }
+  }
+
   document.getElementById("panel-water").innerHTML = `
     <div class="panel-title"><span>Water & Priming</span><span class="panel-title-meta">${hw.priming ? "Priming…" : hw.water_tank_present === false ? "Low / removed" : "Ready"}</span></div>
     <div class="metric-box">
