@@ -5,6 +5,7 @@
 pub mod cpu;
 pub mod devices;
 pub mod i2c;
+pub mod onewire;
 pub mod periph;
 
 use std::sync::{Arc, Mutex};
@@ -43,18 +44,19 @@ impl FrozenEmulator {
         }
     }
 
-    /// Inject a framed host command into USART1 & USART2 (whichever the firmware uses).
+    /// Inject a framed host command into USART1 (Pod 4 host control UART).
     pub fn send_host_frame(&mut self, frame: &[u8]) {
         self.bus.usart1.push_rx(frame);
-        self.bus.usart2.push_rx(frame);
     }
 
-    /// Run `steps` CPU instructions, decoding any emitted Frozen protocol packets.
-    pub fn run_steps(&mut self, steps: u64) -> Result<(), StepError> {
+    /// Run `steps` CPU instructions, decoding any emitted Frozen protocol packets and returning raw USART1 TX bytes.
+    pub fn run_steps_raw(&mut self, steps: u64) -> Result<Vec<u8>, StepError> {
+        let mut raw_tx = Vec::new();
         for _ in 0..steps {
             self.cpu.step(&mut self.bus)?;
             if !self.bus.usart1.tx_out.is_empty() {
                 let bytes = self.bus.usart1.take_tx();
+                raw_tx.extend_from_slice(&bytes);
                 self.usart1_dec.push(&bytes);
                 while let Some(payload) = self.usart1_dec.next_payload() {
                     if let Some(pkt) = frozen::parse_packet(&payload) {
@@ -72,7 +74,12 @@ impl FrozenEmulator {
                 }
             }
         }
-        Ok(())
+        Ok(raw_tx)
+    }
+
+    /// Run `steps` CPU instructions, decoding any emitted Frozen protocol packets.
+    pub fn run_steps(&mut self, steps: u64) -> Result<(), StepError> {
+        self.run_steps_raw(steps).map(|_| ())
     }
 
     pub fn drain_packets(&mut self) -> Vec<(&'static str, FrozenPacket)> {

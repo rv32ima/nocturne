@@ -181,3 +181,263 @@ impl StmI2c {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BbState {
+    Idle,
+    Addr,
+    WriteData,
+    ReadData,
+}
+
+/// Electrical-level open-drain bit-banged I2C bus monitor sharing [`I2cDevice`] slaves.
+pub struct BitBangI2c {
+    pub bus_num: u8,
+    devices: BTreeMap<u8, Box<dyn I2cDevice>>,
+    prev_scl: bool,
+    prev_sda: bool,
+    state: BbState,
+    bit_idx: u8,
+    shift: u8,
+    active_addr: u8,
+    acked: bool,
+    tx_buf: Vec<u8>,
+    rx_buf: VecDeque<u8>,
+    cur_rx_byte: u8,
+    slave_sda_low: bool,
+    pub seen_addrs: BTreeSet<(u8, u8, bool)>,
+}
+
+impl BitBangI2c {
+    pub fn new(bus_num: u8) -> Self {
+        Self {
+            bus_num,
+            devices: BTreeMap::new(),
+            prev_scl: true,
+            prev_sda: true,
+            state: BbState::Idle,
+            bit_idx: 0,
+            shift: 0,
+            active_addr: 0,
+            acked: false,
+            tx_buf: Vec::new(),
+            rx_buf: VecDeque::new(),
+            cur_rx_byte: 0xFF,
+            slave_sda_low: false,
+            seen_addrs: BTreeSet::new(),
+        }
+    }
+
+    pub fn attach(&mut self, addr7: u8, device: Box<dyn I2cDevice>) {
+        self.devices.insert(addr7 & 0x7F, device);
+    }
+
+    /// Returns `false` if an attached slave device is currently pulling SDA LOW (ACK or 0-bit).
+    pub fn slave_sda_high(&self) -> bool {
+        !self.slave_sda_low
+    }
+
+    /// Update electrical `(master_scl_high, master_sda_high)` levels on GPIO changes.
+    pub fn on_pins(&mut self, scl_hi: bool, sda_hi: bool) {
+        let scl_rise = !self.prev_scl && scl_hi;
+        let scl_fall = self.prev_scl && !scl_hi;
+        let sda_fall = self.prev_sda && !sda_hi;
+        let sda_rise = !self.prev_sda && sda_hi;
+
+        // START / repeated START: SDA falls while SCL is HIGH
+        if scl_hi && self.prev_scl && sda_fall {
+            self.flush_pending_write();
+            self.state = BbState::Addr;
+            self.bit_idx = 0;
+            self.shift = 0;
+            self.acked = false;
+            self.slave_sda_low = false;
+        } else if scl_hi && self.prev_scl && sda_rise {
+            // STOP: SDA rises while SCL is HIGH
+            self.flush_pending_write();
+            self.state = BbState::Idle;
+            self.slave_sda_low = false;
+        } else if scl_rise {
+            match self.state {
+                BbState::Addr => {
+                    if self.bit_idx < 8 {
+                        self.shift = (self.shift << 1) | u8::from(sda_hi);
+                        self.bit_idx += 1;
+                    } else {
+                        // 9th clock sampled (ACK bit was already driven during preceding SCL-low)
+                        self.bit_idx = 0;
+                        if !self.acked {
+                            self.state = BbState::Idle;
+                        } else if (self.shift & 1) != 0 {
+                            // Read transaction
+                            let mut buf = [0u8; 16];
+                            if let Some(dev) = self.devices.get_mut(&self.active_addr) {
+                                dev.read(&mut buf);
+                            }
+                            self.rx_buf = buf.into_iter().collect();
+                            self.cur_rx_byte = self.rx_buf.pop_front().unwrap_or(0xFF);
+                            self.state = BbState::ReadData;
+                        } else {
+                            self.tx_buf.clear();
+                            self.state = BbState::WriteData;
+                        }
+                    }
+                }
+                BbState::WriteData => {
+                    if self.bit_idx < 8 {
+                        self.shift = (self.shift << 1) | u8::from(sda_hi);
+                        self.bit_idx += 1;
+                    } else {
+                        self.bit_idx = 0;
+                        self.shift = 0;
+                    }
+                }
+                BbState::ReadData => {
+                    if self.bit_idx < 8 {
+                        self.bit_idx += 1;
+                    } else {
+                        // Master ACK (sda_hi == false) continues read; NACK stops
+                        self.bit_idx = 0;
+                        if !sda_hi {
+                            self.cur_rx_byte = self.rx_buf.pop_front().unwrap_or(0xFF);
+                        } else {
+                            self.state = BbState::Idle;
+                        }
+                    }
+                }
+                BbState::Idle => {}
+            }
+        } else if scl_fall {
+            match self.state {
+                BbState::Addr => {
+                    if self.bit_idx == 8 {
+                        self.active_addr = self.shift >> 1;
+                        self.acked = self.devices.contains_key(&self.active_addr);
+                        self.seen_addrs
+                            .insert((self.bus_num, self.active_addr, self.acked));
+                        self.slave_sda_low = self.acked;
+                    } else {
+                        self.slave_sda_low = false;
+                    }
+                }
+                BbState::WriteData => {
+                    if self.bit_idx == 8 {
+                        self.tx_buf.push(self.shift);
+                        self.slave_sda_low = true;
+                    } else {
+                        self.slave_sda_low = false;
+                    }
+                }
+                BbState::ReadData => {
+                    if self.bit_idx < 8 {
+                        let bit = (self.cur_rx_byte >> (7 - self.bit_idx)) & 1;
+                        self.slave_sda_low = bit == 0;
+                    } else {
+                        // Release SDA for master's ACK/NACK bit
+                        self.slave_sda_low = false;
+                    }
+                }
+                BbState::Idle => self.slave_sda_low = false,
+            }
+        }
+
+        self.prev_scl = scl_hi;
+        self.prev_sda = sda_hi;
+    }
+
+    fn flush_pending_write(&mut self) {
+        if self.state == BbState::WriteData && !self.tx_buf.is_empty() {
+            let bytes = std::mem::take(&mut self.tx_buf);
+            if let Some(dev) = self.devices.get_mut(&self.active_addr) {
+                let _ = dev.write(&bytes);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use crate::emu::devices::{Fdc1004Device, ThermalPlant};
+
+    fn bb_start(bus: &mut BitBangI2c) {
+        bus.on_pins(true, true);
+        bus.on_pins(true, false);
+        bus.on_pins(false, false);
+    }
+
+    fn bb_stop(bus: &mut BitBangI2c) {
+        bus.on_pins(false, false);
+        bus.on_pins(true, false);
+        bus.on_pins(true, true);
+    }
+
+    fn bb_write_byte(bus: &mut BitBangI2c, byte: u8) -> bool {
+        for bit in (0..8).rev() {
+            let sda = ((byte >> bit) & 1) != 0;
+            bus.on_pins(false, sda);
+            bus.on_pins(true, sda);
+            bus.on_pins(false, sda);
+        }
+        // Release SDA for ACK bit and sample slave_sda_high on SCL high
+        bus.on_pins(false, true);
+        bus.on_pins(true, true);
+        let ack = !bus.slave_sda_high();
+        bus.on_pins(false, true);
+        ack
+    }
+
+    fn bb_read_byte(bus: &mut BitBangI2c, send_ack: bool) -> u8 {
+        let mut out = 0u8;
+        for _ in 0..8 {
+            bus.on_pins(false, true);
+            bus.on_pins(true, true);
+            out = (out << 1) | u8::from(bus.slave_sda_high());
+            bus.on_pins(false, true);
+        }
+        // Master ACK (SDA low) or NACK (SDA high)
+        bus.on_pins(false, !send_ack);
+        bus.on_pins(true, !send_ack);
+        bus.on_pins(false, true);
+        out
+    }
+
+    #[test]
+    fn bitbang_i2c_reads_fdc1004_device_id_and_self_clears_reset() {
+        let plant = Arc::new(Mutex::new(ThermalPlant::default()));
+        let mut bus = BitBangI2c::new(0);
+        bus.attach(0x50, Box::new(Fdc1004Device::new(plant)));
+
+        // Write reg 0xFF (device ID pointer), repeated START, read 2 bytes -> 0x1004
+        bb_start(&mut bus);
+        assert!(bb_write_byte(&mut bus, 0x50 << 1));
+        assert!(bb_write_byte(&mut bus, 0xFF));
+        bb_start(&mut bus);
+        assert!(bb_write_byte(&mut bus, (0x50 << 1) | 1));
+        let hi = bb_read_byte(&mut bus, true);
+        let lo = bb_read_byte(&mut bus, false);
+        bb_stop(&mut bus);
+        assert_eq!(u16::from_be_bytes([hi, lo]), 0x1004);
+
+        // Write FDC_CONF (0x0C) with RST=1 (0x8000) and verify RST self-clears on readback
+        bb_start(&mut bus);
+        assert!(bb_write_byte(&mut bus, 0x50 << 1));
+        assert!(bb_write_byte(&mut bus, 0x0C));
+        assert!(bb_write_byte(&mut bus, 0x80));
+        assert!(bb_write_byte(&mut bus, 0x00));
+        bb_stop(&mut bus);
+
+        bb_start(&mut bus);
+        assert!(bb_write_byte(&mut bus, 0x50 << 1));
+        assert!(bb_write_byte(&mut bus, 0x0C));
+        bb_start(&mut bus);
+        assert!(bb_write_byte(&mut bus, (0x50 << 1) | 1));
+        let rhi = bb_read_byte(&mut bus, true);
+        let rlo = bb_read_byte(&mut bus, false);
+        bb_stop(&mut bus);
+        let conf = u16::from_be_bytes([rhi, rlo]);
+        assert_eq!(conf & 0x8000, 0);
+        assert_eq!(conf & 0x000F, 0x000F);
+    }
+}

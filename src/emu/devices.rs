@@ -6,6 +6,7 @@
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Trait implemented by any virtual I2C slave device attached to an [`crate::emu::i2c::StmI2c`] bus.
@@ -230,23 +231,28 @@ impl I2cDevice for ShtSensor {
 /// Independent AD5121 / AD5258 I2C digital potentiometer (controls TEC/pump voltage rail trims).
 pub struct DigipotDevice {
     label: &'static str,
-    wiper: u8,
+    wiper: Arc<AtomicU8>,
     eeprom: u8,
     last_cmd: u8,
 }
 
 impl DigipotDevice {
     pub fn new(label: &'static str, initial_wiper: u8) -> Self {
+        Self::with_shared(label, Arc::new(AtomicU8::new(initial_wiper)))
+    }
+
+    pub fn with_shared(label: &'static str, wiper: Arc<AtomicU8>) -> Self {
+        let init = wiper.load(Ordering::Relaxed);
         Self {
             label,
-            wiper: initial_wiper,
-            eeprom: initial_wiper,
+            wiper,
+            eeprom: init,
             last_cmd: 0,
         }
     }
 
     pub fn wiper(&self) -> u8 {
-        self.wiper
+        self.wiper.load(Ordering::Relaxed)
     }
 }
 
@@ -262,7 +268,7 @@ impl I2cDevice for DigipotDevice {
             // AD5258: cmd 0x00 = RDAC, 0x20 = EEPROM
             if data.len() >= 2 {
                 match cmd & 0xF0 {
-                    0x00 | 0x10 => self.wiper = data[1],
+                    0x00 | 0x10 => self.wiper.store(data[1], Ordering::Relaxed),
                     0x20 | 0x70 => self.eeprom = data[1],
                     _ => {}
                 }
@@ -275,7 +281,7 @@ impl I2cDevice for DigipotDevice {
         let val = if (self.last_cmd & 0xF0) == 0x20 || (self.last_cmd & 0xF0) == 0x70 {
             self.eeprom
         } else {
-            self.wiper
+            self.wiper.load(Ordering::Relaxed)
         };
         for slot in buf.iter_mut() {
             *slot = val;
@@ -314,7 +320,8 @@ impl I2cDevice for Fdc1004Device {
             if data.len() >= 3 && (reg as usize) < self.regs.len() {
                 let mut val = u16::from_be_bytes([data[1], data[2]]);
                 if reg == 0x0C {
-                    // Mark triggered measurement channels immediately done (bits 3..0)
+                    // Bit 15 (RST) is self-clearing on real TI FDC1004 silicon; bits 3..0 are DONE_1..DONE_4.
+                    val &= !0x8000;
                     val |= 0x000F;
                 }
                 self.regs[reg as usize] = val;
@@ -356,6 +363,272 @@ pub fn crc8_sensirion(bytes: &[u8]) -> u8 {
         }
     }
     crc
+}
+
+/// Dallas/Maxim 1-Wire CRC-8 (`x^8 + x^5 + x^4 + 1`, reflected poly `0x8C`).
+pub fn crc8_maxim(bytes: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &b in bytes {
+        let mut cur = b;
+        for _ in 0..8 {
+            let mix = (crc ^ cur) & 1;
+            crc >>= 1;
+            if mix != 0 {
+                crc ^= 0x8C;
+            }
+            cur >>= 1;
+        }
+    }
+    crc
+}
+
+/// Construct a valid 8-byte DS18B20 1-Wire ROM ID (`family=0x28`, 6-byte serial, Maxim CRC-8).
+pub fn ds18b20_rom_id(serial_tag: u8) -> [u8; 8] {
+    let mut rom = [0x28, serial_tag, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    rom[7] = crc8_maxim(&rom[..7]);
+    rom
+}
+
+/// Independent Maxim DS18B20 1-Wire digital thermometer reading live from [`ThermalPlant`].
+pub struct Ds18b20Sensor {
+    pub label: &'static str,
+    pub rom_id: [u8; 8],
+    pub channel: TempChannel,
+    plant: Arc<Mutex<ThermalPlant>>,
+    latched_temp_c: f32,
+}
+
+impl Ds18b20Sensor {
+    pub fn new(
+        label: &'static str,
+        rom_id: [u8; 8],
+        channel: TempChannel,
+        plant: Arc<Mutex<ThermalPlant>>,
+    ) -> Self {
+        let init_c = {
+            let p = plant.lock().unwrap();
+            Self::read_channel(&p, channel)
+        };
+        Self {
+            label,
+            rom_id,
+            channel,
+            plant,
+            latched_temp_c: init_c,
+        }
+    }
+
+    fn read_channel(p: &ThermalPlant, ch: TempChannel) -> f32 {
+        match ch {
+            TempChannel::LeftSupply => p.left_supply_c,
+            TempChannel::RightSupply => p.right_supply_c,
+            TempChannel::Heatsink => p.heatsink_c,
+            TempChannel::HubAmbient => p.hub_ambient_c,
+            TempChannel::LeftReturn => p.left_return_c,
+            TempChannel::RightReturn => p.right_return_c,
+        }
+    }
+
+    pub fn convert_t(&mut self) {
+        let p = self.plant.lock().unwrap();
+        self.latched_temp_c = Self::read_channel(&p, self.channel);
+    }
+
+    pub fn scratchpad(&self) -> [u8; 9] {
+        let raw = (self.latched_temp_c * 16.0).round().clamp(-880.0, 2000.0) as i16;
+        let [lsb, msb] = raw.to_le_bytes();
+        let mut sp = [lsb, msb, 0x4B, 0x46, 0x7F, 0xFF, 0x0C, 0x10, 0x00];
+        sp[8] = crc8_maxim(&sp[..8]);
+        sp
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwState {
+    WaitRomCmd,
+    MatchRomBytes(usize),
+    WaitFnCmd,
+    ReadScratchpad { byte_idx: usize, bit_idx: u8 },
+}
+
+/// STM32 half-duplex UART 1-Wire bus hosting independent [`Ds18b20Sensor`] devices.
+pub struct OneWireBus {
+    pub sensors: Vec<Ds18b20Sensor>,
+    state: OwState,
+    bit_pos: u8,
+    cur_byte: u8,
+    match_buf: [u8; 8],
+    selected: Option<usize>,
+    read_sp: [u8; 9],
+}
+
+impl Default for OneWireBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OneWireBus {
+    pub fn new() -> Self {
+        Self {
+            sensors: Vec::new(),
+            state: OwState::WaitRomCmd,
+            bit_pos: 0,
+            cur_byte: 0,
+            match_buf: [0; 8],
+            selected: None,
+            read_sp: [0; 9],
+        }
+    }
+
+    pub fn attach(&mut self, sensor: Ds18b20Sensor) {
+        self.sensors.push(sensor);
+    }
+
+    /// Process one byte written to the 1-Wire UART (`is_reset_baud` true around 9600 baud)
+    /// and return the byte echoed back into `USART->RDR`.
+    pub fn transfer_uart_byte(&mut self, tx: u8, is_reset_baud: bool) -> u8 {
+        if is_reset_baud {
+            self.state = OwState::WaitRomCmd;
+            self.bit_pos = 0;
+            self.cur_byte = 0;
+            self.selected = None;
+            // Presence pulse: pull line low (echo != 0xF0) if any sensor is attached
+            return if !self.sensors.is_empty() && tx == 0xF0 {
+                0xE0
+            } else {
+                tx
+            };
+        }
+
+        // Data slot at 115200 baud: 0xFF = write-1 / read-slot, <0xFF = write-0
+        let tx_bit = if tx == 0xFF { 1u8 } else { 0u8 };
+
+        if let OwState::ReadScratchpad {
+            mut byte_idx,
+            mut bit_idx,
+        } = self.state
+        {
+            let out_bit = if byte_idx < 9 {
+                (self.read_sp[byte_idx] >> bit_idx) & 1
+            } else {
+                1
+            };
+            bit_idx += 1;
+            if bit_idx >= 8 {
+                bit_idx = 0;
+                byte_idx += 1;
+            }
+            self.state = OwState::ReadScratchpad { byte_idx, bit_idx };
+            return if out_bit != 0 { 0xFF } else { 0x00 };
+        }
+
+        // Collect 8 LSB-first master write bits
+        self.cur_byte |= tx_bit << self.bit_pos;
+        self.bit_pos += 1;
+        if self.bit_pos == 8 {
+            let byte = self.cur_byte;
+            self.cur_byte = 0;
+            self.bit_pos = 0;
+            self.on_byte_written(byte);
+        }
+        tx
+    }
+
+    fn on_byte_written(&mut self, byte: u8) {
+        match self.state {
+            OwState::WaitRomCmd => match byte {
+                0x55 => self.state = OwState::MatchRomBytes(0), // MATCH ROM
+                0xCC => {
+                    // SKIP ROM (broadcast)
+                    self.selected = None;
+                    self.state = OwState::WaitFnCmd;
+                }
+                _ => {}
+            },
+            OwState::MatchRomBytes(idx) => {
+                self.match_buf[idx] = byte;
+                if idx + 1 >= 8 {
+                    self.selected = self
+                        .sensors
+                        .iter()
+                        .position(|s| s.rom_id == self.match_buf);
+                    self.state = OwState::WaitFnCmd;
+                } else {
+                    self.state = OwState::MatchRomBytes(idx + 1);
+                }
+            }
+            OwState::WaitFnCmd => match byte {
+                0x44 => {
+                    // CONVERT T
+                    match self.selected {
+                        Some(i) => self.sensors[i].convert_t(),
+                        None => {
+                            for s in &mut self.sensors {
+                                s.convert_t();
+                            }
+                        }
+                    }
+                    self.state = OwState::WaitRomCmd;
+                }
+                0xBE => {
+                    // READ SCRATCHPAD
+                    let idx = self.selected.unwrap_or(0);
+                    self.read_sp = self
+                        .sensors
+                        .get(idx)
+                        .map(|s| s.scratchpad())
+                        .unwrap_or([0xFF; 9]);
+                    self.state = OwState::ReadScratchpad {
+                        byte_idx: 0,
+                        bit_idx: 0,
+                    };
+                }
+                _ => self.state = OwState::WaitRomCmd,
+            },
+            OwState::ReadScratchpad { .. } => {}
+        }
+    }
+}
+
+/// Encode a Pod 4 Frozen `cal_info` CBOR map for STM32 Flash `0x0803_F000`.
+pub fn encode_pod4_cal_info_cbor(
+    rom_left: [u8; 8],
+    rom_right: [u8; 8],
+    rom_heatsink: [u8; 8],
+    rom_ambient: [u8; 8],
+    cw_empty: f32,
+    cw_full: f32,
+) -> Vec<u8> {
+    fn put_tstr(out: &mut Vec<u8>, s: &str) {
+        let n = s.len();
+        assert!(n < 24);
+        out.push(0x60 | (n as u8));
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn put_bstr8(out: &mut Vec<u8>, b: [u8; 8]) {
+        out.push(0x48);
+        out.extend_from_slice(&b);
+    }
+    fn put_f32(out: &mut Vec<u8>, v: f32) {
+        out.push(0xFA);
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    let mut out = Vec::with_capacity(160);
+    out.push(0xA6); // 6-entry CBOR map
+    put_tstr(&mut out, "tempLeft");
+    put_bstr8(&mut out, rom_left);
+    put_tstr(&mut out, "tempRight");
+    put_bstr8(&mut out, rom_right);
+    put_tstr(&mut out, "tempHeatsink");
+    put_bstr8(&mut out, rom_heatsink);
+    put_tstr(&mut out, "tempAmbient");
+    put_bstr8(&mut out, rom_ambient);
+    put_tstr(&mut out, "cwEmpty");
+    put_f32(&mut out, cw_empty);
+    put_tstr(&mut out, "cwFull");
+    put_f32(&mut out, cw_full);
+    out
 }
 
 #[cfg(test)]
