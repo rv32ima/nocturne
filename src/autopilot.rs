@@ -147,6 +147,10 @@ pub struct AdaptiveInputs<'a> {
     pub external_offset_f: f32,
     pub external_stage: Option<SleepStage>,
     pub external_reason: Option<&'a str>,
+    /// Extra pre-cool lead minutes (e.g. dual-zone stagger or warm-room lead) before `cfg.prep_time`.
+    pub prep_lead_mins: u16,
+    /// Optional short label describing why prep started early (e.g. "20m stagger").
+    pub prep_lead_reason: Option<&'a str>,
 }
 
 impl AdaptiveSideState {
@@ -282,11 +286,17 @@ impl AdaptiveSideState {
             };
         }
 
-        // Start bedtime prep window at `cfg.prep_time` when idle (only if today's schedule is enabled).
+        // Start bedtime prep window at `cfg.prep_time - prep_lead_mins`..=`cfg.prep_time` when idle
+        // (only if today's schedule is enabled and no session was manually ended in the last 2h).
+        let recently_ended = self
+            .last_session_ended_at
+            .map(|t| now - t < Duration::hours(2))
+            .unwrap_or(false);
         if inp.day_enabled
+            && !recently_ended
             && self.bed_entry_at.is_none()
             && self.prep_started_at.is_none()
-            && inp.local_hhmm == cfg.prep_time
+            && in_prep_start_window(inp.local_hhmm, &cfg.prep_time, inp.prep_lead_mins)
         {
             self.prep_started_at = Some(now);
         }
@@ -294,10 +304,6 @@ impl AdaptiveSideState {
         // Anchor `bed_entry_at` when sleeper enters bed during prep OR evening/night window
         // (19:00..05:59) as long as today's schedule is enabled and no session just ended within 2h.
         if inp.day_enabled && self.bed_entry_at.is_none() && inp.present {
-            let recently_ended = self
-                .last_session_ended_at
-                .map(|t| now - t < Duration::hours(2))
-                .unwrap_or(false);
             if self.prep_started_at.is_some()
                 || (!recently_ended && in_night_entry_window(inp.local_hhmm))
             {
@@ -318,7 +324,9 @@ impl AdaptiveSideState {
         if let Some(prep_at) = self.prep_started_at {
             if self.bed_entry_at.is_none() {
                 let waited_min = (now - prep_at).num_minutes().max(0);
-                if waited_min >= i64::from(cfg.prep_timeout_minutes) {
+                let effective_timeout =
+                    i64::from(cfg.prep_timeout_minutes) + i64::from(inp.prep_lead_mins.min(60));
+                if waited_min >= effective_timeout {
                     self.prep_started_at = None;
                     return AdaptiveDecision {
                         phase: None,
@@ -331,6 +339,11 @@ impl AdaptiveSideState {
                 }
                 let target = round_half((cfg.entry_temp_f + amb_offset).clamp(55.0, 110.0));
                 let mut reason = format!("Prep {:.0}° · waiting for bed entry", cfg.entry_temp_f);
+                if let Some(lead_tag) = inp.prep_lead_reason {
+                    if inp.prep_lead_mins > 0 {
+                        reason.push_str(&format!(" · {lead_tag}"));
+                    }
+                }
                 append_offset(&mut reason, "room", amb_offset);
                 return AdaptiveDecision {
                     phase: Some("prep"),
@@ -833,6 +846,28 @@ fn in_night_entry_window(hhmm: &str) -> bool {
     hour >= 19 || hour < 6
 }
 
+fn parse_hhmm_mins(s: &str) -> Option<i32> {
+    let (h, m) = s.split_once(':')?;
+    let hh: i32 = h.parse().ok()?;
+    let mm: i32 = m.parse().ok()?;
+    ((0..24).contains(&hh) && (0..60).contains(&mm)).then_some(hh * 60 + mm)
+}
+
+fn in_prep_start_window(local_hhmm: &str, prep_hhmm: &str, lead_mins: u16) -> bool {
+    let (Some(now_m), Some(prep_m)) = (parse_hhmm_mins(local_hhmm), parse_hhmm_mins(prep_hhmm))
+    else {
+        return local_hhmm == prep_hhmm;
+    };
+    let mut diff = now_m - prep_m;
+    if diff > 720 {
+        diff -= 1440;
+    } else if diff < -720 {
+        diff += 1440;
+    }
+    let lead = i32::from(lead_mins.min(60));
+    diff >= -lead && diff <= 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,6 +910,8 @@ mod tests {
             external_offset_f: 0.0,
             external_stage: None,
             external_reason: None,
+            prep_lead_mins: 0,
+            prep_lead_reason: None,
         }
     }
 
@@ -1073,5 +1110,47 @@ mod tests {
         let _ = restored.step(base_inputs(&cfg, t_restart + Duration::minutes(5), "06:20"));
         let d_off = restored.step(base_inputs(&cfg, t_restart + Duration::minutes(26), "06:41"));
         assert!(d_off.power_off);
+    }
+
+    #[test]
+    fn early_prep_lead_starts_on_time_extends_timeout_and_respects_manual_off() {
+        let cfg = test_cfg(); // prep_time 22:00, timeout 120m
+        let mut st = AdaptiveSideState::default();
+        let t0 = Utc::now();
+
+        // 21:39 is outside 20m lead window
+        let mut i_before = base_inputs(&cfg, t0, "21:39");
+        i_before.prep_lead_mins = 20;
+        i_before.prep_lead_reason = Some("20m stagger");
+        assert!(!st.step(i_before).power_on);
+
+        // 21:40 starts prep early and tags the reason
+        let mut i_start = base_inputs(&cfg, t0 + Duration::minutes(1), "21:40");
+        i_start.prep_lead_mins = 20;
+        i_start.prep_lead_reason = Some("20m stagger");
+        let d_start = st.step(i_start);
+        assert!(d_start.power_on);
+        assert_eq!(d_start.phase, Some("prep"));
+        assert!(d_start.reason.as_deref().unwrap_or("").contains("20m stagger"));
+
+        // Timeout is extended by lead (120 + 20 = 140m), so 130m later is still prepping!
+        let mut i_hold = base_inputs(&cfg, t0 + Duration::minutes(131), "23:50");
+        i_hold.prep_lead_mins = 20;
+        assert!(st.step(i_hold).power_on);
+
+        // Manual power off during early window must NOT re-trigger prep 5s later!
+        let mut st2 = AdaptiveSideState::default();
+        let mut i2 = base_inputs(&cfg, t0, "21:40");
+        i2.prep_lead_mins = 20;
+        assert!(st2.step(i2).power_on);
+        let mut i_off = base_inputs(&cfg, t0 + Duration::minutes(2), "21:42");
+        i_off.prep_lead_mins = 20;
+        i_off.manual_off_at = Some(t0 + Duration::minutes(2));
+        let d_off = st2.step(i_off);
+        assert!(!d_off.power_on);
+        let mut i_after = base_inputs(&cfg, t0 + Duration::minutes(5), "21:45");
+        i_after.prep_lead_mins = 20;
+        i_after.manual_off_at = Some(t0 + Duration::minutes(2));
+        assert!(!st2.step(i_after).power_on);
     }
 }

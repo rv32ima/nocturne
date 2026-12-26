@@ -636,6 +636,8 @@ fn run_replay(cli: &Cli) -> Result<ReplayReport, String> {
                             external_offset_f: 0.0,
                             external_stage: None,
                             external_reason: None,
+                            prep_lead_mins: 0,
+                            prep_lead_reason: None,
                         });
                         let dec_r = adaptive_right.step(AdaptiveInputs {
                             cfg: &adaptive_cfg,
@@ -660,6 +662,8 @@ fn run_replay(cli: &Cli) -> Result<ReplayReport, String> {
                             external_offset_f: 0.0,
                             external_stage: None,
                             external_reason: None,
+                            prep_lead_mins: 0,
+                            prep_lead_reason: None,
                         });
 
                         let (dec, br_m, hr_m, mot15, rest5) = match cli.side {

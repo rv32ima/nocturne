@@ -520,7 +520,7 @@ function renderZoneCard(side) {
 
   const piTrim =
     rt.is_on && rt.wire_target_f != null && Math.abs(rt.wire_target_f - rt.target_temp_f) >= 0.3
-      ? ` · PI ${fmtDelta(rt.wire_target_f - rt.target_temp_f)}`
+      ? ` · ${rt.heatsink_yielding ? "Sink yield" : "PI"} ${fmtDelta(rt.wire_target_f - rt.target_temp_f)}`
       : "";
   const waterSub = rt.current_temp_f != null
     ? `Water ${fmtTemp(rt.current_temp_f, 1)}${piTrim}`

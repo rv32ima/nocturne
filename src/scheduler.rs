@@ -5,17 +5,18 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use chrono::{Datelike, Timelike, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
 use tokio::time;
 
 use crate::autopilot::{AdaptiveInputs, AdaptiveSideState};
-use crate::config::{AlarmConfig, DaySchedule, ScheduleMode, Side};
+use crate::config::{AlarmConfig, Config, DaySchedule, ScheduleMode, Side};
 use crate::sessions::{save_session_atomic, SessionAccumulator, SessionSample};
 use crate::state::AppState;
 
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         let mut fired_minute_keys: HashSet<String> = HashSet::new();
+        let mut fired_precool_keys: HashSet<String> = HashSet::new();
         let mut last_minute_stamp = String::new();
         let (l_cp, r_cp) = state.initial_adaptive_checkpoints().await;
         let boot_now = Utc::now();
@@ -104,13 +105,21 @@ pub fn spawn(state: AppState) {
                 }
             }
 
-            // 2. Per-side schedules & alarms
+            // 2. Per-side schedules & alarms (with dual-zone heatsink stagger + warm-room lead)
+            let ambient_f = snap.hardware.ambient.as_ref().map(|a| a.temp_f);
+            let precool_plans =
+                compute_precool_plans(&snap.config, local.weekday(), now_utc, ambient_f);
+            if fired_precool_keys.len() > 16 {
+                fired_precool_keys.clear();
+            }
+
             for (idx, side) in [Side::Left, Side::Right].into_iter().enumerate() {
                 let side_cfg = snap.config.side(side);
                 let side_rt = match side {
                     Side::Left => &snap.left,
                     Side::Right => &snap.right,
                 };
+                let precool = &precool_plans[idx];
                 if side_cfg.away {
                     adaptive_states[idx].reset();
                     last_adaptive_cmd[idx] = None;
@@ -149,8 +158,57 @@ pub fn spawn(state: AppState) {
                             last_adaptive_cmd[idx] = None;
                             state.save_adaptive_checkpoint(side, None).await;
                             if day_sched.enabled {
+                                // First check shifted/staggered bedtime power-on window (latched once
+                                // per nominal start so ambient jitter never double-fires or misses).
+                                if let Some(rel_min) = evaluate_precool_window(
+                                    &day_sched.power_on,
+                                    &hhmm,
+                                    precool.total_lead_mins,
+                                ) {
+                                    let nominal_dt =
+                                        local - chrono::Duration::minutes(i64::from(rel_min));
+                                    let pkey = format!(
+                                        "precool:{}:{}-{:02}-{:02} {}",
+                                        side.as_str(),
+                                        nominal_dt.year(),
+                                        nominal_dt.month(),
+                                        nominal_dt.day(),
+                                        day_sched.power_on
+                                    );
+                                    let manual_off_recently = side_rt
+                                        .manual_off_at
+                                        .map(|t| {
+                                            now_utc - t
+                                                < chrono::Duration::minutes(
+                                                    i64::from(precool.total_lead_mins) + 5,
+                                                )
+                                        })
+                                        .unwrap_or(false);
+                                    let skip_early =
+                                        rel_min < 0 && (side_rt.is_on || manual_off_recently);
+                                    if !skip_early && fired_precool_keys.insert(pkey) {
+                                        tracing::info!(
+                                            side = side.as_str(),
+                                            target_f = day_sched.on_temp_f,
+                                            time = %hhmm,
+                                            nominal = %day_sched.power_on,
+                                            lead_mins = precool.total_lead_mins,
+                                            reason = ?precool.reason,
+                                            "Applying scheduled bedtime power-on"
+                                        );
+                                        state
+                                            .set_side_thermal(
+                                                side,
+                                                Some(true),
+                                                Some(day_sched.on_temp_f),
+                                            )
+                                            .await;
+                                        sched_set_temp = true;
+                                    }
+                                }
+                                // Exact-minute power-off & intermediate schedule points.
                                 if let Some((on, temp_f)) =
-                                    evaluate_schedule_trigger(day_sched, &hhmm)
+                                    evaluate_schedule_points_or_off(day_sched, &hhmm)
                                 {
                                     let key = format!("sched:{}:{minute_stamp}", side.as_str());
                                     if fired_minute_keys.insert(key) {
@@ -192,7 +250,7 @@ pub fn spawn(state: AppState) {
                                 fresh_br_rpm: side_rt.fresh_br_rpm,
                                 fresh_br_r: side_rt.fresh_br_r,
                                 fresh_br_seq: side_rt.fresh_br_seq,
-                                ambient_f: snap.hardware.ambient.as_ref().map(|a| a.temp_f),
+                                ambient_f,
                                 ambient_humidity_pct: snap
                                     .hardware
                                     .ambient
@@ -207,6 +265,8 @@ pub fn spawn(state: AppState) {
                                     .and_then(|e| e.stage.as_deref())
                                     .and_then(crate::autopilot::SleepStage::from_str),
                                 external_reason: active_ext.and_then(|e| e.reason.as_deref()),
+                                prep_lead_mins: precool.total_lead_mins,
+                                prep_lead_reason: precool.reason.as_deref(),
                             });
                             state.update_adaptive_meta(side, &dec).await;
                             state
@@ -506,6 +566,142 @@ pub fn evaluate_thermal_wake(
     }
 }
 
+const DUAL_STAGGER_GAP_MINS: i32 = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PreCoolPlan {
+    pub total_lead_mins: u16,
+    pub warm_lead_mins: u16,
+    pub stagger_lead_mins: u16,
+    pub reason: Option<String>,
+}
+
+/// Compute per-side `[Left, Right]` bedtime pre-cool lead times so dual-zone cooling
+/// staggers across the shared Pod 4 heatsink instead of hitting Frozen's 50 °C throttle
+/// knee simultaneously, and adds modest extra lead time on warm (>=73 °F) evenings.
+pub fn compute_precool_plans(
+    cfg: &Config,
+    weekday: Weekday,
+    now_utc: DateTime<Utc>,
+    ambient_f: Option<f32>,
+) -> [PreCoolPlan; 2] {
+    let warm_lead: u16 = match ambient_f {
+        Some(amb) if amb >= 77.0 => 20,
+        Some(amb) if amb >= 73.0 => 10,
+        _ => 0,
+    };
+
+    let side_cooling_start = |side: Side| -> Option<(i32, f32)> {
+        let sc = cfg.side(side);
+        if sc.away {
+            return None;
+        }
+        let skipped = sc
+            .overrides
+            .skip_schedule_until
+            .map(|until| now_utc < until)
+            .unwrap_or(false);
+        if skipped {
+            return None;
+        }
+        let day = sc.schedule_for(weekday)?;
+        if !day.enabled {
+            return None;
+        }
+        let (start_hhmm, target_f) = match sc.schedule_mode {
+            ScheduleMode::Fixed => (day.power_on.as_str(), day.on_temp_f),
+            ScheduleMode::Adaptive => (sc.adaptive.prep_time.as_str(), sc.adaptive.entry_temp_f),
+        };
+        let is_cooling = match ambient_f {
+            Some(amb) => target_f <= amb - 2.0,
+            None => target_f <= 73.0,
+        };
+        if !is_cooling {
+            return None;
+        }
+        Some((parse_hhmm(start_hhmm)?, target_f))
+    };
+
+    let left_cool = side_cooling_start(Side::Left);
+    let right_cool = side_cooling_start(Side::Right);
+
+    let warm = [
+        if left_cool.is_some() { warm_lead } else { 0 },
+        if right_cool.is_some() { warm_lead } else { 0 },
+    ];
+    let mut stagger = [0u16; 2];
+
+    if let (Some((l_min, l_tgt)), Some((r_min, r_tgt))) = (left_cool, right_cool) {
+        let diff = signed_min_diff(l_min, r_min);
+        if diff.abs() < DUAL_STAGGER_GAP_MINS {
+            let extra = (DUAL_STAGGER_GAP_MINS - diff.abs()) as u16;
+            let shift_right = if diff > 0 {
+                true
+            } else if diff < 0 {
+                false
+            } else {
+                // Identical start time: pull the cooler side down solo first (Left on tie).
+                r_tgt + 0.25 < l_tgt
+            };
+            if shift_right {
+                stagger[1] = extra;
+            } else {
+                stagger[0] = extra;
+            }
+        }
+    }
+
+    let make_plan = |i: usize| -> PreCoolPlan {
+        let w = warm[i];
+        let s = stagger[i];
+        let total = w.saturating_add(s).min(60);
+        let reason = match (s > 0, w > 0) {
+            (true, true) => Some(format!("{total}m early · stagger + warm room")),
+            (true, false) => Some(format!("{total}m early · dual stagger")),
+            (false, true) => Some(format!("{total}m early · warm room")),
+            (false, false) => None,
+        };
+        PreCoolPlan {
+            total_lead_mins: total,
+            warm_lead_mins: w,
+            stagger_lead_mins: s,
+            reason,
+        }
+    };
+    [make_plan(0), make_plan(1)]
+}
+
+/// Returns `Some(rel_min)` in `-(lead_mins)..=0` if `now_hhmm` is inside the pre-cool
+/// start window leading up to `nominal_hhmm` (midnight-wrap safe).
+pub fn evaluate_precool_window(nominal_hhmm: &str, now_hhmm: &str, lead_mins: u16) -> Option<i32> {
+    let nominal = parse_hhmm(nominal_hhmm)?;
+    let now = parse_hhmm(now_hhmm)?;
+    let rel = signed_min_diff(now, nominal);
+    let lead = i32::from(lead_mins.min(60));
+    if rel >= -lead && rel <= 0 {
+        Some(rel)
+    } else {
+        None
+    }
+}
+
+/// Evaluates exact-minute `power_off` or intermediate schedule `points` (excluding `power_on`,
+/// which is handled by `evaluate_precool_window`).
+pub fn evaluate_schedule_points_or_off(
+    sched: &DaySchedule,
+    hhmm: &str,
+) -> Option<(bool, Option<f32>)> {
+    if sched.power_off == hhmm {
+        return Some((false, None));
+    }
+    for pt in &sched.points {
+        if pt.time == hhmm {
+            return Some((true, Some(pt.temp_f)));
+        }
+    }
+    None
+}
+
 /// Returns `Some((power_on, optional_target_temp_f))` if `hhmm` matches a schedule event.
 pub fn evaluate_schedule_trigger(sched: &DaySchedule, hhmm: &str) -> Option<(bool, Option<f32>)> {
     if sched.power_off == hhmm {
@@ -640,5 +836,70 @@ mod tests {
         };
         assert_eq!(evaluate_alarm_wave(&single, "08:00", "08:00"), Some((1, 0)));
         assert_eq!(evaluate_alarm_wave(&single, "08:00", "08:05"), None);
+    }
+
+    #[test]
+    fn staggers_dual_zone_cooling_and_adds_warm_room_lead() {
+        let mut cfg = Config::default();
+        let now = Utc::now();
+        // Default config: Left Fixed 22:00 @ 69F, Right Fixed 22:00 @ 70F.
+        // Switch Right to Adaptive 22:00 @ 70F (matches live Pod 4!).
+        cfg.right.schedule_mode = ScheduleMode::Adaptive;
+        cfg.right.adaptive.prep_time = "22:00".into();
+        cfg.right.adaptive.entry_temp_f = 70.0;
+
+        // Warm 74.6F room: both get 10m warm lead, Left (cooler 69F) gets +20m stagger = 30m!
+        let plans = compute_precool_plans(&cfg, Weekday::Mon, now, Some(74.6));
+        assert_eq!(plans[0].warm_lead_mins, 10);
+        assert_eq!(plans[0].stagger_lead_mins, 20);
+        assert_eq!(plans[0].total_lead_mins, 30);
+        assert_eq!(plans[1].warm_lead_mins, 10);
+        assert_eq!(plans[1].stagger_lead_mins, 0);
+        assert_eq!(plans[1].total_lead_mins, 10);
+
+        // Mild 72F room (below 73F warm-lead threshold, both sides >=2F below room):
+        // no warm lead, only 20m stagger on Left!
+        let plans_mild = compute_precool_plans(&cfg, Weekday::Mon, now, Some(72.0));
+        assert_eq!(plans_mild[0].total_lead_mins, 20);
+        assert_eq!(plans_mild[1].total_lead_mins, 0);
+
+        // Cool 71F room: Right (70F) is only 1F below room so no dual-cooling contention -> no stagger.
+        let plans_cool = compute_precool_plans(&cfg, Weekday::Mon, now, Some(71.0));
+        assert_eq!(plans_cool[0].total_lead_mins, 0);
+        assert_eq!(plans_cool[1].total_lead_mins, 0);
+
+        // If Right is strictly cooler (66F vs 69F), Right leads instead!
+        cfg.right.adaptive.entry_temp_f = 66.0;
+        let plans_rcool = compute_precool_plans(&cfg, Weekday::Mon, now, Some(72.0));
+        assert_eq!(plans_rcool[0].total_lead_mins, 0);
+        assert_eq!(plans_rcool[1].total_lead_mins, 20);
+
+        // If already >=20m apart (Left 22:00, Right 22:25), no stagger needed!
+        cfg.right.adaptive.prep_time = "22:25".into();
+        let plans_apart = compute_precool_plans(&cfg, Weekday::Mon, now, Some(72.0));
+        assert_eq!(plans_apart[0].stagger_lead_mins, 0);
+        assert_eq!(plans_apart[1].stagger_lead_mins, 0);
+
+        // If one side is heating (82F) while the other cools (69F), no stagger needed!
+        cfg.right.adaptive.prep_time = "22:00".into();
+        cfg.right.adaptive.entry_temp_f = 82.0;
+        let plans_heat = compute_precool_plans(&cfg, Weekday::Mon, now, Some(74.6));
+        assert_eq!(plans_heat[0].stagger_lead_mins, 0);
+        assert_eq!(plans_heat[0].warm_lead_mins, 10);
+        assert_eq!(plans_heat[1].total_lead_mins, 0);
+
+        // If one side is away, no stagger needed!
+        cfg.right.adaptive.entry_temp_f = 68.0;
+        cfg.left.away = true;
+        let plans_away = compute_precool_plans(&cfg, Weekday::Mon, now, Some(74.6));
+        assert_eq!(plans_away[0].total_lead_mins, 0);
+        assert_eq!(plans_away[1].stagger_lead_mins, 0);
+        assert_eq!(plans_away[1].warm_lead_mins, 10);
+
+        // Window helper wraps cleanly across midnight!
+        assert_eq!(evaluate_precool_window("00:10", "23:40", 30), Some(-30));
+        assert_eq!(evaluate_precool_window("00:10", "23:39", 30), None);
+        assert_eq!(evaluate_precool_window("00:10", "00:10", 30), Some(0));
+        assert_eq!(evaluate_precool_window("00:10", "00:11", 30), None);
     }
 }
