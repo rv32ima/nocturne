@@ -30,6 +30,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ws", get(ws_handler))
         .route("/ws/raw", get(ws_raw_handler))
         .route("/api/state", get(get_state))
+        .route("/api/sessions", get(get_sessions))
         .route("/api/side/{side}/thermal", post(set_side_thermal))
         .route("/api/side/{side}/away", post(set_side_away))
         .route("/api/side/{side}/vibrate", post(vibrate_side))
@@ -85,6 +86,12 @@ async fn serve_manifest() -> Response {
 
 async fn get_state(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.snapshot().await)
+}
+
+async fn get_sessions(State(state): State<AppState>) -> impl IntoResponse {
+    let dir = state.sessions_dir().await;
+    let sessions = crate::sessions::list_recent_sessions(&dir, 14);
+    Json(serde_json::json!({ "sessions": sessions }))
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {

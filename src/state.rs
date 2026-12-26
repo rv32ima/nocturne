@@ -73,6 +73,8 @@ pub struct SideRuntime {
     pub heart_rate_bpm: Option<f32>,
     pub hrv_rmssd_ms: Option<f32>,
     #[serde(default)]
+    pub breathing_rate_rpm: Option<f32>,
+    #[serde(default)]
     pub motion_index: Option<f32>,
     #[serde(default)]
     pub restlessness_5m: Option<f32>,
@@ -103,6 +105,7 @@ impl Default for SideRuntime {
             present: false,
             heart_rate_bpm: None,
             hrv_rmssd_ms: None,
+            breathing_rate_rpm: None,
             motion_index: None,
             restlessness_5m: None,
             alarm_ringing: false,
@@ -303,6 +306,10 @@ pub enum RawSensorEvent {
         rhr: Option<f32>,
         lhrv: Option<f32>,
         rhrv: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lbr: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rbr: Option<f32>,
         ptp: [f64; 2],
     },
     Ambient {
@@ -898,6 +905,11 @@ impl AppState {
                 }
             }
         }
+    }
+
+    pub async fn sessions_dir(&self) -> PathBuf {
+        let g = self.inner.read().await;
+        crate::sessions::sessions_dir_for(&g.config.state_path)
     }
 
     pub async fn push_log(&self, source: &str, line: String) {

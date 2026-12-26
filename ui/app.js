@@ -31,6 +31,8 @@ let schedUndoStack = { left: [], right: [] };
 let schedInputBurstTimer = null;
 let schedInputBurstOpen = false;
 let toastTimer = null;
+let recentSessions = null;
+let sessionsLoading = false;
 
 function pushScheduleUndo(side, daysMap, label) {
   const stack = schedUndoStack[side];
@@ -457,6 +459,12 @@ function renderZoneCard(side) {
   const hrHtml = rt.present && rt.heart_rate_bpm
     ? `<span class="hr-readout">${Math.round(rt.heart_rate_bpm)} bpm</span>`
     : "";
+  const brHtml = rt.present && rt.breathing_rate_rpm
+    ? `<span class="br-readout">${Math.round(rt.breathing_rate_rpm)} br/m</span>`
+    : "";
+  const vitalsHtml = hrHtml && brHtml
+    ? `${hrHtml}<span>·</span>${brHtml}`
+    : `${hrHtml}${brHtml}`;
 
   const mockHtml = state.mock_mode ? `
     <div class="mock-bar">
@@ -473,7 +481,7 @@ function renderZoneCard(side) {
         <span class="presence-badge ${rt.present ? "occupied" : ""}">
           <span class="pulse-dot"></span>
           <span>${rt.present ? "In bed" : "Empty"}</span>
-          ${hrHtml}
+          ${vitalsHtml}
         </span>
       </div>
       <button class="pill-btn ${cfg.away ? "active" : ""}" data-act="away" data-side="${side}">
@@ -1337,6 +1345,8 @@ function renderHardwareView() {
     </div>
   `;
 
+  renderSessionsPanel();
+
   const logHtml = (state.logs || []).slice().reverse().map((l) => {
     const ts = l.ts.slice(11, 19);
     return `<div class="log-line"><span class="log-ts">${ts}</span><span class="log-src">[${l.source}]</span>${escapeHtml(l.line)}</div>`;
@@ -1345,6 +1355,68 @@ function renderHardwareView() {
     <div class="panel-title"><span>MCU Diagnostic Feed</span><span class="panel-title-meta">${(state.logs || []).length} events</span></div>
     <div class="log-box">${logHtml || "Waiting for MCU frames…"}</div>
   `;
+}
+
+function loadRecentSessions(force = false) {
+  if (sessionsLoading || (!force && recentSessions !== null)) return;
+  sessionsLoading = true;
+  fetch("/api/sessions")
+    .then((r) => r.json())
+    .then((d) => {
+      recentSessions = Array.isArray(d.sessions) ? d.sessions : [];
+      sessionsLoading = false;
+      if (activeView === "hardware") renderSessionsPanel();
+    })
+    .catch(() => {
+      sessionsLoading = false;
+    });
+}
+
+function renderSessionsPanel() {
+  const el = document.getElementById("panel-sessions");
+  if (!el) return;
+  if (recentSessions === null) {
+    loadRecentSessions(false);
+  }
+  const list = recentSessions || [];
+  const fmtDur = (m) => {
+    const h = Math.floor(m / 60);
+    const rem = m % 60;
+    return h > 0 ? `${h}h ${rem}m` : `${rem}m`;
+  };
+  const bodyHtml = list.length
+    ? `<div class="session-list">${list.map((s) => {
+        const stats = [];
+        stats.push(`${fmtDur(s.in_bed_minutes)} in bed`);
+        if (s.hr_avg_bpm != null) {
+          const range = s.hr_min_bpm != null ? ` (min ${Math.round(s.hr_min_bpm)})` : "";
+          stats.push(`<span class="hr-readout">${Math.round(s.hr_avg_bpm)} bpm${range}</span>`);
+        }
+        if (s.hrv_avg_ms != null) stats.push(`HRV ${Math.round(s.hrv_avg_ms)} ms`);
+        if (s.breathing_avg_rpm != null) stats.push(`<span class="br-readout">${s.breathing_avg_rpm.toFixed(1)} br/m</span>`);
+        if (s.motion_avg != null) stats.push(`Motion ${Math.round(s.motion_avg)}`);
+        return `
+          <div class="session-row">
+            <div class="session-main">
+              <span class="session-date">${escapeHtml(s.date)}</span>
+              <span class="badge">${escapeHtml(s.name)}</span>
+              <span class="badge">${escapeHtml(s.schedule_mode)}</span>
+            </div>
+            <div class="session-stats">${stats.join("<span>·</span>")}</div>
+          </div>
+        `;
+      }).join("")}</div>`
+    : `<div style="color:var(--ink-dim);font-size:13px;">No saved nights yet — summaries flush once on morning exit after ≥45m in bed (zero continuous flash wear).</div>`;
+
+  el.innerHTML = `
+    <div class="panel-title">
+      <span>Recent Nights</span>
+      <button class="btn btn-quiet btn-sm" id="btn-refresh-sessions">Refresh</button>
+    </div>
+    ${bodyHtml}
+  `;
+  const btn = document.getElementById("btn-refresh-sessions");
+  if (btn) btn.onclick = () => loadRecentSessions(true);
 }
 
 function escapeHtml(s) {

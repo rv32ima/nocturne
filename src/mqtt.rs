@@ -369,6 +369,27 @@ async fn publish_discovery(client: &AsyncClient, cfg: &MqttConfig, snap: &StateS
             )
             .await;
 
+        // Breathing rate sensor
+        let br = json!({
+            "name": format!("{side_name} Breathing Rate"),
+            "unique_id": format!("{id}_br_{side_key}"),
+            "device": dev,
+            "availability_topic": avail,
+            "unit_of_measurement": "breaths/min",
+            "state_class": "measurement",
+            "icon": "mdi:lungs",
+            "value_template": "{{ None if value == 'null' else value }}",
+            "state_topic": format!("{tp}/{side_key}/breathing_rate"),
+        });
+        let _ = client
+            .publish(
+                format!("{dp}/sensor/{id}/br_{side_key}/config"),
+                QoS::AtLeastOnce,
+                true,
+                br.to_string(),
+            )
+            .await;
+
         // Vibrate button
         let vib = json!({
             "name": format!("Vibrate {side_name}"),
@@ -706,6 +727,14 @@ async fn publish_states(
             "null".into()
         };
         publish_if_changed(client, cache, format!("{tp}/{key}/hrv_ms"), hrv, force).await;
+        let br = if rt.present {
+            rt.breathing_rate_rpm
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "null".into())
+        } else {
+            "null".into()
+        };
+        publish_if_changed(client, cache, format!("{tp}/{key}/breathing_rate"), br, force).await;
 
         publish_if_changed(
             client,

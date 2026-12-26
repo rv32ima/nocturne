@@ -307,6 +307,49 @@ body {
   font-weight: 500;
 }
 
+.br-readout {
+  color: #8ecae6;
+  font-weight: 500;
+}
+
+.session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.session-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--surface-2);
+  border-radius: 14px;
+  padding: 11px 14px;
+  font-size: 13px;
+}
+
+.session-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.session-date {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.session-stats {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  color: var(--ink-soft);
+  font-size: 12.5px;
+}
+
 /* CIRCULAR THERMAL DIAL */
 .dial-wrap {
   position: relative;

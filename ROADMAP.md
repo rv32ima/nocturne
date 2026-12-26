@@ -17,12 +17,12 @@ Each side can now switch between `fixed` (wall-clock curve) and `adaptive` (anch
 3. **Bounded closed-loop nudges:** Live cover `[ambient]` room temp/humidity compensation (`±2°F` around `70°F`) and rolling 5-minute 24-bit piezo `restlessness_guard` (`±2°F` toward neutral, rate-limited `0.5°F / 15m`).
 4. **Zero mystery state & live-shifting UI:** Every active adjustment is exposed via `adaptive_reason` in `/api/state`, Bedside cards, Home Assistant MQTT (`Schedule Mode` select, `Motion Index`, `Autopilot` sensor), and a live-shifting draggable Adaptive SVG curve in Schedules.
 
-## Phase 3: Biometrics Polish & Low-Wear Sleep Summaries
+## Phase 3: Biometrics Polish & Low-Wear Sleep Summaries (Shipped)
 
-- **Breathing rate:** Extract respiratory rate (0.15-0.45 Hz band) from the same 24-bit `0x35` piezo channels already decoded for BCG heart rate, and publish to UI + Home Assistant MQTT.
-- **Motion / restlessness sensor:** Publish a normalized 0-100 motion index over MQTT so Home Assistant's recorder handles long-term graphs without writing continuously to the Pod's eMMC.
-- **Overnight validation:** Tune BCG HR/HRV coherence and dual-occupancy capacitance cross-talk subtraction across real full-night and two-person sessions.
-- **One-write nightly summary:** Keep session metrics in RAM all night and flush a single ~1 KB JSON summary to `/persistent/nocturne/sessions/` on morning exit (bedtime, wake time, duration, avg/min HR, avg HRV, breathing rate, adaptive target trace) — negligible eMMC wear.
+- **Breathing rate (`src/biometrics/breathing.rs`):** Extracts respiratory rate (`8–28 br/min`, `0.12–0.50 Hz` bandpass + unbiased normalized autocorrelation with subharmonic protection) from the 24-bit `0x35` piezo channels, published to the Bedside UI, `/ws/raw` archives, and Home Assistant MQTT (`Breathing Rate` sensor).
+- **Motion / restlessness sensor (`src/biometrics/motion.rs`):** Normalized `0–100` piezo motion index published over MQTT so Home Assistant's recorder handles long-term graphs with zero Pod eMMC writes.
+- **One-write nightly summary (`src/sessions.rs`):** Accumulates per-side sleep vitals and 15m thermal traces strictly in RAM all night (bridging brief <15m bathroom exits) and flushes one atomic ~1 KB JSON summary to `/persistent/nocturne/sessions/YYYY-MM-DD-{side}.json` on morning exit (`>= 45m` in bed, `>= 15m` empty), browsable via `GET /api/sessions` and the Pod tab's Recent Nights panel.
+- **Overnight tuning (ongoing):** Tune BCG HR low-cut (`~2.8–3.0 Hz` vs `5.0 Hz`) and dual-occupancy thresholds against full-night `peer2peer` raw captures paired with Pixel Watch 4 ground truth.
 
 ## Phase 4: Self-Hosted Companion ML Brain (External CPU Inference)
 

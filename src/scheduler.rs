@@ -10,6 +10,7 @@ use tokio::time;
 
 use crate::autopilot::{AdaptiveInputs, AdaptiveSideState};
 use crate::config::{AlarmConfig, DaySchedule, ScheduleMode, Side};
+use crate::sessions::{save_session_atomic, SessionAccumulator, SessionSample};
 use crate::state::AppState;
 
 pub fn spawn(state: AppState) {
@@ -18,10 +19,14 @@ pub fn spawn(state: AppState) {
         let mut last_minute_stamp = String::new();
         let mut adaptive_states = [AdaptiveSideState::default(), AdaptiveSideState::default()];
         let mut last_adaptive_cmd: [Option<(bool, Option<f32>)>; 2] = [None, None];
+        let mut session_acc = [SessionAccumulator::default(), SessionAccumulator::default()];
+        let sessions_dir = state.sessions_dir().await;
+        let mut tick_count: u64 = 0;
         let mut tick = time::interval(Duration::from_secs(5));
 
         loop {
             tick.tick().await;
+            tick_count = tick_count.wrapping_add(1);
             let snap = state.snapshot().await;
             let tz = snap.config.tz();
             let now_utc = Utc::now();
@@ -32,6 +37,52 @@ pub fn spawn(state: AppState) {
             if minute_stamp != last_minute_stamp {
                 fired_minute_keys.clear();
                 last_minute_stamp = minute_stamp.clone();
+            }
+
+            // 0. Low-wear in-RAM nightly sleep session accumulator (sampled every 30s, flushed ONCE on exit)
+            if tick_count % 6 == 0 {
+                for (idx, side) in [Side::Left, Side::Right].into_iter().enumerate() {
+                    let side_cfg = snap.config.side(side);
+                    let side_rt = match side {
+                        Side::Left => &snap.left,
+                        Side::Right => &snap.right,
+                    };
+                    let mode_str = match side_cfg.schedule_mode {
+                        ScheduleMode::Fixed => "fixed",
+                        ScheduleMode::Adaptive => "adaptive",
+                    };
+                    if let Some(summary) = session_acc[idx].update(SessionSample {
+                        now_utc,
+                        local_tz: tz,
+                        side,
+                        name: &side_cfg.name,
+                        present: side_rt.present,
+                        heart_rate_bpm: side_rt.heart_rate_bpm,
+                        hrv_rmssd_ms: side_rt.hrv_rmssd_ms,
+                        breathing_rate_rpm: side_rt.breathing_rate_rpm,
+                        motion_index: side_rt.motion_index,
+                        target_temp_f: side_rt.target_temp_f,
+                        water_temp_f: side_rt.current_temp_f,
+                        adaptive_phase: side_rt.adaptive_phase.as_deref(),
+                        schedule_mode: mode_str,
+                    }) {
+                        match save_session_atomic(&sessions_dir, &summary) {
+                            Ok(path) => tracing::info!(
+                                side = side.as_str(),
+                                mins = summary.in_bed_minutes,
+                                hr = ?summary.hr_avg_bpm,
+                                br = ?summary.breathing_avg_rpm,
+                                path = %path.display(),
+                                "Saved nightly sleep session summary"
+                            ),
+                            Err(e) => tracing::warn!(
+                                side = side.as_str(),
+                                error = %e,
+                                "Failed to save nightly sleep session summary"
+                            ),
+                        }
+                    }
+                }
             }
 
             // 1. Daily priming
