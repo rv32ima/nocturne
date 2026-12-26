@@ -549,6 +549,24 @@ async fn run_sensor_loop(
         );
         let mut logged_first_pong = false;
         let mut logged_first_probe = false;
+        // Pod 4 Sensor MCU emits BOTH a debug text line (`dismissing alarm (N taps)`) and a
+        // binary `0x34` tap packet ~1.5ms apart for the same gesture; deduplicate within 500ms.
+        let mut last_tap_sent: [Option<(u8, Instant)>; 2] = [None, None];
+        let mut emit_tap = |t: crate::protocol::sensor::CoverTap,
+                            tx: &mpsc::Sender<HardwareEvent>| {
+            let idx = match t.side {
+                crate::config::Side::Left => 0,
+                crate::config::Side::Right => 1,
+            };
+            let now = Instant::now();
+            if let Some((prev_cnt, prev_at)) = last_tap_sent[idx] {
+                if prev_cnt == t.count && now.duration_since(prev_at) < Duration::from_millis(500) {
+                    return;
+                }
+            }
+            last_tap_sent[idx] = Some((t.count, now));
+            let _ = tx.try_send(HardwareEvent::Tap(t));
+        };
 
         loop {
             tokio::select! {
@@ -610,7 +628,7 @@ async fn run_sensor_loop(
                                             let _ = evt_tx.try_send(HardwareEvent::Piezo(p));
                                         }
                                         SensorPacket::Tap(t) => {
-                                            let _ = evt_tx.try_send(HardwareEvent::Tap(t));
+                                            emit_tap(t, &evt_tx);
                                         }
                                         SensorPacket::Message { raw, ambient, tap } => {
                                             if raw.contains("beep boop") {
@@ -620,7 +638,7 @@ async fn run_sensor_loop(
                                                 let _ = evt_tx.try_send(HardwareEvent::Ambient(a));
                                             }
                                             if let Some(t) = tap {
-                                                let _ = evt_tx.try_send(HardwareEvent::Tap(t));
+                                                emit_tap(t, &evt_tx);
                                             }
                                             let _ = evt_tx.try_send(HardwareEvent::McuLog { source: "sensor", line: raw });
                                         }

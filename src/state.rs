@@ -587,7 +587,14 @@ impl AppState {
             )
         };
 
-        if feedback && count >= 1 {
+        // Pod 4 Sensor MCU firmware automatically stops a ringing alarm on any >= 2 tap;
+        // mirror that here so double/triple/quad tap dismisses cleanly instead of shifting temp.
+        if ringing && count >= 2 {
+            self.dismiss_alarm(side).await;
+            return;
+        }
+
+        if feedback && count >= 2 && !matches!(action, TapAction::None) {
             let _ = self
                 .hw_tx
                 .send(HardwareCmd::TapFeedback { side, taps: count })
