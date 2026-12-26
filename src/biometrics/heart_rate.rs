@@ -16,7 +16,7 @@ const WINDOW_SECS: f64 = 12.0;
 const EVAL_INTERVAL_SECS: f64 = 1.0;
 const MIN_BPM: f64 = 42.0;
 const MAX_BPM: f64 = 130.0;
-const MIN_AUTOCORR: f64 = 0.18;
+const MIN_AUTOCORR: f64 = 0.26;
 const HOLD_SECS: f64 = 30.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +89,7 @@ pub struct BcgTracker {
     samples_since_eval: usize,
     last_timestamp_ms: Option<u32>,
     last_valid: Option<(HeartMetrics, u64)>,
+    recent_bpms: VecDeque<f64>,
     smoothed_bpm: Option<f64>,
     smoothed_rmssd: Option<f64>,
 }
@@ -111,6 +112,7 @@ impl BcgTracker {
             samples_since_eval: 0,
             last_timestamp_ms: None,
             last_valid: None,
+            recent_bpms: VecDeque::with_capacity(6),
             smoothed_bpm: None,
             smoothed_rmssd: None,
         }
@@ -178,20 +180,29 @@ impl BcgTracker {
             return;
         };
 
-        // Reset EMA if we haven't had a fresh lock in >15s so fast transitions aren't sluggish.
+        // Reset smoothing if we haven't had a fresh lock in >15s so fast transitions aren't sluggish.
         let stale_ema = self
             .last_valid
             .map(|(_, idx)| (self.decim_idx.saturating_sub(idx) as f64) / self.eff_fs > 15.0)
             .unwrap_or(true);
 
+        if stale_ema {
+            self.recent_bpms.clear();
+        }
+        self.recent_bpms.push_back(raw_bpm);
+        if self.recent_bpms.len() > 5 {
+            self.recent_bpms.pop_front();
+        }
+        let mut sorted: Vec<f64> = self.recent_bpms.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let med_bpm = sorted[sorted.len() / 2];
+
         let ema_bpm = if stale_ema {
-            raw_bpm
+            med_bpm
         } else if let Some(prev) = self.smoothed_bpm {
-            // Bound single-second step to avoid wild swings during posture changes.
-            let target = raw_bpm.clamp(prev - 6.0, prev + 6.0);
-            0.25 * target + 0.75 * prev
+            0.35 * med_bpm + 0.65 * prev
         } else {
-            raw_bpm
+            med_bpm
         };
         self.smoothed_bpm = Some(ema_bpm);
 
