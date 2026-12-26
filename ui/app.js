@@ -268,47 +268,30 @@ function buildOvernightPoints(sched) {
   return pts;
 }
 
-function buildAdaptiveCurvePoints(adaptive, powerOffHhmm, bedEntryAt) {
-  if (!adaptive) return [];
+function buildAdaptiveBand(adaptive, powerOffHhmm, bedEntryAt, hasTw, rStart) {
   const prepMin = hhmmToNightMin(adaptive.prep_time || "22:00");
   const liveEntry = isoToNightMin(bedEntryAt);
-  const anchorMin = liveEntry != null ? liveEntry : Math.min(840, prepMin + 20);
-  const offMin = Math.max(anchorMin + 120, Math.min(960, hhmmToNightMin(powerOffHhmm || "10:00")));
+  const offMin = Math.max(prepMin + 90, Math.min(960, hhmmToNightMin(powerOffHhmm || "10:00")));
+  const bandEnd = hasTw && rStart > prepMin + 45 ? Math.min(offMin, rStart) : offMin;
+  const span = Math.max(60, bandEnd - prepMin);
 
   const entryF = Number(adaptive.entry_temp_f ?? 70);
   const deepF = Number(adaptive.deep_temp_f ?? 67);
   const remF = Number(adaptive.late_temp_f ?? 73);
-  const lightF = (entryF + deepF) / 2;
+  const minF = Math.min(entryF, deepF, remF);
+  const maxF = Math.max(entryF, deepF, remF);
 
-  const pts = [];
-  if (liveEntry != null && prepMin < anchorMin - 5) {
-    pts.push({ time: adaptive.prep_time, nightMin: prepMin, temp_f: entryF, kind: "ad-prep", tag: "Bedtime" });
-    pts.push({ time: nightMinToHhmm(anchorMin), nightMin: anchorMin, temp_f: entryF, kind: "ad-anchor", tag: "In bed" });
-  } else {
-    pts.push({ time: adaptive.prep_time, nightMin: prepMin, temp_f: entryF, kind: "ad-prep", tag: "Bedtime" });
-  }
+  const deepMin = prepMin + span * 0.36;
+  const remMin = prepMin + span * 0.68;
 
-  // Illustrative ~90m ultradian sleep cycles (real transitions are auto-detected live from BCG + motion)
-  const cycles = [
-    { dt: 30, temp_f: deepF, kind: "ad-deep", tag: "Deep" },
-    { dt: 95, temp_f: remF, kind: "ad-wave" },
-    { dt: 145, temp_f: deepF, kind: "ad-wave" },
-    { dt: 215, temp_f: remF, kind: "ad-late", tag: "REM" },
-    { dt: 270, temp_f: lightF, kind: "ad-wave" },
-    { dt: 335, temp_f: remF, kind: "ad-wave" },
-    { dt: 400, temp_f: entryF, kind: "ad-wave" },
-    { dt: 455, temp_f: remF, kind: "ad-wave" },
+  const nodes = [
+    { time: adaptive.prep_time || "22:00", nightMin: prepMin, temp_f: entryF, kind: "ad-prep", tag: "Bedtime", place: "above" },
+    { time: nightMinToHhmm(deepMin), nightMin: deepMin, temp_f: deepF, kind: "ad-deep", tag: "Deep", place: deepF <= remF ? "below" : "above" },
+    { time: nightMinToHhmm(remMin), nightMin: remMin, temp_f: remF, kind: "ad-late", tag: "REM", place: remF >= deepF ? "above" : "below" },
+    { time: powerOffHhmm || "10:00", nightMin: offMin, temp_f: entryF, kind: "off", place: "below" },
   ];
 
-  let lastTemp = entryF;
-  for (const c of cycles) {
-    const nm = anchorMin + c.dt;
-    if (nm >= offMin - 15) break;
-    pts.push({ time: nightMinToHhmm(nm), nightMin: nm, temp_f: c.temp_f, kind: c.kind, tag: c.tag });
-    lastTemp = c.temp_f;
-  }
-  pts.push({ time: powerOffHhmm || "10:00", nightMin: offMin, temp_f: lastTemp, kind: "off" });
-  return pts;
+  return { prepMin, liveEntry, offMin, bandEnd, entryF, deepF, remF, minF, maxF, nodes };
 }
 
 function scheduleTempAtNightMin(pts, nightMin) {
@@ -326,10 +309,6 @@ function scheduleTempAtNightMin(pts, nightMin) {
 }
 
 function renderMiniCurveSvg(sched, accent, mode = "fixed", adaptive = null, bedEntryAt = null) {
-  const pts = mode === "adaptive" && adaptive
-    ? buildAdaptiveCurvePoints(adaptive, sched?.power_off || "10:00", bedEntryAt)
-    : buildOvernightPoints(sched);
-  if (!pts.length) return "";
   const w = 320, h = 54, padX = 8, padY = 8;
   const mapMinX = (nm) => padX + (Math.max(0, Math.min(960, nm)) / 960) * (w - padX * 2);
   const mapY = (f) => (h - padY) - (Math.max(0, Math.min(1, (f - MIN_F) / (MAX_F - MIN_F)))) * (h - padY * 2);
@@ -338,6 +317,60 @@ function renderMiniCurveSvg(sched, accent, mode = "fixed", adaptive = null, bedE
   const aMin = hasTw ? hhmmToNightMin(sched.alarm.time) : null;
   const rStart = hasTw ? Math.max(0, aMin - Math.max(0, Number(sched.alarm.ramp_minutes ?? 30))) : null;
   const hEnd = hasTw ? Math.min(960, aMin + Math.max(0, Number(sched.alarm.hold_minutes ?? 15))) : null;
+
+  const now = new Date();
+  const nowStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  const nowMin = hhmmToNightMin(nowStr);
+  const nowLine = nowMin >= 0 && nowMin <= 960
+    ? `<line x1="${mapMinX(nowMin).toFixed(1)}" y1="2" x2="${mapMinX(nowMin).toFixed(1)}" y2="${h - 2}" stroke="rgba(255,255,255,0.4)" stroke-dasharray="2 3" stroke-width="1"/>`
+    : "";
+
+  if (mode === "adaptive" && adaptive) {
+    const b = buildAdaptiveBand(adaptive, sched?.power_off || "10:00", bedEntryAt, hasTw, rStart);
+    const x0 = mapMinX(b.prepMin);
+    const x1 = mapMinX(b.bandEnd);
+    const yTop = mapY(b.maxF);
+    const yBot = mapY(b.minF);
+    const bandH = Math.max(4, yBot - yTop);
+    const yMid = mapY(b.entryF);
+
+    let alarmMark = "";
+    let postD = "";
+    if (sched?.alarm?.enabled) {
+      if (hasTw) {
+        const peakF = Number(sched.alarm.temp_f ?? 105);
+        const ax = mapMinX(aMin).toFixed(1);
+        const rx = mapMinX(rStart).toFixed(1);
+        const hx = mapMinX(hEnd).toFixed(1);
+        const yp = mapY(peakF).toFixed(1);
+        alarmMark = `
+          <path d="M ${rx} ${yMid.toFixed(1)} L ${ax} ${yp} L ${hx} ${yp}" fill="none" stroke="#eab65d" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="${ax}" cy="${yp}" r="3.4" fill="#eab65d"/>
+        `;
+        if (b.offMin > hEnd) {
+          postD = `<path d="M ${hx} ${yp} L ${hx} ${yMid.toFixed(1)} L ${mapMinX(b.offMin).toFixed(1)} ${yMid.toFixed(1)}" fill="none" stroke="${accent}" stroke-width="1.5" stroke-dasharray="3 3" opacity="0.35"/>`;
+        }
+      } else {
+        const am = hhmmToNightMin(sched.alarm.time);
+        alarmMark = `<circle cx="${mapMinX(am).toFixed(1)}" cy="${yMid.toFixed(1)}" r="3.2" fill="#eab65d"/>`;
+      }
+    }
+
+    return `
+      <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+        <line x1="${padX}" y1="${mapY(82.5).toFixed(1)}" x2="${w - padX}" y2="${mapY(82.5).toFixed(1)}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 4"/>
+        <rect x="${x0.toFixed(1)}" y="${yTop.toFixed(1)}" width="${Math.max(4, x1 - x0).toFixed(1)}" height="${bandH.toFixed(1)}" rx="3" fill="${accent}" opacity="0.16"/>
+        <line x1="${x0.toFixed(1)}" y1="${yMid.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${yMid.toFixed(1)}" stroke="${accent}" stroke-width="2" stroke-linecap="round" opacity="0.88"/>
+        <circle cx="${x0.toFixed(1)}" cy="${yMid.toFixed(1)}" r="2.5" fill="${accent}"/>
+        ${postD}
+        ${alarmMark}
+        ${nowLine}
+      </svg>
+    `;
+  }
+
+  const pts = buildOvernightPoints(sched);
+  if (!pts.length) return "";
   const offMin = pts[pts.length - 1].nightMin;
 
   const prePts = hasTw
@@ -372,13 +405,6 @@ function renderMiniCurveSvg(sched, accent, mode = "fixed", adaptive = null, bedE
     });
   }
 
-  const now = new Date();
-  const nowStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-  const nowMin = hhmmToNightMin(nowStr);
-  const nowLine = nowMin >= 0 && nowMin <= 960
-    ? `<line x1="${mapMinX(nowMin).toFixed(1)}" y1="2" x2="${mapMinX(nowMin).toFixed(1)}" y2="${h - 2}" stroke="rgba(255,255,255,0.4)" stroke-dasharray="2 3" stroke-width="1"/>`
-    : "";
-
   let alarmMark = "";
   if (sched?.alarm?.enabled) {
     if (hasTw) {
@@ -400,7 +426,7 @@ function renderMiniCurveSvg(sched, accent, mode = "fixed", adaptive = null, bedE
   }
 
   const dots = pts.slice(0, -1)
-    .filter((p) => p.kind !== "ad-wave" && (!hasTw || p.nightMin < rStart || p.nightMin > hEnd))
+    .filter((p) => !hasTw || p.nightMin < rStart || p.nightMin > hEnd)
     .map((p) =>
       `<circle cx="${mapMinX(p.nightMin).toFixed(1)}" cy="${mapY(p.temp_f).toFixed(1)}" r="2.5" fill="${accent}"/>`
     ).join("");
@@ -921,9 +947,6 @@ function renderScheduleCurveSvg(sched) {
   const m = curveMetrics();
   svg.setAttribute("viewBox", `0 0 ${m.w} ${m.h}`);
   const isAdaptive = schedModeDraft === "adaptive" && Boolean(adaptiveDraft);
-  const pts = isAdaptive
-    ? buildAdaptiveCurvePoints(adaptiveDraft, sched.power_off, state?.[schedSide]?.bed_entry_at)
-    : buildOvernightPoints(sched);
 
   const axisFont = m.compact ? 11.5 : 11;
   const nodeFont = m.compact ? 12.5 : 11.5;
@@ -958,42 +981,89 @@ function renderScheduleCurveSvg(sched) {
   const rStart = hasTw ? Math.max(0, aMin - rampMin) : null;
   const hEnd = hasTw ? Math.min(960, aMin + holdMin) : null;
   const peakF = Number(sched.alarm?.temp_f ?? 108);
-  const offMin = pts.length ? pts[pts.length - 1].nightMin : 960;
 
-  // Split base curve cleanly at thermal wake rampStart so the solid base line NEVER runs under the amber wake ramp
-  const prePts = hasTw
-    ? (pts.length && pts[0].nightMin < rStart
-        ? [
-            ...pts.filter((p) => p.nightMin < rStart),
-            { nightMin: rStart, temp_f: scheduleTempAtNightMin(pts, rStart), kind: "join" },
-          ]
-        : [])
-    : pts;
-  const { lineD, fillD } = buildSmoothCurvePaths(prePts, m);
-
-  // Subtle dashed post-wake fallback curve connecting cleanly out of holdEnd (if schedule runs past holdEnd)
+  let bodySvg = "";
   let postLineD = "";
-  if (hasTw && offMin > hEnd) {
-    const afterF = scheduleTempAtNightMin(pts, hEnd);
-    const x2 = curveMapMinX(hEnd, m);
-    const yPeak = curveMapY(peakF, m);
-    const yAfter = curveMapY(afterF, m);
-    const tailPts = pts.filter((p) => p.nightMin > hEnd);
-    const nextX = tailPts.length ? curveMapMinX(tailPts[0].nightMin, m) : x2;
-    const dropSpan = Math.min(18, Math.max(8, (nextX - x2) * 0.22));
-    postLineD = `M ${x2.toFixed(1)} ${yPeak.toFixed(1)} C ${(x2 + dropSpan * 0.4).toFixed(1)} ${yPeak.toFixed(1)}, ${(x2 + dropSpan * 0.6).toFixed(1)} ${yAfter.toFixed(1)}, ${(x2 + dropSpan).toFixed(1)} ${yAfter.toFixed(1)}`;
-    let prevTemp = afterF;
-    let prevX = x2 + dropSpan;
-    tailPts.forEach((p) => {
-      const tx = curveMapMinX(p.nightMin, m);
-      const ty = curveMapY(p.temp_f, m);
-      const span = Math.max(0, tx - prevX);
-      const bend = Math.min(18, span * 0.25);
-      const py = curveMapY(prevTemp, m);
-      postLineD += ` L ${(tx - bend).toFixed(1)} ${py.toFixed(1)} C ${(tx - bend * 0.3).toFixed(1)} ${py.toFixed(1)}, ${(tx - bend * 0.2).toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
-      prevTemp = p.temp_f;
-      prevX = tx;
-    });
+  let wakeStartF = 70;
+  let visibleNodes = [];
+
+  if (isAdaptive) {
+    const b = buildAdaptiveBand(adaptiveDraft, sched.power_off, state?.[schedSide]?.bed_entry_at, hasTw, rStart);
+    const x0 = curveMapMinX(b.prepMin, m);
+    const x1 = curveMapMinX(b.bandEnd, m);
+    const yTop = curveMapY(b.maxF, m);
+    const yBot = curveMapY(b.minF, m);
+    const bandH = Math.max(6, yBot - yTop);
+    const yMid = curveMapY(b.entryF, m);
+    const yDeep = curveMapY(b.deepF, m);
+    const yRem = curveMapY(b.remF, m);
+    const baseBottom = m.h - m.padB;
+
+    const liveLine = b.liveEntry != null && b.liveEntry >= b.prepMin && b.liveEntry <= b.bandEnd
+      ? (() => {
+          const lx = curveMapMinX(b.liveEntry, m).toFixed(1);
+          return `<line x1="${lx}" y1="${m.padT + 6}" x2="${lx}" y2="${baseBottom}" stroke="rgba(92,214,160,0.45)" stroke-dasharray="3 4" stroke-width="1.2"/>`;
+        })()
+      : "";
+
+    bodySvg = `
+      <rect x="${x0.toFixed(1)}" y="${yMid.toFixed(1)}" width="${Math.max(4, x1 - x0).toFixed(1)}" height="${Math.max(0, baseBottom - yMid).toFixed(1)}" fill="url(#curveFill)" opacity="0.65"/>
+      <rect x="${x0.toFixed(1)}" y="${yTop.toFixed(1)}" width="${Math.max(4, x1 - x0).toFixed(1)}" height="${bandH.toFixed(1)}" rx="6" fill="url(#adaptiveBand)"/>
+      <line x1="${x0.toFixed(1)}" y1="${yRem.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${yRem.toFixed(1)}" stroke="${thermalColors(b.remF).stroke}" stroke-width="1.25" stroke-dasharray="4 4" opacity="0.5"/>
+      <line x1="${x0.toFixed(1)}" y1="${yDeep.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${yDeep.toFixed(1)}" stroke="${thermalColors(b.deepF).stroke}" stroke-width="1.25" stroke-dasharray="4 4" opacity="0.5"/>
+      <line x1="${x0.toFixed(1)}" y1="${yMid.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${yMid.toFixed(1)}" stroke="url(#curveGrad)" stroke-width="2.5" stroke-linecap="round"/>
+      ${liveLine}
+    `;
+
+    wakeStartF = b.entryF;
+    if (hasTw && b.offMin > hEnd) {
+      const x2 = curveMapMinX(hEnd, m);
+      const yPeak = curveMapY(peakF, m);
+      const xOff = curveMapMinX(b.offMin, m);
+      const dropSpan = Math.min(18, Math.max(8, (xOff - x2) * 0.22));
+      postLineD = `M ${x2.toFixed(1)} ${yPeak.toFixed(1)} C ${(x2 + dropSpan * 0.4).toFixed(1)} ${yPeak.toFixed(1)}, ${(x2 + dropSpan * 0.6).toFixed(1)} ${yMid.toFixed(1)}, ${(x2 + dropSpan).toFixed(1)} ${yMid.toFixed(1)} L ${xOff.toFixed(1)} ${yMid.toFixed(1)}`;
+    }
+    visibleNodes = b.nodes;
+  } else {
+    const pts = buildOvernightPoints(sched);
+    const offMin = pts.length ? pts[pts.length - 1].nightMin : 960;
+    const prePts = hasTw
+      ? (pts.length && pts[0].nightMin < rStart
+          ? [
+              ...pts.filter((p) => p.nightMin < rStart),
+              { nightMin: rStart, temp_f: scheduleTempAtNightMin(pts, rStart), kind: "join" },
+            ]
+          : [])
+      : pts;
+    const { lineD, fillD } = buildSmoothCurvePaths(prePts, m);
+    bodySvg = `
+      ${fillD ? `<path d="${fillD}" fill="url(#curveFill)"/>` : ""}
+      ${lineD ? `<path d="${lineD}" fill="none" stroke="url(#curveGrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
+    `;
+    wakeStartF = scheduleTempAtNightMin(pts, rStart ?? 0);
+    if (hasTw && offMin > hEnd) {
+      const afterF = scheduleTempAtNightMin(pts, hEnd);
+      const x2 = curveMapMinX(hEnd, m);
+      const yPeak = curveMapY(peakF, m);
+      const yAfter = curveMapY(afterF, m);
+      const tailPts = pts.filter((p) => p.nightMin > hEnd);
+      const nextX = tailPts.length ? curveMapMinX(tailPts[0].nightMin, m) : x2;
+      const dropSpan = Math.min(18, Math.max(8, (nextX - x2) * 0.22));
+      postLineD = `M ${x2.toFixed(1)} ${yPeak.toFixed(1)} C ${(x2 + dropSpan * 0.4).toFixed(1)} ${yPeak.toFixed(1)}, ${(x2 + dropSpan * 0.6).toFixed(1)} ${yAfter.toFixed(1)}, ${(x2 + dropSpan).toFixed(1)} ${yAfter.toFixed(1)}`;
+      let prevTemp = afterF;
+      let prevX = x2 + dropSpan;
+      tailPts.forEach((p) => {
+        const tx = curveMapMinX(p.nightMin, m);
+        const ty = curveMapY(p.temp_f, m);
+        const span = Math.max(0, tx - prevX);
+        const bend = Math.min(18, span * 0.25);
+        const py = curveMapY(prevTemp, m);
+        postLineD += ` L ${(tx - bend).toFixed(1)} ${py.toFixed(1)} C ${(tx - bend * 0.3).toFixed(1)} ${py.toFixed(1)}, ${(tx - bend * 0.2).toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+        prevTemp = p.temp_f;
+        prevX = tx;
+      });
+    }
+    visibleNodes = pts.filter((p) => !hasTw || p.kind === "off" || p.nightMin < rStart || p.nightMin > hEnd);
   }
 
   // Dedicated top alarm lane + integrated thermal wake ramp preview
@@ -1005,9 +1075,8 @@ function renderScheduleCurveSvg(sched) {
 
     let rampSvg = "";
     if (hasTw) {
-      const startF = scheduleTempAtNightMin(pts, rStart);
       const x0 = curveMapMinX(rStart, m);
-      const y0 = curveMapY(startF, m);
+      const y0 = curveMapY(wakeStartF, m);
       const x1 = ax;
       const y1 = curveMapY(peakF, m);
       const x2 = curveMapMinX(hEnd, m);
@@ -1035,48 +1104,39 @@ function renderScheduleCurveSvg(sched) {
   })() : "";
 
   // Interactive draggable nodes with collision-safe placement + background halo
-  const nodes = pts
-    .filter((p) => p.kind !== "ad-wave" && (!hasTw || p.kind === "off" || p.nightMin < rStart || p.nightMin > hEnd))
-    .map((p) => {
-      const x = curveMapMinX(p.nightMin, m);
-      const y = curveMapY(p.temp_f, m);
-      const isAnchor = p.kind === "ad-anchor";
-      const col = p.kind === "off"
-        ? "#6e7785"
-        : isAnchor
-          ? "#5cd6a0"
-          : thermalColors(p.temp_f).stroke;
-      let labelX = x;
-      let labelY = y - 13;
-      let anchor = "middle";
-      if (p.kind === "off") {
-        labelY = y + 20;
-        if (x > m.w - 62) anchor = "end";
-      } else if (isAnchor) {
-        labelY = y + 20;
-      } else if (p.temp_f >= 98) {
-        labelX = x - 13;
-        labelY = y + 4;
-        anchor = "end";
-      }
-      const labelText = p.kind === "off"
-        ? `Off ${p.time}`
-        : isAnchor
-          ? "In bed"
-          : p.tag && !m.compact
-            ? `${p.tag} ${fmtTemp(p.temp_f)}`
-            : fmtTemp(p.temp_f);
-      const dataAttrs = p.kind === "pt"
-        ? `data-node-kind="pt" data-pt-idx="${p.ptIdx}"`
-        : `data-node-kind="${p.kind}"`;
-      return `
-        <g class="${isAnchor ? "curve-marker" : "curve-node"}" ${dataAttrs}>
-          <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="18" fill="transparent"/>
-          <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${isAnchor ? 4.8 : 6}" fill="#050608" stroke="${col}" stroke-width="2.6"/>
-          <text class="svg-label-halo" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" fill="${p.kind === "off" ? "#7e8796" : isAnchor ? "#5cd6a0" : "#e4e9f0"}" font-size="${nodeFont}" font-weight="500">${labelText}</text>
-        </g>
-      `;
-    }).join("");
+  const nodes = visibleNodes.map((p) => {
+    const x = curveMapMinX(p.nightMin, m);
+    const y = curveMapY(p.temp_f, m);
+    const col = p.kind === "off" ? "#6e7785" : thermalColors(p.temp_f).stroke;
+    let labelX = x;
+    let labelY = p.place === "below" ? y + 21 : y - 14;
+    let anchor = "middle";
+    if (p.kind === "off") {
+      labelY = y + 20;
+      if (x > m.w - 62) anchor = "end";
+    } else if (p.kind === "ad-prep" && x < m.padL + 42) {
+      anchor = "start";
+    } else if (p.temp_f >= 98) {
+      labelX = x - 13;
+      labelY = y + 4;
+      anchor = "end";
+    }
+    const labelText = p.kind === "off"
+      ? `Off ${p.time}`
+      : p.tag
+        ? (m.compact ? `${p.tag} ${fmtTemp(p.temp_f)}` : `${p.tag} ${fmtTemp(p.temp_f)}`)
+        : fmtTemp(p.temp_f);
+    const dataAttrs = p.kind === "pt"
+      ? `data-node-kind="pt" data-pt-idx="${p.ptIdx}"`
+      : `data-node-kind="${p.kind}"`;
+    return `
+      <g class="curve-node" ${dataAttrs}>
+        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="18" fill="transparent"/>
+        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="6" fill="#050608" stroke="${col}" stroke-width="2.6"/>
+        <text class="svg-label-halo" x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" fill="${p.kind === "off" ? "#7e8796" : "#e4e9f0"}" font-size="${nodeFont}" font-weight="500">${labelText}</text>
+      </g>
+    `;
+  }).join("");
 
   svg.innerHTML = `
     <defs>
@@ -1090,6 +1150,10 @@ function renderScheduleCurveSvg(sched) {
         <stop offset="0%" stop-color="rgba(242,166,90,0.14)"/>
         <stop offset="100%" stop-color="rgba(110,181,255,0.015)"/>
       </linearGradient>
+      <linearGradient id="adaptiveBand" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="rgba(242,166,90,0.18)"/>
+        <stop offset="100%" stop-color="rgba(110,181,255,0.20)"/>
+      </linearGradient>
       <linearGradient id="wakeFill" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0%" stop-color="rgba(234,182,93,0.20)"/>
         <stop offset="100%" stop-color="rgba(234,182,93,0.0)"/>
@@ -1097,9 +1161,8 @@ function renderScheduleCurveSvg(sched) {
     </defs>
     ${hGrid}
     ${vGrid}
-    ${fillD ? `<path d="${fillD}" fill="url(#curveFill)"/>` : ""}
+    ${bodySvg}
     ${postLineD ? `<path d="${postLineD}" fill="none" stroke="url(#curveGrad)" stroke-width="2.2" stroke-dasharray="4 4" stroke-linecap="round" opacity="0.34"/>` : ""}
-    ${lineD ? `<path d="${lineD}" fill="none" stroke="url(#curveGrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
     ${alarmEl}
     ${nodes}
   `;
