@@ -42,6 +42,17 @@ function pushScheduleUndo(side, daysMap, label) {
   updateScheduleUndoButton();
 }
 
+function pushAdaptiveUndo(side, mode, adaptive, label) {
+  const stack = schedUndoStack[side];
+  if (!stack || !adaptive) return;
+  stack.push({
+    adaptive: { schedule_mode: mode, adaptive: structuredClone(adaptive) },
+    label,
+  });
+  if (stack.length > 25) stack.shift();
+  updateScheduleUndoButton();
+}
+
 function updateScheduleUndoButton() {
   const btn = document.getElementById("btn-sched-undo");
   if (!btn) return;
@@ -61,17 +72,29 @@ async function undoScheduleChange() {
   const entry = stack.pop();
   resetInputUndoBurst();
   clearTimeout(schedSaveTimer);
+  clearTimeout(adaptiveSaveTimer);
   updateScheduleUndoButton();
 
   const side = schedSide;
-  const entries = Object.entries(entry.days);
-  if (!entry.days[schedDay] && entries.length === 1) {
-    schedDay = entries[0][0];
+  const reqs = [];
+  if (entry.adaptive) {
+    state.config[side].schedule_mode = entry.adaptive.schedule_mode;
+    state.config[side].adaptive = structuredClone(entry.adaptive.adaptive);
+    schedModeDraft = entry.adaptive.schedule_mode;
+    adaptiveDraft = structuredClone(entry.adaptive.adaptive);
+    reqs.push(api(`/api/side/${side}/adaptive`, "PUT", entry.adaptive));
   }
-  for (const [day, sched] of entries) {
-    state.config[side].schedules[day] = structuredClone(sched);
+  if (entry.days) {
+    const entries = Object.entries(entry.days);
+    if (!entry.days[schedDay] && entries.length === 1) {
+      schedDay = entries[0][0];
+    }
+    for (const [day, sched] of entries) {
+      state.config[side].schedules[day] = structuredClone(sched);
+      reqs.push(api(`/api/side/${side}/schedule/${day}`, "PUT", sched));
+    }
+    schedDraft = structuredClone(state.config[side].schedules[schedDay]);
   }
-  schedDraft = structuredClone(state.config[side].schedules[schedDay]);
   renderScheduleView();
 
   const statusEl = document.getElementById("sched-save-status");
@@ -80,9 +103,7 @@ async function undoScheduleChange() {
     statusEl.classList.remove("saved");
   }
   try {
-    await Promise.all(
-      entries.map(([day, sched]) => api(`/api/side/${side}/schedule/${day}`, "PUT", sched))
-    );
+    await Promise.all(reqs);
     if (statusEl) {
       statusEl.textContent = `Undid ${entry.label}`;
       statusEl.classList.add("saved");
@@ -781,6 +802,8 @@ function renderScheduleView() {
     btn.onclick = () => {
       const next = btn.dataset.schedMode;
       if (next === schedModeDraft) return;
+      resetInputUndoBurst();
+      pushAdaptiveUndo(schedSide, schedModeDraft, adaptiveDraft, "mode switch");
       schedModeDraft = next;
       state.config[schedSide].schedule_mode = next;
       renderScheduleView();
@@ -792,6 +815,13 @@ function renderScheduleView() {
   const sync = (e) => {
     const targetId = e?.target?.id || "";
     if (targetId.startsWith("ad-")) {
+      if (!schedInputBurstOpen) {
+        pushAdaptiveUndo(schedSide, schedModeDraft, adaptiveDraft, "adaptive edit");
+        schedInputBurstOpen = true;
+      }
+      clearTimeout(schedInputBurstTimer);
+      schedInputBurstTimer = setTimeout(() => { schedInputBurstOpen = false; }, 1200);
+
       adaptiveDraft.prep_time = document.getElementById("ad-prep-time").value || "22:00";
       adaptiveDraft.prep_timeout_minutes = Math.max(15, Math.min(360, Number(document.getElementById("ad-prep-to").value) || 120));
       adaptiveDraft.entry_temp_f = Math.max(55, Math.min(110, Number(document.getElementById("ad-entry-temp").value) || 70));
@@ -1249,6 +1279,8 @@ function attachCurveDrag(svg) {
     if (hint) hint.textContent = defaultCurveHint();
     if (moved && kind.startsWith("ad-") && adaptiveDraft) {
       if (JSON.stringify(beforeAdaptive) !== JSON.stringify(adaptiveDraft)) {
+        resetInputUndoBurst();
+        pushAdaptiveUndo(schedSide, schedModeDraft, beforeAdaptive, "adaptive drag");
         state.config[schedSide].adaptive = structuredClone(adaptiveDraft);
         renderScheduleView();
         persistAdaptiveDraft(true);
