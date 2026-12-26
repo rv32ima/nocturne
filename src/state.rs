@@ -13,6 +13,12 @@ use crate::hardware::HardwareCmd;
 use crate::protocol::frozen::{CapWaterReading, HubCondensation};
 use crate::protocol::sensor::AmbientReading;
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PersistedThermal {
+    pub is_on: bool,
+    pub target_temp_f: f32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedState {
     #[serde(default)]
@@ -21,6 +27,10 @@ pub struct PersistedState {
     pub capwater: Option<CapWaterSnapshot>,
     #[serde(default)]
     pub water_tank_present: Option<bool>,
+    #[serde(default)]
+    pub left_thermal: Option<PersistedThermal>,
+    #[serde(default)]
+    pub right_thermal: Option<PersistedThermal>,
 }
 
 impl PersistedState {
@@ -52,6 +62,10 @@ pub struct SideRuntime {
     pub target_temp_f: f32,
     pub current_temp_f: Option<f32>,
     pub current_temp_c: Option<f32>,
+    #[serde(default)]
+    pub supply_temp_c: Option<f32>,
+    #[serde(default)]
+    pub return_temp_c: Option<f32>,
     pub present: bool,
     pub heart_rate_bpm: Option<f32>,
     pub hrv_rmssd_ms: Option<f32>,
@@ -67,6 +81,8 @@ impl Default for SideRuntime {
             target_temp_f: 70.0,
             current_temp_f: None,
             current_temp_c: None,
+            supply_temp_c: None,
+            return_temp_c: None,
             present: false,
             heart_rate_bpm: None,
             hrv_rmssd_ms: None,
@@ -217,6 +233,24 @@ pub struct AppInner {
     pub logs: VecDeque<McuLogEntry>,
 }
 
+impl AppInner {
+    pub fn to_persisted(&self) -> PersistedState {
+        PersistedState {
+            presence_baseline: self.hardware.cap_baseline.clone(),
+            capwater: self.hardware.capwater.clone(),
+            water_tank_present: self.hardware.water_tank_present,
+            left_thermal: Some(PersistedThermal {
+                is_on: self.left.is_on,
+                target_temp_f: self.left.target_temp_f,
+            }),
+            right_thermal: Some(PersistedThermal {
+                is_on: self.right.is_on,
+                target_temp_f: self.right.target_temp_f,
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum RawSensorEvent {
@@ -301,6 +335,14 @@ impl AppState {
             .next()
             .map(|s| s.on_temp_f)
             .unwrap_or(70.0);
+        if let Some(lt) = persisted.left_thermal {
+            left.is_on = lt.is_on;
+            left.target_temp_f = lt.target_temp_f.clamp(55.0, 110.0);
+        }
+        if let Some(rt) = persisted.right_thermal {
+            right.is_on = rt.is_on;
+            right.target_temp_f = rt.target_temp_f.clamp(55.0, 110.0);
+        }
         if mock_mode {
             left.is_on = true;
             right.is_on = true;
@@ -353,8 +395,36 @@ impl AppState {
         let _ = self.events_tx.send(snap);
     }
 
+    pub async fn sync_initial_thermal(&self) {
+        let (l_on, l_temp, r_on, r_temp) = {
+            let g = self.inner.read().await;
+            (
+                g.left.is_on,
+                g.left.target_temp_f,
+                g.right.is_on,
+                g.right.target_temp_f,
+            )
+        };
+        let _ = self
+            .hw_tx
+            .send(HardwareCmd::SetTargetTemp {
+                side: Side::Left,
+                enabled: l_on,
+                temp_f: l_temp,
+            })
+            .await;
+        let _ = self
+            .hw_tx
+            .send(HardwareCmd::SetTargetTemp {
+                side: Side::Right,
+                enabled: r_on,
+                temp_f: r_temp,
+            })
+            .await;
+    }
+
     pub async fn set_side_thermal(&self, side: Side, enabled: Option<bool>, temp_f: Option<f32>) {
-        let (final_on, final_temp) = {
+        let (final_on, final_temp, ps, state_path) = {
             let mut g = self.inner.write().await;
             let s = match side {
                 Side::Left => &mut g.left,
@@ -366,8 +436,12 @@ impl AppState {
             if let Some(t) = temp_f {
                 s.target_temp_f = t.clamp(55.0, 110.0);
             }
-            (s.is_on, s.target_temp_f)
+            let out = (s.is_on, s.target_temp_f);
+            let ps = g.to_persisted();
+            let path = g.config.state_path.clone();
+            (out.0, out.1, ps, path)
         };
+        ps.save_atomic(&state_path);
         let _ = self
             .hw_tx
             .send(HardwareCmd::SetTargetTemp {

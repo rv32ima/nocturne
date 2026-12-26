@@ -27,11 +27,17 @@ const PIEZO_HOLD_PTP: f64 = 130_000.0;
 /// Empty Pod 4 piezo sits around 15k–70k; any living sleeper keeps raw piezo >= 100k.
 const PIEZO_ALIVE_RAW_PTP: f64 = 100_000.0;
 const PIEZO_QUIET_EMPTY_PTP: f64 = 80_000.0;
-const PIEZO_CROSSTALK_RATIO: f64 = 0.25;
+/// Live Pod 4 captures show 35–60% mechanical piezo coupling into the empty side when one
+/// sleeper shifts near the centerline. Subtract 45% opposite-side energy and require multi-zone
+/// capacitance support on the weaker side so centerline spill + rattle never false-triggers.
+const PIEZO_CROSSTALK_RATIO: f64 = 0.45;
 const CAP_FUSED_ENTER: f32 = 240.0;
 const CAP_FUSED_HOLD: f32 = 175.0;
 const CAP_SOLO_ENTER: f32 = 1100.0;
 const CAP_SOLO_HOLD: f32 = 900.0;
+const SECOND_ZONE_ENTER: f32 = 120.0;
+const SECOND_ZONE_HOLD: f32 = 85.0;
+const CAP_SINGLE_ZONE_MASS: f32 = 750.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceBaseline {
@@ -227,30 +233,80 @@ impl PresenceDetector {
         let (raw_left, raw_right) = if let Some(bl) = &mut self.baseline {
             // Sum positive rises across the 3 zones per side, then subtract 18% of the opposite
             // side's rise to cancel capacitive bleed across the mattress centerline.
-            let l_sum: f32 = (0..3)
-                .map(|i| (f32::from(zones[i]) - bl.zones[i]).max(0.0))
-                .sum();
-            let r_sum: f32 = (3..6)
-                .map(|i| (f32::from(zones[i]) - bl.zones[i]).max(0.0))
-                .sum();
+            let l_deltas = [
+                (f32::from(zones[0]) - bl.zones[0]).max(0.0),
+                (f32::from(zones[1]) - bl.zones[1]).max(0.0),
+                (f32::from(zones[2]) - bl.zones[2]).max(0.0),
+            ];
+            let r_deltas = [
+                (f32::from(zones[3]) - bl.zones[3]).max(0.0),
+                (f32::from(zones[4]) - bl.zones[4]).max(0.0),
+                (f32::from(zones[5]) - bl.zones[5]).max(0.0),
+            ];
+            let l_sum: f32 = l_deltas.iter().sum();
+            let r_sum: f32 = r_deltas.iter().sum();
+            let l_second = second_largest(l_deltas);
+            let r_second = second_largest(r_deltas);
             let l_eff = (l_sum - CROSSTALK_RATIO * r_sum).max(0.0);
             let r_eff = (r_sum - CROSSTALK_RATIO * l_sum).max(0.0);
 
             let (l, r) = if use_piezo {
-                let eval_side =
-                    |currently_present: bool, cap_eff: f32, ptp: f64, ptp_raw: f64| -> bool {
-                        let alive = ptp_raw >= PIEZO_ALIVE_RAW_PTP;
-                        if currently_present {
-                            (ptp >= PIEZO_HOLD_PTP && cap_eff >= CAP_FUSED_HOLD)
-                                || (alive && cap_eff >= CAP_SOLO_HOLD)
-                        } else {
-                            (ptp >= PIEZO_ENTER_PTP && cap_eff >= CAP_FUSED_ENTER)
-                                || (alive && cap_eff >= CAP_SOLO_ENTER)
-                        }
+                let eval_side = |currently_present: bool,
+                                 cap_eff: f32,
+                                 cap_sum: f32,
+                                 other_cap_sum: f32,
+                                 second_zone: f32,
+                                 ptp: f64,
+                                 ptp_raw: f64,
+                                 other_ptp_raw: f64|
+                 -> bool {
+                    let alive = ptp_raw >= PIEZO_ALIVE_RAW_PTP;
+                    // When the opposite side dominates both piezo and capacitance, a single
+                    // lit centerline zone (e.g. +570 on one edge while the other two zones are
+                    // flat empty) is centerline spill + mattress rattle, not a second sleeper.
+                    let weaker_side = other_ptp_raw > ptp_raw && other_cap_sum > cap_sum;
+                    let has_body_support = if currently_present {
+                        !weaker_side
+                            || second_zone >= SECOND_ZONE_HOLD
+                            || cap_eff >= CAP_SINGLE_ZONE_MASS
+                    } else {
+                        !weaker_side
+                            || second_zone >= SECOND_ZONE_ENTER
+                            || cap_eff >= CAP_SINGLE_ZONE_MASS
                     };
+                    if currently_present {
+                        (has_body_support && ptp >= PIEZO_HOLD_PTP && cap_eff >= CAP_FUSED_HOLD)
+                            || (alive
+                                && (cap_eff >= CAP_SOLO_HOLD
+                                    || (second_zone >= SECOND_ZONE_ENTER && cap_eff >= 550.0)))
+                    } else {
+                        (has_body_support && ptp >= PIEZO_ENTER_PTP && cap_eff >= CAP_FUSED_ENTER)
+                            || (alive
+                                && (cap_eff >= CAP_SOLO_ENTER
+                                    || (second_zone >= 150.0 && cap_eff >= 700.0)))
+                    }
+                };
                 (
-                    eval_side(self.left_present, l_eff, l_ptp, l_ptp_raw),
-                    eval_side(self.right_present, r_eff, r_ptp, r_ptp_raw),
+                    eval_side(
+                        self.left_present,
+                        l_eff,
+                        l_sum,
+                        r_sum,
+                        l_second,
+                        l_ptp,
+                        l_ptp_raw,
+                        r_ptp_raw,
+                    ),
+                    eval_side(
+                        self.right_present,
+                        r_eff,
+                        r_sum,
+                        l_sum,
+                        r_second,
+                        r_ptp,
+                        r_ptp_raw,
+                        l_ptp_raw,
+                    ),
                 )
             } else {
                 let enter = bl.delta_threshold;
@@ -342,6 +398,11 @@ impl PresenceDetector {
             zones,
         }
     }
+}
+
+fn second_largest(mut v: [f32; 3]) -> f32 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[1]
 }
 
 fn debounce(
@@ -442,6 +503,43 @@ mod tests {
         det.left_candidate_since = Some((false, Instant::now() - EXIT_HOLD - Duration::from_secs(1)));
         let (st, _) = det.update(stale_empty);
         assert!(!st.left && !st.right);
+    }
+
+    #[test]
+    fn rejects_single_zone_centerline_spill_with_heavy_piezo_coupling() {
+        // Exact live capture from eight-pod (2026-12-25 21:23): Ellie on Right while Haven's
+        // Left side is empty, with +573 on a single centerline zone (z2) and 61% piezo coupling.
+        let bl = PresenceBaseline {
+            zones: [1157.3, 1235.1, 1128.1, 1112.6, 1286.7, 1055.6],
+            delta_threshold: 260.0,
+        };
+        let mut det = PresenceDetector::new(Some(bl));
+        let zones = [1209, 1305, 1708, 1443, 2165, 1336];
+
+        // Moderate movement: 61% mechanical coupling into empty Left piezo.
+        feed_piezo_ptp(&mut det, 419_735.0, 690_119.0);
+        let _ = det.update(zones);
+        det.right_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
+        let (st, _) = det.update(zones);
+        assert!(!st.left, "single-zone centerline spill must not trigger empty left");
+        assert!(st.right, "right sleeper must trigger cleanly");
+
+        // Violent shift on Right rattling Left piezo to 900k: Left STILL must stay empty!
+        feed_piezo_ptp(&mut det, 900_000.0, 1_500_000.0);
+        let _ = det.update(zones);
+        assert!(
+            det.left_candidate_since.is_none(),
+            "heavy rattle + single-zone spill must not even start left entry debounce"
+        );
+
+        // Now Haven ACTUALLY gets into bed on Left (multi-zone body mass) while Ellie is still
+        // shifting on Right: BOTH sides must detect occupied!
+        let both_in_bed = [1420, 1950, 1450, 1443, 2165, 1336];
+        feed_piezo_ptp(&mut det, 350_000.0, 1_500_000.0);
+        let _ = det.update(both_in_bed);
+        det.left_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
+        let (st, _) = det.update(both_in_bed);
+        assert!(st.left && st.right, "both real sleepers must register occupied");
     }
 
     #[test]

@@ -74,6 +74,7 @@ pub enum FrozenTextEvent {
     SolenoidAmps(f32),
     PrimingState(bool),
     RawTemps([f32; 4]),
+    FlowrateTemps { left_c: f32, right_c: f32 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,7 +106,9 @@ pub fn parse_packet(payload: &[u8]) -> Option<FrozenPacket> {
             right_c: u16::from_be_bytes([payload[3], payload[4]]) as f32 / 100.0,
             heatsink_c: u16::from_be_bytes([payload[5], payload[6]]) as f32 / 100.0,
         })),
-        0xC1 if payload.len() == 27
+        // Pod 4 returns 14 bytes (4 sensors: 1=tempLeft, 2=tempRight, 3=tempAmbient, 4=tempHeatsink);
+        // Pod 3 returns 27 bytes with the same leading 4 sensor entries.
+        0xC1 if payload.len() >= 14
             && payload[1] == 0
             && payload[2] == 1
             && payload[5] == 2
@@ -206,6 +209,16 @@ pub fn parse_frozen_text(line: &str) -> Option<FrozenTextEvent> {
         return Some(FrozenTextEvent::PrimingState(true));
     }
 
+    // [flowrate] t0: 21.50, t1: 22.44  (emitted every 10s; return water loop temps for left/right)
+    if let Some(rest) = s.strip_prefix("[flowrate]") {
+        let t0: f32 = extract_after(rest, "t0:")?.parse().ok()?;
+        let t1: f32 = extract_after(rest, "t1:")?.parse().ok()?;
+        return Some(FrozenTextEvent::FlowrateTemps {
+            left_c: t0,
+            right_c: t1,
+        });
+    }
+
     // temps 27.00 27.06 26.62 27.00
     if let Some(rest) = s.strip_prefix("temps ") {
         let vals: Vec<f32> = rest
@@ -285,6 +298,13 @@ mod tests {
             parse_frozen_text("FW: temps 27.00 27.06 26.62 27.00"),
             Some(FrozenTextEvent::RawTemps([27.00, 27.06, 26.62, 27.00]))
         );
+        assert_eq!(
+            parse_frozen_text("FW: [flowrate] t0: 21.50, t1: 22.44"),
+            Some(FrozenTextEvent::FlowrateTemps {
+                left_c: 21.50,
+                right_c: 22.44,
+            })
+        );
     }
 
     #[test]
@@ -296,6 +316,18 @@ mod tests {
                 left_c: 25.50,
                 right_c: 26.75,
                 heatsink_c: 23.00,
+            }))
+        );
+        // Live Pod 4 14-byte 0xC1 capture: c1 00 01 0808 02 11f8 03 1187 04 0bc4
+        let pod4_c1 = parse_packet(&[
+            0xC1, 0x00, 0x01, 0x08, 0x08, 0x02, 0x11, 0xF8, 0x03, 0x11, 0x87, 0x04, 0x0B, 0xC4,
+        ]);
+        assert_eq!(
+            pod4_c1,
+            Some(FrozenPacket::Temperatures(FrozenTemperatures {
+                left_c: 20.56,
+                right_c: 46.00,
+                heatsink_c: 30.12,
             }))
         );
     }

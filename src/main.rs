@@ -102,6 +102,10 @@ async fn main() {
         hardware::uart::spawn(cfg.hardware.clone(), hw_rx, evt_tx);
     }
 
+    // Reconcile Frozen MCU thermal state immediately on startup so neither side can stay
+    // silently running (or silently off) out of sync with nocturne across restarts.
+    state.sync_initial_thermal().await;
+
     // Apply initial LED mode
     match cfg.led.mode {
         LedMode::Off => {
@@ -183,11 +187,45 @@ async fn main() {
                         }
                         HardwareEvent::Temperatures(t) => {
                             let mut g = evt_state.inner.write().await;
-                            g.left.current_temp_c = Some(t.left_c);
-                            g.left.current_temp_f = Some((c_to_f(t.left_c) * 10.0).round() / 10.0);
-                            g.right.current_temp_c = Some(t.right_c);
-                            g.right.current_temp_f = Some((c_to_f(t.right_c) * 10.0).round() / 10.0);
+                            g.left.supply_temp_c = Some(t.left_c);
+                            g.right.supply_temp_c = Some(t.right_c);
                             g.hardware.heatsink_c = Some(t.heatsink_c);
+                            // On Pod 4, `[flowrate] t0/t1` reports the actual mattress return water
+                            // loop while `0x41`/`0xC1` reports the TEC-outlet supply thermistor inside
+                            // the ~45°C hub (which bakes up to ~115°F when a pump is idle). Prefer
+                            // `return_temp_c` whenever available, and only fall back to supply temp
+                            // when actively running (or in mock mode / Pod 3 without flowrate).
+                            if g.left.return_temp_c.is_none() && (g.left.is_on || mock_mode) {
+                                g.left.current_temp_c = Some(t.left_c);
+                                g.left.current_temp_f = Some((c_to_f(t.left_c) * 10.0).round() / 10.0);
+                            }
+                            if g.right.return_temp_c.is_none() && (g.right.is_on || mock_mode) {
+                                g.right.current_temp_c = Some(t.right_c);
+                                g.right.current_temp_f = Some((c_to_f(t.right_c) * 10.0).round() / 10.0);
+                            }
+                            if g.left.return_temp_c.is_none()
+                                && g.right.return_temp_c.is_none()
+                                && evt_state.raw_tx.receiver_count() > 0
+                            {
+                                let _ = evt_state.raw_tx.send(RawSensorEvent::Thermal {
+                                    ts: chrono::Utc::now().timestamp_millis(),
+                                    left_on: g.left.is_on,
+                                    left_target_f: g.left.target_temp_f,
+                                    left_temp_f: g.left.current_temp_f,
+                                    right_on: g.right.is_on,
+                                    right_target_f: g.right.target_temp_f,
+                                    right_temp_f: g.right.current_temp_f,
+                                });
+                            }
+                        }
+                        HardwareEvent::FlowrateTemps { left_c, right_c } => {
+                            let mut g = evt_state.inner.write().await;
+                            g.left.return_temp_c = Some(left_c);
+                            g.left.current_temp_c = Some(left_c);
+                            g.left.current_temp_f = Some((c_to_f(left_c) * 10.0).round() / 10.0);
+                            g.right.return_temp_c = Some(right_c);
+                            g.right.current_temp_c = Some(right_c);
+                            g.right.current_temp_f = Some((c_to_f(right_c) * 10.0).round() / 10.0);
                             if evt_state.raw_tx.receiver_count() > 0 {
                                 let _ = evt_state.raw_tx.send(RawSensorEvent::Thermal {
                                     ts: chrono::Utc::now().timestamp_millis(),
@@ -206,11 +244,7 @@ async fn main() {
                                 let prev = g.hardware.water_tank_present;
                                 g.hardware.water_tank_present = Some(v);
                                 if prev != Some(v) {
-                                    Some(PersistedState {
-                                        presence_baseline: g.hardware.cap_baseline.clone(),
-                                        capwater: g.hardware.capwater.clone(),
-                                        water_tank_present: Some(v),
-                                    })
+                                    Some(g.to_persisted())
                                 } else {
                                     None
                                 }
@@ -224,12 +258,8 @@ async fn main() {
                             let snap: crate::state::CapWaterSnapshot = cw.into();
                             let ps = {
                                 let mut g = evt_state.inner.write().await;
-                                g.hardware.capwater = Some(snap.clone());
-                                PersistedState {
-                                    presence_baseline: g.hardware.cap_baseline.clone(),
-                                    capwater: Some(snap),
-                                    water_tank_present: g.hardware.water_tank_present,
-                                }
+                                g.hardware.capwater = Some(snap);
+                                g.to_persisted()
                             };
                             ps.save_atomic(&state_path);
                             force_broadcast = true;
@@ -275,12 +305,8 @@ async fn main() {
                                 tracing::info!(zones = ?bl.zones, "Presence calibration complete");
                                 let ps = {
                                     let mut g = evt_state.inner.write().await;
-                                    g.hardware.cap_baseline = Some(bl.clone());
-                                    PersistedState {
-                                        presence_baseline: Some(bl),
-                                        capwater: g.hardware.capwater.clone(),
-                                        water_tank_present: g.hardware.water_tank_present,
-                                    }
+                                    g.hardware.cap_baseline = Some(bl);
+                                    g.to_persisted()
                                 };
                                 ps.save_atomic(&state_path);
                                 force_broadcast = true;

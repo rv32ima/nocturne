@@ -783,11 +783,20 @@ function renderHardwareView() {
   if (!state) return;
   const hw = state.hardware;
 
+  const fmtLoop = (rt) => {
+    if (rt.current_temp_c == null) return "—";
+    const base = `${rt.current_temp_c.toFixed(2)} °C`;
+    if (rt.is_on && rt.return_temp_c != null && rt.supply_temp_c != null) {
+      return `${base} <span style="font-size:12px;color:var(--ink-dim);font-weight:400;">· TEC ${rt.supply_temp_c.toFixed(1)}°</span>`;
+    }
+    return base;
+  };
+
   document.getElementById("panel-vitals").innerHTML = `
     <div class="panel-title"><span>Thermal & Hub Vitals</span><span class="panel-title-meta">Uptime ${Math.floor(state.uptime_secs / 60)}m</span></div>
     <div class="metrics-grid">
-      <div class="metric-box"><div class="metric-label">${state.config.left.name} water loop</div><div class="metric-val">${state.left.current_temp_c != null ? state.left.current_temp_c.toFixed(2) + " °C" : "—"}</div></div>
-      <div class="metric-box"><div class="metric-label">${state.config.right.name} water loop</div><div class="metric-val">${state.right.current_temp_c != null ? state.right.current_temp_c.toFixed(2) + " °C" : "—"}</div></div>
+      <div class="metric-box"><div class="metric-label">${state.config.left.name} water loop</div><div class="metric-val">${fmtLoop(state.left)}</div></div>
+      <div class="metric-box"><div class="metric-label">${state.config.right.name} water loop</div><div class="metric-val">${fmtLoop(state.right)}</div></div>
       <div class="metric-box"><div class="metric-label">Heatsink</div><div class="metric-val">${hw.heatsink_c != null ? hw.heatsink_c.toFixed(1) + " °C" : "—"}</div></div>
       <div class="metric-box"><div class="metric-label">Hub dew point</div><div class="metric-val">${hw.condensation ? hw.condensation.dew_point_c.toFixed(1) + " °C" : "—"}</div></div>
       <div class="metric-box"><div class="metric-label">Top / bottom fan</div><div class="metric-val">${hw.top_fan_rpm ?? "—"} / ${hw.bottom_fan_rpm ?? "—"} rpm</div></div>

@@ -74,7 +74,13 @@ pub fn spawn(
                     temp_f,
                 } => {
                     let frame = frozen::set_target_temperature(side, enabled, f_to_centi(temp_f));
-                    let _ = frozen_tx.send(FrozenAction::SetTarget { side, frame }).await;
+                    let _ = frozen_tx
+                        .send(FrozenAction::SetTarget {
+                            side,
+                            enabled,
+                            frame,
+                        })
+                        .await;
                 }
                 HardwareCmd::Prime => {
                     let _ = frozen_tx.send(FrozenAction::Raw(frozen::prime())).await;
@@ -125,6 +131,7 @@ pub fn spawn(
 enum FrozenAction {
     SetTarget {
         side: crate::config::Side,
+        enabled: bool,
         frame: Vec<u8>,
     },
     Raw(Vec<u8>),
@@ -155,8 +162,8 @@ async fn run_frozen_loop(
     let mut backoff = Duration::from_secs(2);
     // Keep last target frames across reconnects & periodic 10s refreshes so Frozen's
     // thermal watchdog never turns off heating/cooling overnight.
-    let mut last_left_target: Option<Vec<u8>> = None;
-    let mut last_right_target: Option<Vec<u8>> = None;
+    let mut last_left_target: Option<(bool, Vec<u8>)> = None;
+    let mut last_right_target: Option<(bool, Vec<u8>)> = None;
     loop {
         let opened = tokio_serial::new(&port_path, baud)
             .timeout(Duration::from_millis(500))
@@ -179,9 +186,15 @@ async fn run_frozen_loop(
         let mut last_rx = Instant::now();
         let mut link_up = false;
 
-        // Wake sequence: ping + request temperatures.
+        // Wake sequence: ping + request temperatures + re-sync any cached side targets.
         let _ = port.write_all(&frozen::ping()).await;
         let _ = port.write_all(&frozen::get_temperatures()).await;
+        if let Some((_, ref f)) = last_left_target {
+            let _ = port.write_all(f).await;
+        }
+        if let Some((_, ref f)) = last_right_target {
+            let _ = port.write_all(f).await;
+        }
         let _ = port.flush().await;
 
         let mut poll_tick = time::interval(Duration::from_secs(10));
@@ -228,6 +241,9 @@ async fn run_frozen_loop(
                                                     FrozenTextEvent::SolenoidAmps(a) => HardwareEvent::SolenoidAmps(a),
                                                     FrozenTextEvent::PrimingState(p) => HardwareEvent::PrimingState(p),
                                                     FrozenTextEvent::RawTemps(t) => HardwareEvent::RawFrozenTemps(t),
+                                                    FrozenTextEvent::FlowrateTemps { left_c, right_c } => {
+                                                        HardwareEvent::FlowrateTemps { left_c, right_c }
+                                                    }
                                                 };
                                                 let _ = evt_tx.try_send(hw_ev);
                                             }
@@ -246,10 +262,10 @@ async fn run_frozen_loop(
                 }
                 Some(action) = tx_rx.recv() => {
                     let frame = match action {
-                        FrozenAction::SetTarget { side, frame } => {
+                        FrozenAction::SetTarget { side, enabled, frame } => {
                             match side {
-                                crate::config::Side::Left => last_left_target = Some(frame.clone()),
-                                crate::config::Side::Right => last_right_target = Some(frame.clone()),
+                                crate::config::Side::Left => last_left_target = Some((enabled, frame.clone())),
+                                crate::config::Side::Right => last_right_target = Some((enabled, frame.clone())),
                             }
                             frame
                         }
@@ -266,10 +282,10 @@ async fn run_frozen_loop(
                         tracing::warn!(error = %e, "Frozen UART temp poll write failed");
                         break;
                     }
-                    if let Some(ref f) = last_left_target {
+                    if let Some((true, ref f)) = last_left_target {
                         let _ = port.write_all(f).await;
                     }
-                    if let Some(ref f) = last_right_target {
+                    if let Some((true, ref f)) = last_right_target {
                         let _ = port.write_all(f).await;
                     }
                     let _ = port.flush().await;

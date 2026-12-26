@@ -60,6 +60,10 @@ pub enum HardwareEvent {
     SolenoidAmps(f32),
     PrimingState(bool),
     RawFrozenTemps([f32; 4]),
+    FlowrateTemps {
+        left_c: f32,
+        right_c: f32,
+    },
     Ambient(AmbientReading),
     Capacitance(CapacitanceZones),
     Piezo(PiezoBatch),
