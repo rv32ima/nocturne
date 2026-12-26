@@ -269,7 +269,7 @@ def health_get(access_token: str, path: str, params: Optional[Dict[str, str]] = 
 FILTER_FIELD = {
     "sleep": "sleep.interval.end_time",
     "heart-rate": "heart_rate.sample_time.physical_time",
-    "exercise": "exercise.interval.end_time",
+    "exercise": "exercise.interval.start_time",
     "active-zone-minutes": "active_zone_minutes.interval.start_time",
     "steps": "steps.interval.start_time",
     "active-minutes": "active_minutes.interval.start_time",
