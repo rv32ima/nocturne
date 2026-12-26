@@ -87,6 +87,10 @@ pub fn spawn(
                         })
                         .await;
                 }
+                HardwareCmd::SetFrozenFastMode(fast) => {
+                    let frame = frozen::set_pid_mode(fast);
+                    let _ = frozen_tx.send(FrozenAction::SetFastMode(frame)).await;
+                }
                 HardwareCmd::Prime => {
                     let _ = frozen_tx.send(FrozenAction::Raw(frozen::prime())).await;
                 }
@@ -139,6 +143,7 @@ enum FrozenAction {
         enabled: bool,
         frame: Vec<u8>,
     },
+    SetFastMode(Vec<u8>),
     Raw(Vec<u8>),
 }
 
@@ -169,6 +174,7 @@ async fn run_frozen_loop(
     // thermal watchdog never turns off heating/cooling overnight.
     let mut last_left_target: Option<(bool, Vec<u8>)> = None;
     let mut last_right_target: Option<(bool, Vec<u8>)> = None;
+    let mut last_fast_mode: Option<Vec<u8>> = None;
     loop {
         let opened = tokio_serial::new(&port_path, baud)
             .timeout(Duration::from_millis(500))
@@ -194,6 +200,9 @@ async fn run_frozen_loop(
         // Wake sequence: ping + request temperatures + re-sync any cached side targets.
         let _ = port.write_all(&frozen::ping()).await;
         let _ = port.write_all(&frozen::get_temperatures()).await;
+        if let Some(ref f) = last_fast_mode {
+            let _ = port.write_all(f).await;
+        }
         if let Some((_, ref f)) = last_left_target {
             let _ = port.write_all(f).await;
         }
@@ -269,6 +278,10 @@ async fn run_frozen_loop(
                                 crate::config::Side::Left => last_left_target = Some((enabled, frame.clone())),
                                 crate::config::Side::Right => last_right_target = Some((enabled, frame.clone())),
                             }
+                            frame
+                        }
+                        FrozenAction::SetFastMode(frame) => {
+                            last_fast_mode = Some(frame.clone());
                             frame
                         }
                         FrozenAction::Raw(frame) => frame,

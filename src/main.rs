@@ -193,6 +193,12 @@ async fn main() {
                             g.left.supply_temp_c = Some(t.left_c);
                             g.right.supply_temp_c = Some(t.right_c);
                             g.hardware.heatsink_c = Some(t.heatsink_c);
+                            g.hardware.raw_temps_c = Some([
+                                t.left_c,
+                                t.right_c,
+                                t.heatsink_c,
+                                t.hub_ambient_c.unwrap_or(0.0),
+                            ]);
                             // On Pod 4, `[flowrate] t0/t1` reports the actual mattress return water
                             // loop while `0x41`/`0xC1` reports the TEC-outlet supply thermistor inside
                             // the ~45°C hub (which bakes up to ~115°F when a pump is idle). Prefer

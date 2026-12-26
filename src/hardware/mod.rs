@@ -14,6 +14,7 @@ pub enum HardwareCmd {
         enabled: bool,
         temp_f: f32,
     },
+    SetFrozenFastMode(bool),
     Prime,
     #[allow(dead_code)]
     RequestTemperatures,

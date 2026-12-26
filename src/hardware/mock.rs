@@ -87,6 +87,15 @@ pub fn spawn(mut cmd_rx: mpsc::Receiver<HardwareCmd>, evt_tx: mpsc::Sender<Hardw
                                 line: format!("FW: target[{}] enabled={} {:.2}C", side.as_str(), enabled, c),
                             });
                         }
+                        HardwareCmd::SetFrozenFastMode(fast) => {
+                            let _ = evt_tx.try_send(HardwareEvent::McuLog {
+                                source: "frozen",
+                                line: format!(
+                                    "FW: [cmd] modes: pid normal/fast {}",
+                                    if fast { "enabled" } else { "disabled" }
+                                ),
+                            });
+                        }
                         HardwareCmd::Prime => {
                             priming_ticks = 12;
                             let _ = evt_tx.try_send(HardwareEvent::PrimingState(true));
@@ -100,6 +109,7 @@ pub fn spawn(mut cmd_rx: mpsc::Receiver<HardwareCmd>, evt_tx: mpsc::Sender<Hardw
                                 left_c: left_curr_c,
                                 right_c: right_curr_c,
                                 heatsink_c,
+                                hub_ambient_c: Some(22.5),
                             }));
                         }
                         HardwareCmd::Vibrate { side, intensity_pct, pattern, duration_secs } => {
@@ -189,6 +199,7 @@ pub fn spawn(mut cmd_rx: mpsc::Receiver<HardwareCmd>, evt_tx: mpsc::Sender<Hardw
                         left_c: (left_curr_c * 100.0).round() / 100.0,
                         right_c: (right_curr_c * 100.0).round() / 100.0,
                         heatsink_c: (heatsink_c * 100.0).round() / 100.0,
+                        hub_ambient_c: Some((ambient_c * 100.0).round() / 100.0),
                     }));
 
                     let top_rpm = if left_on || right_on { (420.0 + load * 110.0) as u16 } else { 0 };

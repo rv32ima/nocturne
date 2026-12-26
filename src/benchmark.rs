@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_HEAT_SECS: u64 = 360; // 6 min dual heat @ 110°F
 pub const DEFAULT_COOL_SECS: u64 = 720; // 12 min dual cool @ 55°F
-pub const MAX_SAFE_HEATSINK_C: f32 = 48.0;
+pub const MAX_SAFE_HEATSINK_C: f32 = 62.0;
 pub const HEAT_TARGET_F: f32 = 110.0;
 pub const COOL_TARGET_F: f32 = 55.0;
 
@@ -315,7 +315,7 @@ fn evaluate_health(
     let mut notes = Vec::new();
     if status != "completed" {
         if status == "aborted_heatsink" {
-            notes.push("Aborted: heatsink exceeded 48°C safety cap — check vents & fans".into());
+            notes.push("Aborted: heatsink exceeded 62°C safety cap — check vents & fans".into());
             return ("degraded".into(), notes);
         }
         notes.push(format!("Test ended early ({status})"));
@@ -326,12 +326,12 @@ fn evaluate_health(
     let mut fair = false;
 
     if let Some(hs) = peak_hs_c {
-        if hs >= 43.0 {
+        if hs >= 54.0 {
             degraded = true;
             notes.push(format!(
                 "Peak heatsink {hs:.1}°C is very hot — clean intake vents or improve clearance"
             ));
-        } else if hs >= 38.5 {
+        } else if hs >= 47.0 {
             fair = true;
             notes.push(format!(
                 "Peak heatsink {hs:.1}°C ran warm under full dual load"
@@ -438,12 +438,12 @@ mod tests {
         assert!(res.delta_below_ambient_left_f.unwrap() > 13.0);
         assert!(res.asymmetry_f.unwrap() < 1.5);
 
-        // Clogged vents + airlock: hot 45°C heatsink, 5.5°F L/R gap, weak cooling -> degraded
+        // Clogged vents + airlock: hot 56°C heatsink, 5.5°F L/R gap, weak cooling -> degraded
         let mut bad = BenchmarkAccumulator::new(t0, 360, 720);
         bad.record_sample(0, "heating", Some(75.0), Some(75.0), Some(26.0), Some(1200), Some(75.0));
         bad.record_sample(360, "heating", Some(102.0), Some(102.0), Some(24.0), Some(1400), Some(75.0));
-        bad.record_sample(660, "cooling", Some(82.0), Some(76.0), Some(45.2), Some(2800), Some(75.0));
-        bad.record_sample(1080, "cooling", Some(73.0), Some(67.0), Some(45.2), Some(2800), Some(75.0));
+        bad.record_sample(660, "cooling", Some(82.0), Some(76.0), Some(56.2), Some(2800), Some(75.0));
+        bad.record_sample(1080, "cooling", Some(73.0), Some(67.0), Some(56.2), Some(2800), Some(75.0));
         let bad_res = bad.finalize(t0 + Duration::seconds(1080), "completed");
         assert_eq!(bad_res.grade, "degraded");
         assert!(bad_res.notes.len() >= 3);

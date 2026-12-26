@@ -329,8 +329,8 @@ impl ThermalCascade {
     const SOLO_MIN_TRIM_F: f32 = -3.5;
     const DUAL_MIN_TRIM_F: f32 = -1.5;
     const MAX_TRIM_F: f32 = 4.0;
-    const HEATSINK_TAPER_START_C: f32 = 33.0;
-    const HEATSINK_TAPER_ZERO_C: f32 = 38.0;
+    const HEATSINK_TAPER_START_C: f32 = 44.0;
+    const HEATSINK_TAPER_ZERO_C: f32 = 52.0;
     const DEW_MARGIN_F: f32 = 3.0;
     const SEND_HYSTERESIS_F: f32 = 0.25;
 
@@ -749,6 +749,10 @@ impl AppState {
                 g.right.target_temp_f,
             )
         };
+        let _ = self
+            .hw_tx
+            .send(HardwareCmd::SetFrozenFastMode(false))
+            .await;
         let _ = self
             .hw_tx
             .send(HardwareCmd::SetTargetTemp {
@@ -1462,8 +1466,9 @@ impl AppState {
         tracing::info!(
             heat_secs = heat,
             cool_secs = cool,
-            "Starting thermal benchmark (heating phase)"
+            "Starting thermal benchmark (enabling Frozen fast mode, heating phase)"
         );
+        let _ = self.hw_tx.send(HardwareCmd::SetFrozenFastMode(true)).await;
         for side in [Side::Left, Side::Right] {
             let _ = self
                 .hw_tx
@@ -1606,8 +1611,9 @@ impl AppState {
         };
 
         if let Some((prev_l, prev_r, ps, path)) = restore {
-            tracing::info!(status, "Thermal benchmark finished; restoring both sides off");
+            tracing::info!(status, "Thermal benchmark finished; disabling Frozen fast mode & restoring both sides off");
             ps.save_atomic(&path);
+            let _ = self.hw_tx.send(HardwareCmd::SetFrozenFastMode(false)).await;
             let _ = self
                 .hw_tx
                 .send(HardwareCmd::SetTargetTemp {
@@ -1779,7 +1785,7 @@ mod tests {
             "expected dual-cooling cap at 67.5 F, got {w_dual}"
         );
 
-        // Hot heatsink (38 C) backs off cooling trim completely to 0 F (69.0 F).
+        // Hot heatsink (52 C) backs off cooling trim completely to 0 F (69.0 F).
         let w_hot = c
             .step(
                 t0 + Duration::from_secs(320),
@@ -1789,12 +1795,12 @@ mod tests {
                 Some(70.0),
                 Some(52.5),
                 false,
-                Some(38.0),
+                Some(52.0),
             )
             .expect("heatsink backoff update");
         assert!(
             (w_hot - 69.0).abs() <= 0.1,
-            "expected 38C heatsink backoff to 69.0 F, got {w_hot}"
+            "expected 52C heatsink backoff to 69.0 F, got {w_hot}"
         );
 
         // Dew point floor: if dew point is 64.5 F, floor is 67.5 F (64.5 + 3 F margin).

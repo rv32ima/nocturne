@@ -36,6 +36,15 @@ pub fn prime() -> Vec<u8> {
     encode_frame(&[0x52])
 }
 
+/// Set Frozen MCU PID / performance mode (`0x44`).
+/// Bits `[2:0]` select the PID mode (`0` = normal, `1` = pillow); bit `3` (`0x08`) enables
+/// `fast` mode (max performance mode + fast TEC ramp).
+pub fn set_pid_mode(fast: bool) -> Vec<u8> {
+    let mode: u32 = if fast { 0x08 } else { 0x00 };
+    let b = mode.to_be_bytes();
+    encode_frame(&[0x44, b[0], b[1], b[2], b[3]])
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McuMode {
     Bootloader,
@@ -47,6 +56,7 @@ pub struct FrozenTemperatures {
     pub left_c: f32,
     pub right_c: f32,
     pub heatsink_c: f32,
+    pub hub_ambient_c: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,12 +111,16 @@ pub fn parse_packet(payload: &[u8]) -> Option<FrozenPacket> {
             }
         }
         0x90 => Some(FrozenPacket::JumpAck),
+        // Pod 4 unsolicited 9-byte `0x41` push orders the last two fields as [ambient, heatsink],
+        // opposite of `0xC1` (which tags 3=tempHeatsink, 4=tempAmbient). Verified live on Pod 4.
         0x41 if payload.len() == 9 => Some(FrozenPacket::Temperatures(FrozenTemperatures {
             left_c: u16::from_be_bytes([payload[1], payload[2]]) as f32 / 100.0,
             right_c: u16::from_be_bytes([payload[3], payload[4]]) as f32 / 100.0,
-            heatsink_c: u16::from_be_bytes([payload[5], payload[6]]) as f32 / 100.0,
+            heatsink_c: u16::from_be_bytes([payload[7], payload[8]]) as f32 / 100.0,
+            hub_ambient_c: Some(u16::from_be_bytes([payload[5], payload[6]]) as f32 / 100.0),
         })),
-        // Pod 4 returns 14 bytes (4 sensors: 1=tempLeft, 2=tempRight, 3=tempAmbient, 4=tempHeatsink);
+        // Pod 4 returns 14 bytes (4 sensors matching firmware-frozen.bbin order:
+        // 1=tempLeft, 2=tempRight, 3=tempHeatsink, 4=tempAmbient);
         // Pod 3 returns 27 bytes with the same leading 4 sensor entries.
         0xC1 if payload.len() >= 14
             && payload[1] == 0
@@ -118,7 +132,10 @@ pub fn parse_packet(payload: &[u8]) -> Option<FrozenPacket> {
             Some(FrozenPacket::Temperatures(FrozenTemperatures {
                 left_c: u16::from_be_bytes([payload[3], payload[4]]) as f32 / 100.0,
                 right_c: u16::from_be_bytes([payload[6], payload[7]]) as f32 / 100.0,
-                heatsink_c: u16::from_be_bytes([payload[12], payload[13]]) as f32 / 100.0,
+                heatsink_c: u16::from_be_bytes([payload[9], payload[10]]) as f32 / 100.0,
+                hub_ambient_c: Some(
+                    u16::from_be_bytes([payload[12], payload[13]]) as f32 / 100.0,
+                ),
             }))
         }
         0x07 if payload.len() >= 3 => {
@@ -309,13 +326,14 @@ mod tests {
 
     #[test]
     fn parses_binary_temperature_update() {
-        let pkt = parse_packet(&[0x41, 0x09, 0xF6, 0x0A, 0x73, 0x08, 0xFC, 0x09, 0x00]);
+        let pkt = parse_packet(&[0x41, 0x09, 0xF6, 0x0A, 0x73, 0x08, 0xFC, 0x0B, 0x8C]);
         assert_eq!(
             pkt,
             Some(FrozenPacket::Temperatures(FrozenTemperatures {
                 left_c: 25.50,
                 right_c: 26.75,
-                heatsink_c: 23.00,
+                heatsink_c: 29.56,
+                hub_ambient_c: Some(23.00),
             }))
         );
         // Live Pod 4 14-byte 0xC1 capture: c1 00 01 0808 02 11f8 03 1187 04 0bc4
@@ -327,8 +345,15 @@ mod tests {
             Some(FrozenPacket::Temperatures(FrozenTemperatures {
                 left_c: 20.56,
                 right_c: 46.00,
-                heatsink_c: 30.12,
+                heatsink_c: 44.87,
+                hub_ambient_c: Some(30.12),
             }))
         );
+        // 0x44 set_pid_mode frames
+        let fast = set_pid_mode(true);
+        let normal = set_pid_mode(false);
+        assert_ne!(fast, normal);
+        assert!(fast.windows(5).any(|w| w == [0x44, 0x00, 0x00, 0x00, 0x08]));
+        assert!(normal.windows(5).any(|w| w == [0x44, 0x00, 0x00, 0x00, 0x00]));
     }
 }
