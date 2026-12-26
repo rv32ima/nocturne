@@ -19,6 +19,14 @@ pub fn set_sensor_power(bus_path: &Path, enabled: bool) -> Result<(), String> {
     set_sensor_power_impl(bus_path, enabled)
 }
 
+/// Ensure Pod 4 PCAL6416A (`0x20`) GPIO expander has released Frozen MCU & SensorPower on cold
+/// boot (when stock `capybara` is disabled, PCAL6416A powers up with `CFG0=0xFF, CFG1=0x75`,
+/// keeping Frozen disabled until `OUT0=0xFC, OUT1=0x3F, CFG0=0xFD, CFG1=0x31` are configured).
+/// No-op if already configured so warm daemon restarts never disturb running MCUs.
+pub fn init_gpio_expander(bus_path: &Path) -> Result<bool, String> {
+    init_gpio_expander_impl(bus_path)
+}
+
 #[cfg(target_os = "linux")]
 fn set_rgb_impl(bus_path: &Path, enabled: bool, r: u8, g: u8, b: u8) -> Result<(), String> {
     use i2cdev::core::I2CDevice;
@@ -89,6 +97,34 @@ fn set_sensor_power_impl(bus_path: &Path, enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn init_gpio_expander_impl(bus_path: &Path) -> Result<bool, String> {
+    use i2cdev::core::I2CDevice;
+    use i2cdev::linux::LinuxI2CDevice;
+
+    const PCAL6416A_ADDR: u16 = 0x20;
+    const REG_OUT0: u8 = 0x02;
+    const REG_OUT1: u8 = 0x03;
+    const REG_CFG0: u8 = 0x06;
+    const REG_CFG1: u8 = 0x07;
+
+    let mut dev = LinuxI2CDevice::new(bus_path, PCAL6416A_ADDR).map_err(|e| e.to_string())?;
+    let cfg0 = dev.smbus_read_byte_data(REG_CFG0).map_err(|e| e.to_string())?;
+    let cfg1 = dev.smbus_read_byte_data(REG_CFG1).map_err(|e| e.to_string())?;
+    if cfg0 == 0xFD && cfg1 == 0x31 {
+        return Ok(false);
+    }
+    dev.smbus_write_byte_data(REG_OUT0, 0xFC)
+        .map_err(|e| e.to_string())?;
+    dev.smbus_write_byte_data(REG_OUT1, 0x3F)
+        .map_err(|e| e.to_string())?;
+    dev.smbus_write_byte_data(REG_CFG0, 0xFD)
+        .map_err(|e| e.to_string())?;
+    dev.smbus_write_byte_data(REG_CFG1, 0x31)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 #[cfg(not(target_os = "linux"))]
 fn set_rgb_impl(bus_path: &Path, enabled: bool, r: u8, g: u8, b: u8) -> Result<(), String> {
     tracing::debug!(
@@ -110,4 +146,9 @@ fn set_sensor_power_impl(bus_path: &Path, enabled: bool) -> Result<(), String> {
         "I2C SensorPower stub (non-Linux host)"
     );
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn init_gpio_expander_impl(_bus_path: &Path) -> Result<bool, String> {
+    Ok(false)
 }

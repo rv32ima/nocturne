@@ -176,47 +176,50 @@ def extract_epochs(archive_path: Path, side: str, epoch_secs: int = 30) -> List[
         epochs.append(feats)
 
     opener = gzip.open if archive_path.suffix == ".gz" else open
-    with opener(archive_path, "rt", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ev = json.loads(line)
-            except Exception:
-                continue
-            ts = ev.get("ts")
-            if not isinstance(ts, (int, float)):
-                continue
-            bucket = int(ts // (epoch_secs * 1000))
-            if cur_bucket is not None and bucket != cur_bucket:
-                flush(cur_bucket)
-                piezo.clear()
-                cap_rows.clear()
-                hrs.clear()
-                brs.clear()
-                pres_hits = 0
-                cap_hits = 0
-            cur_bucket = bucket
+    try:
+        with opener(archive_path, "rt", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                ts = ev.get("ts")
+                if not isinstance(ts, (int, float)):
+                    continue
+                bucket = int(ts // (epoch_secs * 1000))
+                if cur_bucket is not None and bucket != cur_bucket:
+                    flush(cur_bucket)
+                    piezo.clear()
+                    cap_rows.clear()
+                    hrs.clear()
+                    brs.clear()
+                    pres_hits = 0
+                    cap_hits = 0
+                cur_bucket = bucket
 
-            kind = ev.get("t")
-            if kind == "piezo":
-                hz = float(ev.get("hz", 50.0))
-                arr = ev.get("l" if side == "left" else "r") or []
-                piezo.extend(float(v) for v in arr)
-            elif kind == "cap":
-                cap_hits += 1
-                z = ev.get("z")
-                if isinstance(z, list) and len(z) == 6:
-                    cap_rows.append([int(v) for v in z])
-                if bool(ev.get("lp" if side == "left" else "rp")):
-                    pres_hits += 1
-                hr = ev.get("lhr" if side == "left" else "rhr")
-                br = ev.get("lbr" if side == "left" else "rbr")
-                if hr is not None:
-                    hrs.append(float(hr))
-                if br is not None:
-                    brs.append(float(br))
+                kind = ev.get("t")
+                if kind == "piezo":
+                    hz = float(ev.get("hz", 50.0))
+                    arr = ev.get("l" if side == "left" else "r") or []
+                    piezo.extend(float(v) for v in arr)
+                elif kind == "cap":
+                    cap_hits += 1
+                    z = ev.get("z")
+                    if isinstance(z, list) and len(z) == 6:
+                        cap_rows.append([int(v) for v in z])
+                    if bool(ev.get("lp" if side == "left" else "rp")):
+                        pres_hits += 1
+                    hr = ev.get("lhr" if side == "left" else "rhr")
+                    br = ev.get("lbr" if side == "left" else "rbr")
+                    if hr is not None:
+                        hrs.append(float(hr))
+                    if br is not None:
+                        brs.append(float(br))
+    except EOFError:
+        pass
 
     if cur_bucket is not None:
         flush(cur_bucket)

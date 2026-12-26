@@ -171,6 +171,7 @@ async fn main() {
         let mut last_nominal_hz: u32 = 200;
         let mut piezo_decim_idx: usize = 0;
         let mut last_broadcast = Instant::now() - Duration::from_secs(10);
+        let mut wake_empty_since: [Option<Instant>; 2] = [None, None];
 
         loop {
             tokio::select! {
@@ -346,8 +347,10 @@ async fn main() {
                                         g.left.fresh_br_rpm = None;
                                         g.left.fresh_br_r = None;
                                         if g.left.thermal_wake_active {
-                                            cancel_l = true;
+                                            wake_empty_since[0].get_or_insert_with(Instant::now);
                                         }
+                                    } else {
+                                        wake_empty_since[0] = None;
                                     }
                                     force_broadcast = true;
                                 }
@@ -367,10 +370,30 @@ async fn main() {
                                         g.right.fresh_br_rpm = None;
                                         g.right.fresh_br_r = None;
                                         if g.right.thermal_wake_active {
-                                            cancel_r = true;
+                                            wake_empty_since[1].get_or_insert_with(Instant::now);
                                         }
+                                    } else {
+                                        wake_empty_since[1] = None;
                                     }
                                     force_broadcast = true;
+                                }
+                                // Debounce thermal-wake bed-exit auto-cancel by 60s so a brief roll-over
+                                // presence blip during the pre-alarm ramp never aborts thermal wake.
+                                if !g.left.thermal_wake_active || g.left.present {
+                                    wake_empty_since[0] = None;
+                                } else if let Some(since) = wake_empty_since[0] {
+                                    if since.elapsed() >= Duration::from_secs(60) {
+                                        wake_empty_since[0] = None;
+                                        cancel_l = true;
+                                    }
+                                }
+                                if !g.right.thermal_wake_active || g.right.present {
+                                    wake_empty_since[1] = None;
+                                } else if let Some(since) = wake_empty_since[1] {
+                                    if since.elapsed() >= Duration::from_secs(60) {
+                                        wake_empty_since[1] = None;
+                                        cancel_r = true;
+                                    }
                                 }
                                 if evt_state.raw_tx.receiver_count() > 0 {
                                     let _ = evt_state.raw_tx.send(RawSensorEvent::Cap {

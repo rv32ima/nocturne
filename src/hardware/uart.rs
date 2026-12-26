@@ -37,14 +37,19 @@ pub fn spawn(
     let (frozen_tx, frozen_rx) = mpsc::channel::<FrozenAction>(64);
     let (sensor_tx, sensor_rx) = mpsc::channel::<SensorAction>(64);
 
+    let i2c_bus = PathBuf::from(hw_cfg.i2c_led_bus);
+    match led::init_gpio_expander(&i2c_bus) {
+        Ok(true) => tracing::info!(i2c = %i2c_bus.display(), "Initialized PCAL6416A GPIO expander for cold boot (Frozen + SensorPower enabled)"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(i2c = %i2c_bus.display(), error = %e, "Failed to check/init PCAL6416A GPIO expander"),
+    }
+
     let frozen_port = hw_cfg.frozen_port.clone();
     let frozen_baud = hw_cfg.frozen_baud;
     let frozen_evt = evt_tx.clone();
     tokio::spawn(async move {
         run_frozen_loop(frozen_port, frozen_baud, frozen_rx, frozen_evt).await;
     });
-
-    let i2c_bus = PathBuf::from(hw_cfg.i2c_led_bus);
 
     let sensor_port = hw_cfg.sensor_port.clone();
     let sensor_baud = hw_cfg.sensor_baud;
@@ -295,6 +300,8 @@ async fn run_frozen_loop(
             }
         }
 
+        let _ = port.clear(ClearBuffer::All);
+        drop(port);
         let _ = evt_tx.send(HardwareEvent::FrozenLink(false)).await;
         if started.elapsed() > Duration::from_secs(60) {
             backoff = Duration::from_secs(2);
@@ -465,7 +472,10 @@ async fn run_sensor_loop(
 
         // 2. If completely silent at firmware baud, close & reopen cleanly at 38400
         // (matching frankenfirmware 0x118ae0 — never blast 921600 bytes into a 38400 bootloader!).
+        // Always flush kernel TX/RX buffers before dropping a SerialStream so Linux close(fd)
+        // never blocks 30s in tty_wait_until_sent if a UART TX FIFO is stalled.
         if !link_up {
+            let _ = port.clear(ClearBuffer::All);
             drop(port);
             let mut bootloader_answered = false;
             if let Ok(mut bl_port) = tokio_serial::new(&port_path, BOOTLOADER_BAUD)
@@ -473,6 +483,7 @@ async fn run_sensor_loop(
                 .open_native_async()
             {
                 bootloader_answered = run_bootloader_handshake(&mut bl_port, &mut read_buf).await;
+                let _ = bl_port.clear(ClearBuffer::All);
             }
 
             // 3. If still completely silent (e.g. wedged after 60s watchdog reset), power-cycle
@@ -501,6 +512,7 @@ async fn run_sensor_loop(
                         time::sleep(Duration::from_millis(250)).await;
                         bootloader_answered =
                             run_bootloader_handshake(&mut bl_port, &mut read_buf).await;
+                        let _ = bl_port.clear(ClearBuffer::All);
                     }
                 }
             }
@@ -736,6 +748,8 @@ async fn run_sensor_loop(
             }
         }
 
+        let _ = port.clear(ClearBuffer::All);
+        drop(port);
         let _ = evt_tx.send(HardwareEvent::SensorLink(false)).await;
         if started.elapsed() > Duration::from_secs(60) {
             backoff = Duration::from_secs(2);

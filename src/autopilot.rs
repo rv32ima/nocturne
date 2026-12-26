@@ -606,9 +606,13 @@ impl AdaptiveSideState {
         if self.sleep_onset_at.is_none() {
             let hr_settled = match (hr_stats, self.baseline_hr) {
                 (Some((mean, std)), Some(base)) => mean <= base - 1.5 || (std < 2.2 && mot5 < 6.0),
-                _ => mot5 < 5.5 && elapsed_min >= 12,
+                _ => false,
             };
-            let asleep_signal = elapsed_min >= 8 && mot5 < 10.0 && hr_settled;
+            // Calibrated on Pod 4 overnight data: awake br_r ~0.34 vs light ~0.47 / deep ~0.68.
+            let br_settled = br_r_mean.map(|r| r >= 0.42).unwrap_or(false) && mot5 < 11.0;
+            let quiet_fallback = mot5 < 6.0 && elapsed_min >= 18;
+            let asleep_signal =
+                elapsed_min >= 8 && mot5 < 12.0 && (br_settled || hr_settled || quiet_fallback);
             if asleep_signal {
                 let since = match self.candidate_stage {
                     Some((SleepStage::Light, t)) => t,
@@ -736,22 +740,31 @@ fn classify_biometric_stage(
 
     // REM sleep: after physiological latency (~55m), body is still (atonia) while cardiorespiratory
     // variability surges OR breathing autocorrelation coherence drops (phasic REM irregularity).
-    if asleep_min >= REM_MIN_LATENCY_MINS && mot5 < 14.0 {
-        let hr_rem = match (hr_stats, baseline_hr) {
-            (Some((mean, std)), Some(base)) => std >= 2.8 || (mean >= base + 1.5 && std >= 1.6),
-            (Some((_, std)), None) => std >= 3.0,
-            _ => false,
-        };
-        let br_var_rem = br_stats.map(|(_, std)| std >= 1.25).unwrap_or(false);
-        let br_irreg_rem = br_r_mean.map(|r| r < 0.42).unwrap_or(false) && mot5 < 10.0;
+    // Guard HR-driven REM against high breathing coherence (>=0.52) so BCG HR jitter never
+    // flips metronomic Deep sleep into REM.
+    if asleep_min >= REM_MIN_LATENCY_MINS && mot5 < 12.0 {
+        let br_not_deep = br_r_mean.map(|r| r < 0.52).unwrap_or(true);
+        let hr_rem = br_not_deep
+            && match (hr_stats, baseline_hr) {
+                (Some((mean, std)), Some(base)) => {
+                    (2.8..=12.0).contains(&std) || (mean >= base + 1.5 && (1.6..=12.0).contains(&std))
+                }
+                (Some((_, std)), None) => (3.0..=12.0).contains(&std),
+                _ => false,
+            };
+        let br_var_rem = br_stats.map(|(_, std)| std >= 1.15).unwrap_or(false);
+        let br_irreg_rem = br_r_mean.map(|r| r < 0.45).unwrap_or(false) && mot5 < 9.0;
         if hr_rem || br_var_rem || br_irreg_rem {
             return SleepStage::Rem;
         }
     }
 
-    // Deep (slow-wave) sleep: rock-still body + depressed, regular HR + coherent, steady breathing
-    // (no absolute br_mean cutoff so higher-baseline breathers still enter Deep cleanly).
-    if mot5 < 8.0 {
+    // Deep (slow-wave) sleep: rock-still body + highly coherent, metronomic breathing (calibrated
+    // on Pod 4 overnight data: deep br_r ~0.68 vs light ~0.47 / awake ~0.34), or classic depressed
+    // regular HR + coherent breathing.
+    if mot5 < 10.0 {
+        let br_strong_deep = br_r_mean.map(|r| r >= 0.56).unwrap_or(false)
+            && br_stats.map(|(_, std)| std < 0.95).unwrap_or(true);
         let hr_deep = match (hr_stats, baseline_hr) {
             (Some((mean, std)), Some(base)) => mean <= base - 1.5 && std < 2.2,
             (Some((_, std)), None) => std < 1.5,
@@ -759,7 +772,7 @@ fn classify_biometric_stage(
         };
         let br_regular = br_stats.map(|(_, std)| std < 1.0).unwrap_or(true)
             && br_r_mean.map(|r| r >= 0.45).unwrap_or(true);
-        if hr_deep && br_regular {
+        if br_strong_deep || (hr_deep && br_regular) {
             return SleepStage::Deep;
         }
         // Graceful circadian fallback if sensors temporarily lose lock in a quiet posture.

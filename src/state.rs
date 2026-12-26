@@ -315,10 +315,13 @@ pub struct ThermalCascade {
 
 impl ThermalCascade {
     const DEADBAND_F: f32 = 0.25;
-    const KP: f32 = 0.85;
-    const KI_PER_SEC: f32 = 0.0045;
-    const MIN_TRIM_F: f32 = -6.0;
+    const KP: f32 = 0.75;
+    const KI_PER_SEC: f32 = 0.004;
+    const SOLO_MIN_TRIM_F: f32 = -3.5;
+    const DUAL_MIN_TRIM_F: f32 = -1.5;
     const MAX_TRIM_F: f32 = 4.0;
+    const HEATSINK_TAPER_START_C: f32 = 33.0;
+    const HEATSINK_TAPER_ZERO_C: f32 = 38.0;
     const DEW_MARGIN_F: f32 = 3.0;
     const SEND_HYSTERESIS_F: f32 = 0.25;
 
@@ -335,6 +338,23 @@ impl ThermalCascade {
             .unwrap_or(55.0)
     }
 
+    fn cooling_trim_limit(partner_cooling: bool, heatsink_c: Option<f32>) -> f32 {
+        let base = if partner_cooling {
+            Self::DUAL_MIN_TRIM_F
+        } else {
+            Self::SOLO_MIN_TRIM_F
+        };
+        let hs_scale = match heatsink_c {
+            Some(hs) if hs > Self::HEATSINK_TAPER_START_C => {
+                ((Self::HEATSINK_TAPER_ZERO_C - hs)
+                    / (Self::HEATSINK_TAPER_ZERO_C - Self::HEATSINK_TAPER_START_C))
+                    .clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        };
+        base * hs_scale
+    }
+
     pub fn on_user_target(&mut self, enabled: bool, target_f: f32, dew_point_f: Option<f32>) -> f32 {
         if !enabled {
             self.reset();
@@ -347,7 +367,7 @@ impl ThermalCascade {
         }
         self.last_target_f = Some(target_f);
         let floor_f = Self::safe_floor(dew_point_f);
-        let trim = self.integral_f.clamp(Self::MIN_TRIM_F, Self::MAX_TRIM_F);
+        let trim = self.integral_f.clamp(Self::SOLO_MIN_TRIM_F, Self::MAX_TRIM_F);
         let wire = ((target_f + trim).clamp(floor_f, 110.0) * 10.0).round() / 10.0;
         self.last_wire_target_f = Some(wire);
         wire
@@ -355,6 +375,7 @@ impl ThermalCascade {
 
     /// Advance the cascade PI loop using the latest mattress return water temp.
     /// Returns `Some(wire_target_f)` when the `0x40` wire setpoint shifted enough to re-send.
+    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
         now: Instant,
@@ -363,6 +384,8 @@ impl ThermalCascade {
         return_f: f32,
         supply_f: Option<f32>,
         dew_point_f: Option<f32>,
+        partner_cooling: bool,
+        heatsink_c: Option<f32>,
     ) -> Option<f32> {
         if !enabled {
             self.reset();
@@ -388,31 +411,37 @@ impl ThermalCascade {
             raw_err
         };
 
+        let min_trim_f = Self::cooling_trim_limit(partner_cooling, heatsink_c);
+        // Unwind any stored cooling integral smoothly if heatsink heats up or partner starts cooling.
+        if self.integral_f < min_trim_f {
+            self.integral_f = min_trim_f;
+        }
+
         let floor_f = Self::safe_floor(dew_point_f);
         let p_term = -Self::KP * err;
         let prelim_trim = p_term + self.integral_f;
         let prelim_wire = target_f + prelim_trim;
 
-        let cooling_sat = prelim_trim <= Self::MIN_TRIM_F
+        let cooling_sat = prelim_trim <= min_trim_f
             || prelim_wire <= floor_f
             || supply_f
                 .zip(self.last_wire_target_f)
-                .map(|(sup, wire)| sup > wire + 3.5)
+                .map(|(sup, wire)| sup > wire + 3.0)
                 .unwrap_or(false);
         let heating_sat = prelim_trim >= Self::MAX_TRIM_F
             || prelim_wire >= 110.0
             || supply_f
                 .zip(self.last_wire_target_f)
-                .map(|(sup, wire)| sup < wire - 3.5)
+                .map(|(sup, wire)| sup < wire - 3.0)
                 .unwrap_or(false);
 
         // Conditional anti-windup: only integrate when not pushing deeper into saturation.
         if (err > 0.0 && !cooling_sat) || (err < 0.0 && !heating_sat) {
             self.integral_f = (self.integral_f - Self::KI_PER_SEC * err * dt)
-                .clamp(Self::MIN_TRIM_F, Self::MAX_TRIM_F);
+                .clamp(min_trim_f, Self::MAX_TRIM_F);
         }
 
-        let trim = (p_term + self.integral_f).clamp(Self::MIN_TRIM_F, Self::MAX_TRIM_F);
+        let trim = (p_term + self.integral_f).clamp(min_trim_f, Self::MAX_TRIM_F);
         let wire = ((target_f + trim).clamp(floor_f, 110.0) * 10.0).round() / 10.0;
 
         let should_send = self
@@ -724,22 +753,40 @@ impl AppState {
             let l_sup_f = g.left.supply_temp_c.map(c_to_f);
             let l_on = g.left.is_on;
             let l_tgt = g.left.target_temp_f;
-            let l_wire = g
-                .left_cascade
-                .step(now, l_on, l_tgt, l_ret_f, l_sup_f, dew_point_f);
+            let r_ret_f = c_to_f(right_return_c);
+            let r_sup_f = g.right.supply_temp_c.map(c_to_f);
+            let r_on = g.right.is_on;
+            let r_tgt = g.right.target_temp_f;
+            let heatsink_c = g.hardware.heatsink_c;
+            let l_cooling = l_on && l_ret_f > l_tgt + 0.5;
+            let r_cooling = r_on && r_ret_f > r_tgt + 0.5;
+
+            let l_wire = g.left_cascade.step(
+                now,
+                l_on,
+                l_tgt,
+                l_ret_f,
+                l_sup_f,
+                dew_point_f,
+                r_cooling,
+                heatsink_c,
+            );
             if !l_on {
                 g.left.wire_target_f = None;
             } else if let Some(w) = l_wire {
                 g.left.wire_target_f = Some(w);
             }
 
-            let r_ret_f = c_to_f(right_return_c);
-            let r_sup_f = g.right.supply_temp_c.map(c_to_f);
-            let r_on = g.right.is_on;
-            let r_tgt = g.right.target_temp_f;
-            let r_wire = g
-                .right_cascade
-                .step(now, r_on, r_tgt, r_ret_f, r_sup_f, dew_point_f);
+            let r_wire = g.right_cascade.step(
+                now,
+                r_on,
+                r_tgt,
+                r_ret_f,
+                r_sup_f,
+                dew_point_f,
+                l_cooling,
+                heatsink_c,
+            );
             if !r_on {
                 g.right.wire_target_f = None;
             } else if let Some(w) = r_wire {
@@ -1373,66 +1420,110 @@ mod tests {
         let mut c = ThermalCascade::default();
         let t0 = Instant::now();
 
-        // Body warms return loop to 72.1 F on a 69.0 F target (supply 70.4 F, dew point 52.5 F).
+        // Solo cooling on body load: return 72.1 F on 69.0 F target (cool heatsink 29 C).
         let w0 = c
-            .step(t0, true, 69.0, 72.1, Some(70.4), Some(52.5))
+            .step(t0, true, 69.0, 72.1, Some(70.4), Some(52.5), false, Some(29.0))
             .expect("initial trim command");
-        assert!(w0 < 66.8 && w0 >= 63.0, "expected immediate downward bias, got {w0}");
+        assert!(w0 < 67.2 && w0 >= 65.5, "expected immediate downward bias, got {w0}");
 
-        // Sustained load over 6 minutes accumulates integral up to the -6.0 F clamp (63.0 F).
+        // Sustained solo load accumulates cleanly to -3.5 F clamp (65.5 F).
         let mut last_w = w0;
-        for i in 1..=36 {
+        for i in 1..=30 {
             if let Some(w) = c.step(
                 t0 + Duration::from_secs(i * 10),
                 true,
                 69.0,
                 71.5,
-                Some(last_w + 1.5),
+                Some(last_w + 1.0),
                 Some(52.5),
+                false,
+                Some(30.0),
             ) {
                 last_w = w;
             }
         }
         assert!(
-            (last_w - 63.0).abs() <= ThermalCascade::SEND_HYSTERESIS_F,
-            "expected bounded -6F cooling trim near 63.0 F, got {last_w}"
+            (last_w - 65.5).abs() <= ThermalCascade::SEND_HYSTERESIS_F,
+            "expected solo -3.5F cooling trim near 65.5 F, got {last_w}"
         );
 
-        // Dew point floor: if dew point is 63.0 F, floor is 66.0 F (63 + 3 F margin).
+        // Dual cooling immediately caps cooling trim to -1.5 F (67.5 F) to protect shared heatsink.
+        let w_dual = c
+            .step(
+                t0 + Duration::from_secs(310),
+                true,
+                69.0,
+                72.5,
+                Some(68.5),
+                Some(52.5),
+                true,
+                Some(31.0),
+            )
+            .expect("dual-cooling cap update");
+        assert!(
+            (w_dual - 67.5).abs() <= 0.1,
+            "expected dual-cooling cap at 67.5 F, got {w_dual}"
+        );
+
+        // Hot heatsink (38 C) backs off cooling trim completely to 0 F (69.0 F).
+        let w_hot = c
+            .step(
+                t0 + Duration::from_secs(320),
+                true,
+                69.0,
+                73.0,
+                Some(70.0),
+                Some(52.5),
+                false,
+                Some(38.0),
+            )
+            .expect("heatsink backoff update");
+        assert!(
+            (w_hot - 69.0).abs() <= 0.1,
+            "expected 38C heatsink backoff to 69.0 F, got {w_hot}"
+        );
+
+        // Dew point floor: if dew point is 64.5 F, floor is 67.5 F (64.5 + 3 F margin).
         let w_dew = c
             .step(
-                t0 + Duration::from_secs(370),
+                t0 + Duration::from_secs(330),
                 true,
                 69.0,
                 72.5,
                 Some(68.0),
-                Some(63.0),
+                Some(64.5),
+                false,
+                Some(29.0),
             )
             .expect("dew-clamped update");
-        assert!(w_dew >= 66.0, "must never command below dew_point + 3F, got {w_dew}");
+        assert!(w_dew >= 67.5, "must never command below dew_point + 3F, got {w_dew}");
 
         // Powering off resets integrator completely.
         assert!(c
-            .step(t0 + Duration::from_secs(380), false, 69.0, 72.0, None, None)
+            .step(t0 + Duration::from_secs(340), false, 69.0, 72.0, None, None, false, None)
             .is_none());
         let w_fresh = c.on_user_target(true, 69.0, Some(52.5));
         assert!((w_fresh - 69.0).abs() < 0.05);
 
-        // TEC saturation anti-windup: when supply lags >3.5F behind wire target, integrator holds.
+        // TEC saturation anti-windup: when supply lags >3.0F behind wire target, integrator holds.
         let mut c2 = ThermalCascade::default();
-        let w_init = c2.step(t0, true, 69.0, 72.0, Some(71.0), Some(52.5)).unwrap();
+        let w_init = c2
+            .step(t0, true, 69.0, 72.0, Some(71.0), Some(52.5), false, Some(29.0))
+            .unwrap();
         let i_after_first = c2.integral_f;
         let _ = c2.step(
             t0 + Duration::from_secs(10),
             true,
             69.0,
             72.0,
-            Some(w_init + 4.5),
+            Some(w_init + 4.0),
             Some(52.5),
+            false,
+            Some(29.0),
         );
         assert!(
             (c2.integral_f - i_after_first).abs() < 1e-6,
-            "integrator should freeze when TEC supply lags >3.5F behind wire setpoint"
+            "integrator should freeze when TEC supply lags >3.0F behind wire setpoint"
         );
     }
 }
