@@ -1438,7 +1438,11 @@ function renderHardwareView() {
   const cToF = (c) => (c * 9) / 5 + 32;
   const unitScale = (state.config.temperature_unit || "fahrenheit") === "celsius" ? 5 / 9 : 1;
   const fmtRate = (fPerMin) => fPerMin == null ? "—" : `${(fPerMin * unitScale).toFixed(1)}`;
-  const fmtDrop = (df) => df == null ? "—" : `−${(Math.abs(df) * unitScale).toFixed(1)}°`;
+  const fmtDrop = (df) => {
+    if (df == null) return "—";
+    const scaled = Math.abs(df) * unitScale;
+    return df >= 0 ? `−${scaled.toFixed(1)}°` : `+${scaled.toFixed(1)}°`;
+  };
   const leftName = state.config.left.name || "Left";
   const rightName = state.config.right.name || "Right";
 
@@ -1467,8 +1471,9 @@ function renderHardwareView() {
         <text x="${padL - 7}" y="${(Number(y) + 3.5).toFixed(1)}" text-anchor="end" fill="rgba(228,233,240,0.42)" font-size="10.5">${fmtTemp(f, 0)}</text>`;
     }).join("");
 
+    const hasHeat = heatSecs > 0;
     const totalMin = Math.round(totalSecs / 60);
-    const stepMin = totalMin <= 6 ? 2 : totalMin <= 12 ? 3 : 6;
+    const stepMin = totalMin <= 6 ? 2 : totalMin <= 18 ? 6 : totalMin <= 30 ? 10 : 15;
     const xTickMins = [];
     for (let m = 0; m <= totalMin; m += stepMin) xTickMins.push(m);
     if (xTickMins[xTickMins.length - 1] !== totalMin) xTickMins.push(totalMin);
@@ -1501,13 +1506,13 @@ function renderHardwareView() {
 
     return `
       <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
-        <rect x="${padL}" y="${padT}" width="${Math.max(0, splitX - padL).toFixed(1)}" height="${plotH}" fill="rgba(242,166,90,0.045)"/>
-        <rect x="${splitX.toFixed(1)}" y="${padT}" width="${Math.max(0, W - padR - splitX).toFixed(1)}" height="${plotH}" fill="rgba(110,181,255,0.04)"/>
-        <text x="${padL + 6}" y="${padT - 5}" fill="rgba(242,166,90,0.68)" font-size="9.5" font-weight="500">Heat ${fmtTemp(110, 0)}</text>
-        <text x="${(splitX + 6).toFixed(1)}" y="${padT - 5}" fill="rgba(110,181,255,0.72)" font-size="9.5" font-weight="500">Cool ${fmtTemp(55, 0)}</text>
+        ${hasHeat ? `<rect x="${padL}" y="${padT}" width="${Math.max(0, splitX - padL).toFixed(1)}" height="${plotH}" fill="rgba(242,166,90,0.045)"/>` : ""}
+        <rect x="${(hasHeat ? splitX : padL).toFixed(1)}" y="${padT}" width="${Math.max(0, W - padR - (hasHeat ? splitX : padL)).toFixed(1)}" height="${plotH}" fill="rgba(110,181,255,0.04)"/>
+        ${hasHeat ? `<text x="${padL + 6}" y="${padT - 5}" fill="rgba(242,166,90,0.68)" font-size="9.5" font-weight="500">Heat ${fmtTemp(110, 0)}</text>` : ""}
+        <text x="${((hasHeat ? splitX : padL) + 6).toFixed(1)}" y="${padT - 5}" fill="rgba(110,181,255,0.72)" font-size="9.5" font-weight="500">Cool ${fmtTemp(55, 0)}</text>
         ${yGrid}
         ${ambLine}
-        <line x1="${splitX.toFixed(1)}" y1="${padT}" x2="${splitX.toFixed(1)}" y2="${padT + plotH}" stroke="rgba(255,255,255,0.16)" stroke-width="1" stroke-dasharray="3 3"/>
+        ${hasHeat ? `<line x1="${splitX.toFixed(1)}" y1="${padT}" x2="${splitX.toFixed(1)}" y2="${padT + plotH}" stroke="rgba(255,255,255,0.16)" stroke-width="1" stroke-dasharray="3 3"/>` : ""}
         ${lPts.length >= 2 ? `<polyline fill="none" stroke="#6eb5ff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" points="${toPoly(lPts, "l_f")}"/>` : ""}
         ${rPts.length >= 2 ? `<polyline fill="none" stroke="#f2a65a" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" points="${toPoly(rPts, "r_f")}"/>` : ""}
         ${liveDot(lPts, "l_f", "#6eb5ff")}
@@ -1522,8 +1527,8 @@ function renderHardwareView() {
     if (bm.active) {
       const isCool = bm.phase === "cooling";
       const pct = bm.total_secs > 0 ? Math.min(100, Math.max(1.5, (bm.elapsed_secs / bm.total_secs) * 100)) : 0;
-      const heatSecs = isCool ? Math.max(60, bm.total_secs - bm.phase_total_secs) : bm.phase_total_secs;
-      const splitPct = bm.total_secs > 0 ? Math.min(95, Math.max(5, (heatSecs / bm.total_secs) * 100)) : 33.3;
+      const heatSecs = isCool ? Math.max(0, bm.total_secs - bm.phase_total_secs) : bm.phase_total_secs;
+      const splitPct = bm.total_secs > 0 && heatSecs > 0 ? Math.min(95, Math.max(5, (heatSecs / bm.total_secs) * 100)) : 0;
       const remainSecs = Math.max(0, bm.total_secs - bm.elapsed_secs);
       const phaseClass = isCool ? "cooling" : "heating";
       const phaseLabel = isCool ? `Cooling · ${fmtTemp(55, 0)}` : `Heating · ${fmtTemp(110, 0)}`;
@@ -1544,7 +1549,7 @@ function renderHardwareView() {
           </div>
           <div class="bench-progress-track">
             <div class="bench-progress-fill ${phaseClass}" style="width:${pct.toFixed(1)}%"></div>
-            <div class="bench-progress-split" style="left:${splitPct.toFixed(1)}%"></div>
+            ${splitPct > 0 ? `<div class="bench-progress-split" style="left:${splitPct.toFixed(1)}%"></div>` : ""}
           </div>
         </div>
         <div class="bench-stage">
@@ -1640,17 +1645,24 @@ function renderHardwareView() {
           </div>
         </div>
         ${(run.notes || []).length ? `<div class="bench-notes">${run.notes.map((n) => `<div>${escapeHtml(n)}</div>`).join("")}</div>` : ""}
-      ` : `<div class="bench-empty">Runs a 6m dual heat soak (${fmtTemp(110, 0)}) followed by a 12m dual max cool pull-down (${fmtTemp(55, 0)}) to measure cooling capacity, heatsink dissipation, and L/R loop balance. Bed must be empty.</div>`;
+      ` : `<div class="bench-empty">Runs a dual-side stress test in Frozen fast mode to measure cooling headroom, heatsink dissipation, and L/R loop balance. Bed must be empty.</div>`;
 
+      const benchBlocked = state.left.present || state.right.present || hw.priming;
+      const blockedLabel = (state.left.present || state.right.present) ? "Bed must be empty" : "Priming…";
       bmPanel.innerHTML = `
         <div class="panel-title">
           <span>Thermal Benchmark</span>
           <span class="bench-pill ${gradeCls}">${gradeText}</span>
         </div>
         ${bodyHtml}
-        <button class="btn btn-primary" id="btn-bench-start" ${(state.left.present || state.right.present || hw.priming) ? "disabled" : ""}>
-          ${(state.left.present || state.right.present) ? "Bed must be empty" : "Run thermal test (18m)"}
-        </button>
+        <div class="bench-btn-row">
+          <button class="btn btn-primary" data-bench-preset="cool" ${benchBlocked ? "disabled" : ""}>
+            ${benchBlocked ? blockedLabel : "Cool test (30m)"}
+          </button>
+          <button class="btn btn-quiet" data-bench-preset="soak" ${benchBlocked ? "disabled" : ""}>
+            ${benchBlocked ? blockedLabel : "Full soak (45m)"}
+          </button>
+        </div>
       `;
       bmPanel.querySelectorAll("[data-bench-idx]").forEach((b) => {
         b.onclick = () => {
@@ -1658,20 +1670,28 @@ function renderHardwareView() {
           renderHardwareView();
         };
       });
-      document.getElementById("btn-bench-start").onclick = async () => {
-        try {
-          const r = await fetch("/api/benchmark/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-          const j = await r.json().catch(() => ({}));
-          if (!r.ok) {
-            toast(j.error || "Could not start benchmark");
-          } else {
-            benchHistoryIdx = 0;
-            toast("Thermal benchmark started (6m heat → 12m cool)");
+      bmPanel.querySelectorAll("[data-bench-preset]").forEach((b) => {
+        b.onclick = async () => {
+          const isCoolOnly = b.dataset.benchPreset === "cool";
+          const payload = isCoolOnly ? { heat_secs: 0, cool_secs: 1800 } : { heat_secs: 900, cool_secs: 1800 };
+          try {
+            const r = await fetch("/api/benchmark/start", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok) {
+              toast(j.error || "Could not start benchmark");
+            } else {
+              benchHistoryIdx = 0;
+              toast(isCoolOnly ? "Cool test started (30m @ 55°F)" : "Full soak started (15m heat → 30m cool)");
+            }
+          } catch (e) {
+            toast("Benchmark request failed");
           }
-        } catch (e) {
-          toast("Benchmark request failed");
-        }
-      };
+        };
+      });
     }
   }
 

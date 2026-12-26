@@ -1332,6 +1332,12 @@ input[type="range"] {
   background: rgba(232, 122, 100, 0.19);
 }
 
+.bench-btn-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
 /* 6-ZONE CAPACITANCE BARS */
 .cap-bars {
   display: grid;

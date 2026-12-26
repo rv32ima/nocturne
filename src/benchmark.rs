@@ -12,8 +12,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_HEAT_SECS: u64 = 360; // 6 min dual heat @ 110°F
-pub const DEFAULT_COOL_SECS: u64 = 720; // 12 min dual cool @ 55°F
+pub const DEFAULT_HEAT_SECS: u64 = 900; // 15 min dual heat @ 110°F
+pub const DEFAULT_COOL_SECS: u64 = 1800; // 30 min dual cool @ 55°F
 pub const MAX_SAFE_HEATSINK_C: f32 = 62.0;
 pub const HEAT_TARGET_F: f32 = 110.0;
 pub const COOL_TARGET_F: f32 = 55.0;
@@ -110,11 +110,17 @@ fn round2(v: f32) -> f32 {
 
 impl BenchmarkAccumulator {
     pub fn new(started_at: DateTime<Utc>, heat_secs: u64, cool_secs: u64) -> Self {
+        let clamped_heat = if heat_secs == 0 {
+            0
+        } else {
+            heat_secs.clamp(60, 1800)
+        };
+        let clamped_cool = cool_secs.clamp(120, 2700);
         Self {
             started_at,
-            heat_secs: heat_secs.clamp(60, 1200),
-            cool_secs: cool_secs.clamp(120, 1800),
-            phase: "heating",
+            heat_secs: clamped_heat,
+            cool_secs: clamped_cool,
+            phase: if clamped_heat == 0 { "cooling" } else { "heating" },
             elapsed_secs: 0,
             phase_elapsed_secs: 0,
             samples: Vec::with_capacity(96),
@@ -221,33 +227,46 @@ impl BenchmarkAccumulator {
             _ => None,
         };
 
-        // Measure cooling pull-down rate over the first ~5 minutes of cooling (linear ramp region)
-        // or the entire cooling span if shorter.
+        // Measure cooling pull-down rate AFTER the ~2-minute hydraulic loop transit lag
+        // (start from the warmest return-water point in the first 3m of cooling, or t+120s,
+        // and measure over the next 8 minutes or until cooling ends).
         let (cool_rate_l, cool_rate_r) = if let Some(cs_t) = self.cool_start_t_s {
-            let target_t = cs_t + 300;
-            let end_sample = self
+            let cool_samples: Vec<&BenchmarkSample> = self
                 .samples
                 .iter()
-                .filter(|s| s.phase == "cooling" && s.t_s > cs_t)
-                .min_by_key(|s| s.t_s.abs_diff(target_t));
-            if let Some(es) = end_sample {
-                let dt_min = (es.t_s.saturating_sub(cs_t) as f32) / 60.0;
-                if dt_min >= 0.5 {
-                    let rl = self
-                        .cool_start_left_f
-                        .zip(es.l_f)
-                        .map(|(a, b)| round2((a - b) / dt_min));
-                    let rr = self
-                        .cool_start_right_f
-                        .zip(es.r_f)
-                        .map(|(a, b)| round2((a - b) / dt_min));
-                    (rl, rr)
+                .filter(|s| s.phase == "cooling" && s.t_s >= cs_t)
+                .collect();
+            let rate_for = |pick: fn(&BenchmarkSample) -> Option<f32>| -> Option<f32> {
+                let start_s = cool_samples
+                    .iter()
+                    .copied()
+                    .filter(|s| s.t_s <= cs_t + 180 && pick(s).is_some())
+                    .max_by(|a, b| {
+                        pick(a)
+                            .unwrap_or(f32::NEG_INFINITY)
+                            .total_cmp(&pick(b).unwrap_or(f32::NEG_INFINITY))
+                    })
+                    .or_else(|| {
+                        cool_samples
+                            .iter()
+                            .copied()
+                            .find(|s| s.t_s >= cs_t + 120 && pick(s).is_some())
+                    })
+                    .or_else(|| cool_samples.iter().copied().find(|s| pick(s).is_some()))?;
+                let target_t = start_s.t_s + 480;
+                let end_s = cool_samples
+                    .iter()
+                    .copied()
+                    .filter(|s| s.t_s > start_s.t_s && pick(s).is_some())
+                    .min_by_key(|s| s.t_s.abs_diff(target_t))?;
+                let dt_min = (end_s.t_s.saturating_sub(start_s.t_s) as f32) / 60.0;
+                if dt_min >= 1.0 {
+                    Some(round2((pick(start_s)? - pick(end_s)?) / dt_min))
                 } else {
-                    (None, None)
+                    None
                 }
-            } else {
-                (None, None)
-            }
+            };
+            (rate_for(|s| s.l_f), rate_for(|s| s.r_f))
         } else {
             (None, None)
         };
@@ -261,6 +280,7 @@ impl BenchmarkAccumulator {
 
         let (grade, notes) = evaluate_health(
             status,
+            self.cool_secs,
             delta_l,
             delta_r,
             self.peak_heatsink_c,
@@ -304,6 +324,7 @@ impl BenchmarkAccumulator {
 #[allow(clippy::too_many_arguments)]
 fn evaluate_health(
     status: &str,
+    cool_secs: u64,
     delta_l: Option<f32>,
     delta_r: Option<f32>,
     peak_hs_c: Option<f32>,
@@ -326,41 +347,43 @@ fn evaluate_health(
     let mut fair = false;
 
     if let Some(hs) = peak_hs_c {
-        if hs >= 54.0 {
+        if hs >= 56.0 {
             degraded = true;
             notes.push(format!(
                 "Peak heatsink {hs:.1}°C is very hot — clean intake vents or improve clearance"
             ));
-        } else if hs >= 47.0 {
+        } else if hs >= 50.0 {
             fair = true;
             notes.push(format!(
-                "Peak heatsink {hs:.1}°C ran warm under full dual load"
+                "Peak heatsink {hs:.1}°C ran warm under full dual load — check intake dust"
             ));
         }
     }
 
-    if let (Some(dl), Some(dr)) = (delta_l, delta_r) {
-        let worst = dl.min(dr);
-        if worst < 6.0 {
-            degraded = true;
-            notes.push(format!(
-                "Weak cooling headroom ({worst:.1}°F below room) — check airflow, prime, or TECs"
-            ));
-        } else if worst < 10.0 {
-            fair = true;
-            notes.push(format!(
-                "Moderate cooling headroom ({worst:.1}°F below room)"
-            ));
+    if cool_secs >= 1200 {
+        if let (Some(dl), Some(dr)) = (delta_l, delta_r) {
+            let worst = dl.min(dr);
+            if worst < 5.0 {
+                degraded = true;
+                notes.push(format!(
+                    "Weak cooling headroom ({worst:.1}°F below room) — check airflow, prime, or TECs"
+                ));
+            } else if worst < 9.0 {
+                fair = true;
+                notes.push(format!(
+                    "Moderate cooling headroom ({worst:.1}°F below room)"
+                ));
+            }
         }
     }
 
     if let Some(a) = asym_f {
-        if a > 4.5 {
+        if a > 4.0 {
             degraded = true;
             notes.push(format!(
                 "Large L/R cooling gap ({a:.1}°F) — run a prime cycle or inspect hoses"
             ));
-        } else if a > 2.5 {
+        } else if a > 2.2 {
             fair = true;
             notes.push(format!("Slight L/R cooling asymmetry ({a:.1}°F)"));
         }
@@ -368,9 +391,12 @@ fn evaluate_health(
 
     if let (Some(cl), Some(cr)) = (cool_rate_l, cool_rate_r) {
         let slowest = cl.min(cr);
-        if slowest < 2.0 {
+        if slowest < 0.45 {
+            degraded = true;
+            notes.push(format!("Very slow pull-down rate ({slowest:.2}°F/min)"));
+        } else if slowest < 0.75 {
             fair = true;
-            notes.push(format!("Slow pull-down rate ({slowest:.1}°F/min)"));
+            notes.push(format!("Modest pull-down rate ({slowest:.2}°F/min)"));
         }
     }
 
@@ -438,14 +464,26 @@ mod tests {
         assert!(res.delta_below_ambient_left_f.unwrap() > 13.0);
         assert!(res.asymmetry_f.unwrap() < 1.5);
 
-        // Clogged vents + airlock: hot 56°C heatsink, 5.5°F L/R gap, weak cooling -> degraded
-        let mut bad = BenchmarkAccumulator::new(t0, 360, 720);
+        // Clogged vents + airlock: hot 57°C heatsink, 6.0°F L/R gap, weak cooling -> degraded
+        let mut bad = BenchmarkAccumulator::new(t0, 900, 1800);
         bad.record_sample(0, "heating", Some(75.0), Some(75.0), Some(26.0), Some(1200), Some(75.0));
-        bad.record_sample(360, "heating", Some(102.0), Some(102.0), Some(24.0), Some(1400), Some(75.0));
-        bad.record_sample(660, "cooling", Some(82.0), Some(76.0), Some(56.2), Some(2800), Some(75.0));
-        bad.record_sample(1080, "cooling", Some(73.0), Some(67.0), Some(56.2), Some(2800), Some(75.0));
-        let bad_res = bad.finalize(t0 + Duration::seconds(1080), "completed");
+        bad.record_sample(900, "heating", Some(102.0), Some(102.0), Some(14.0), Some(1400), Some(75.0));
+        bad.record_sample(1020, "cooling", Some(101.0), Some(101.0), Some(42.0), Some(1380), Some(75.0));
+        bad.record_sample(1500, "cooling", Some(99.0), Some(98.5), Some(57.2), Some(1380), Some(75.0));
+        bad.record_sample(2700, "cooling", Some(73.0), Some(67.0), Some(57.2), Some(1380), Some(75.0));
+        let bad_res = bad.finalize(t0 + Duration::seconds(2700), "completed");
         assert_eq!(bad_res.grade, "degraded");
         assert!(bad_res.notes.len() >= 3);
+
+        // Cool-only 30m preset (heat_secs = 0) works cleanly and skips heat rate
+        let mut cool_only = BenchmarkAccumulator::new(t0, 0, 1800);
+        cool_only.record_sample(0, "cooling", Some(74.0), Some(74.0), Some(24.0), Some(800), Some(74.0));
+        cool_only.record_sample(120, "cooling", Some(73.5), Some(73.5), Some(32.0), Some(1300), Some(74.0));
+        cool_only.record_sample(600, "cooling", Some(65.5), Some(65.8), Some(44.0), Some(1380), Some(74.0));
+        cool_only.record_sample(1800, "cooling", Some(61.0), Some(61.5), Some(46.0), Some(1380), Some(74.0));
+        let co_res = cool_only.finalize(t0 + Duration::seconds(1800), "completed");
+        assert_eq!(co_res.grade, "healthy", "notes: {:?}", co_res.notes);
+        assert!(co_res.heat_rate_left_f_per_min.is_none());
+        assert!(co_res.cool_rate_left_f_per_min.unwrap() > 0.8);
     }
 }

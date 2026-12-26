@@ -1422,8 +1422,15 @@ impl AppState {
         heat_secs: Option<u64>,
         cool_secs: Option<u64>,
     ) -> Result<(), String> {
-        let heat = heat_secs.unwrap_or(DEFAULT_HEAT_SECS).clamp(60, 1200);
-        let cool = cool_secs.unwrap_or(DEFAULT_COOL_SECS).clamp(120, 1800);
+        let raw_heat = heat_secs.unwrap_or(DEFAULT_HEAT_SECS);
+        let heat = if raw_heat == 0 {
+            0
+        } else {
+            raw_heat.clamp(60, 1800)
+        };
+        let cool = cool_secs.unwrap_or(DEFAULT_COOL_SECS).clamp(120, 2700);
+        let init_phase: &'static str = if heat == 0 { "cooling" } else { "heating" };
+        let init_target_f = if heat == 0 { COOL_TARGET_F } else { HEAT_TARGET_F };
         let gen = {
             let mut guard = self.inner.write().await;
             let g = &mut *guard;
@@ -1444,7 +1451,7 @@ impl AppState {
             let mut acc = BenchmarkAccumulator::new(Utc::now(), heat, cool);
             acc.record_sample(
                 0,
-                "heating",
+                init_phase,
                 g.left.current_temp_f,
                 g.right.current_temp_f,
                 g.hardware.heatsink_c,
@@ -1453,11 +1460,11 @@ impl AppState {
             );
             g.benchmark = Some(acc);
             g.left.is_on = true;
-            g.left.target_temp_f = HEAT_TARGET_F;
-            g.left.wire_target_f = Some(HEAT_TARGET_F);
+            g.left.target_temp_f = init_target_f;
+            g.left.wire_target_f = Some(init_target_f);
             g.right.is_on = true;
-            g.right.target_temp_f = HEAT_TARGET_F;
-            g.right.wire_target_f = Some(HEAT_TARGET_F);
+            g.right.target_temp_f = init_target_f;
+            g.right.wire_target_f = Some(init_target_f);
             g.left_cascade.reset();
             g.right_cascade.reset();
             g.benchmark_gen
@@ -1466,7 +1473,8 @@ impl AppState {
         tracing::info!(
             heat_secs = heat,
             cool_secs = cool,
-            "Starting thermal benchmark (enabling Frozen fast mode, heating phase)"
+            init_phase,
+            "Starting thermal benchmark (enabling Frozen fast mode)"
         );
         let _ = self.hw_tx.send(HardwareCmd::SetFrozenFastMode(true)).await;
         for side in [Side::Left, Side::Right] {
@@ -1475,7 +1483,7 @@ impl AppState {
                 .send(HardwareCmd::SetTargetTemp {
                     side,
                     enabled: true,
-                    temp_f: HEAT_TARGET_F,
+                    temp_f: init_target_f,
                 })
                 .await;
         }
@@ -1484,7 +1492,7 @@ impl AppState {
         let st = self.clone();
         tokio::spawn(async move {
             let started = Instant::now();
-            let mut in_cooling = false;
+            let mut in_cooling = heat == 0;
             let mut last_sample_s: u64 = 0;
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
             tick.tick().await;
