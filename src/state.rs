@@ -60,6 +60,18 @@ impl PersistedState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalAutopilot {
+    pub offset_f: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SideRuntime {
     pub is_on: bool,
     pub target_temp_f: f32,
@@ -78,6 +90,22 @@ pub struct SideRuntime {
     pub motion_index: Option<f32>,
     #[serde(default)]
     pub restlessness_5m: Option<f32>,
+    #[serde(skip)]
+    pub motion_mature_5m: bool,
+    #[serde(skip)]
+    pub fresh_hr_bpm: Option<f32>,
+    #[serde(skip)]
+    pub fresh_hr_seq: u64,
+    #[serde(skip)]
+    pub fresh_br_rpm: Option<f32>,
+    #[serde(skip)]
+    pub fresh_br_r: Option<f32>,
+    #[serde(skip)]
+    pub fresh_br_seq: u64,
+    #[serde(skip)]
+    pub wake_ended_gen: u64,
+    #[serde(skip)]
+    pub manual_off_at: Option<DateTime<Utc>>,
     pub alarm_ringing: bool,
     #[serde(default)]
     pub thermal_wake_active: bool,
@@ -89,6 +117,8 @@ pub struct SideRuntime {
     pub adaptive_reason: Option<String>,
     #[serde(default)]
     pub bed_entry_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_autopilot: Option<ExternalAutopilot>,
     pub last_tap_count: Option<u8>,
     pub last_tap_at: Option<DateTime<Utc>>,
 }
@@ -108,12 +138,21 @@ impl Default for SideRuntime {
             breathing_rate_rpm: None,
             motion_index: None,
             restlessness_5m: None,
+            motion_mature_5m: false,
+            fresh_hr_bpm: None,
+            fresh_hr_seq: 0,
+            fresh_br_rpm: None,
+            fresh_br_r: None,
+            fresh_br_seq: 0,
+            wake_ended_gen: 0,
+            manual_off_at: None,
             alarm_ringing: false,
             thermal_wake_active: false,
             thermal_wake_phase: None,
             adaptive_phase: None,
             adaptive_reason: None,
             bed_entry_at: None,
+            external_autopilot: None,
             last_tap_count: None,
             last_tap_at: None,
         }
@@ -330,6 +369,16 @@ pub enum RawSensorEvent {
         right_on: bool,
         right_target_f: f32,
         right_temp_f: Option<f32>,
+    },
+    Feedback {
+        ts: i64,
+        side: &'static str,
+        source: &'static str,
+        prev_f: f32,
+        new_f: f32,
+        delta_f: f32,
+        stage: Option<String>,
+        ambient_f: Option<f32>,
     },
 }
 
@@ -572,6 +621,7 @@ impl AppState {
             if tw {
                 rt.thermal_wake_active = false;
                 rt.thermal_wake_phase = None;
+                rt.wake_ended_gen = rt.wake_ended_gen.wrapping_add(1);
                 wk.dismissed_key = wk.active_key.take();
                 wk.start_temp_f = None;
             }
@@ -669,6 +719,9 @@ impl AppState {
             let active = rt.thermal_wake_active;
             rt.thermal_wake_active = false;
             rt.thermal_wake_phase = None;
+            if active {
+                rt.wake_ended_gen = rt.wake_ended_gen.wrapping_add(1);
+            }
             if mark_dismissed {
                 if let Some(k) = wk.active_key.take() {
                     wk.dismissed_key = Some(k);
@@ -889,21 +942,135 @@ impl AppState {
             }
             TapAction::TempDelta { delta_f } => {
                 let next = (curr_temp + f32::from(delta_f)).clamp(55.0, 110.0);
+                self.emit_thermal_feedback(side, "tap", curr_temp, next)
+                    .await;
                 self.set_side_thermal(side, Some(true), Some(next)).await;
             }
             TapAction::DismissAlarm => {
                 self.dismiss_alarm(side).await;
             }
             TapAction::TogglePower => {
+                if curr_on {
+                    self.mark_manual_off(side).await;
+                }
                 self.set_side_thermal(side, Some(!curr_on), None).await;
             }
             TapAction::DismissOrTogglePower { .. } => {
                 if ringing {
                     self.dismiss_alarm(side).await;
                 } else {
+                    if curr_on {
+                        self.mark_manual_off(side).await;
+                    }
                     self.set_side_thermal(side, Some(!curr_on), None).await;
                 }
             }
+        }
+    }
+
+    pub async fn emit_thermal_feedback(
+        &self,
+        side: Side,
+        source: &'static str,
+        prev_f: f32,
+        new_f: f32,
+    ) {
+        if self.raw_tx.receiver_count() == 0 || (new_f - prev_f).abs() < 0.25 {
+            return;
+        }
+        let g = self.inner.read().await;
+        let rt = match side {
+            Side::Left => &g.left,
+            Side::Right => &g.right,
+        };
+        if !rt.present {
+            return;
+        }
+        let _ = self.raw_tx.send(RawSensorEvent::Feedback {
+            ts: Utc::now().timestamp_millis(),
+            side: side.as_str(),
+            source,
+            prev_f,
+            new_f,
+            delta_f: ((new_f - prev_f) * 10.0).round() / 10.0,
+            stage: rt.adaptive_phase.clone(),
+            ambient_f: g.hardware.ambient.as_ref().map(|a| a.temp_f),
+        });
+    }
+
+    pub async fn set_external_autopilot(
+        &self,
+        side: Side,
+        offset_f: f32,
+        stage: Option<String>,
+        ttl_secs: u32,
+        confidence: Option<f32>,
+        reason: Option<String>,
+    ) {
+        let clamped_off = ((offset_f.clamp(-4.0, 4.0)) * 2.0).round() / 2.0;
+        let ttl = i64::from(ttl_secs.clamp(60, 3600));
+        let clean_stage = stage.and_then(|s| match s.to_ascii_lowercase().as_str() {
+            "awake" | "light" | "deep" | "rem" => Some(s.to_ascii_lowercase()),
+            _ => None,
+        });
+        let entry = ExternalAutopilot {
+            offset_f: clamped_off,
+            stage: clean_stage,
+            confidence: confidence.map(|c| c.clamp(0.0, 1.0)),
+            reason: reason.map(|r| r.chars().take(64).collect()),
+            expires_at: Utc::now() + chrono::Duration::seconds(ttl),
+        };
+        {
+            let mut g = self.inner.write().await;
+            let rt = match side {
+                Side::Left => &mut g.left,
+                Side::Right => &mut g.right,
+            };
+            rt.external_autopilot = Some(entry);
+        }
+        self.broadcast().await;
+    }
+
+    pub async fn clear_external_autopilot(&self, side: Side) {
+        let changed = {
+            let mut g = self.inner.write().await;
+            let rt = match side {
+                Side::Left => &mut g.left,
+                Side::Right => &mut g.right,
+            };
+            rt.external_autopilot.take().is_some()
+        };
+        if changed {
+            self.broadcast().await;
+        }
+    }
+
+    pub async fn mark_manual_off(&self, side: Side) {
+        let mut g = self.inner.write().await;
+        let rt = match side {
+            Side::Left => &mut g.left,
+            Side::Right => &mut g.right,
+        };
+        rt.manual_off_at = Some(Utc::now());
+    }
+
+    pub async fn clear_adaptive_meta(&self, side: Side) {
+        let changed = {
+            let mut g = self.inner.write().await;
+            let rt = match side {
+                Side::Left => &mut g.left,
+                Side::Right => &mut g.right,
+            };
+            let had = rt.adaptive_phase.is_some()
+                || rt.adaptive_reason.is_some()
+                || rt.bed_entry_at.is_some();
+            rt.adaptive_phase = None;
+            rt.adaptive_reason = None;
+            rt.bed_entry_at = None;
+            had
+        };
+        if changed {
+            self.broadcast().await;
         }
     }
 

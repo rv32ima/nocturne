@@ -168,6 +168,7 @@ async fn main() {
         let mut br_right = BreathingTracker::new(200.0);
         let mut motion_left = MotionTracker::new(200);
         let mut motion_right = MotionTracker::new(200);
+        let mut last_nominal_hz: u32 = 200;
         let mut piezo_decim_idx: usize = 0;
         let mut last_broadcast = Instant::now() - Duration::from_secs(10);
 
@@ -337,6 +338,10 @@ async fn main() {
                                         g.left.breathing_rate_rpm = None;
                                         g.left.motion_index = None;
                                         g.left.restlessness_5m = None;
+                                        g.left.motion_mature_5m = false;
+                                        g.left.fresh_hr_bpm = None;
+                                        g.left.fresh_br_rpm = None;
+                                        g.left.fresh_br_r = None;
                                         if g.left.thermal_wake_active {
                                             cancel_l = true;
                                         }
@@ -354,6 +359,10 @@ async fn main() {
                                         g.right.breathing_rate_rpm = None;
                                         g.right.motion_index = None;
                                         g.right.restlessness_5m = None;
+                                        g.right.motion_mature_5m = false;
+                                        g.right.fresh_hr_bpm = None;
+                                        g.right.fresh_br_rpm = None;
+                                        g.right.fresh_br_r = None;
                                         if g.right.thermal_wake_active {
                                             cancel_r = true;
                                         }
@@ -415,7 +424,8 @@ async fn main() {
                                     });
                                 }
                             }
-                            if batch.nominal_freq_hz > 0 {
+                            if batch.nominal_freq_hz > 0 && batch.nominal_freq_hz != last_nominal_hz {
+                                last_nominal_hz = batch.nominal_freq_hz;
                                 let fs = f64::from(batch.nominal_freq_hz);
                                 hr_left.set_nominal_fs(fs);
                                 hr_right.set_nominal_fs(fs);
@@ -428,48 +438,70 @@ async fn main() {
                             };
                             let ml = if left_present {
                                 if batch.tag == 0x35 {
-                                    motion_left.push(&batch.left, batch.nominal_freq_hz);
+                                    motion_left.push_with_partner(
+                                        &batch.left,
+                                        &batch.right,
+                                        batch.nominal_freq_hz,
+                                    );
                                 }
                                 Some((
                                     hr_left.push_batch(&batch.left, ts),
                                     br_left.push_batch(&batch.left),
                                     motion_left.motion_15s(),
                                     motion_left.restlessness_5m(),
+                                    motion_left.is_mature_5m(),
                                 ))
                             } else {
                                 None
                             };
                             let mr = if right_present {
                                 if batch.tag == 0x35 {
-                                    motion_right.push(&batch.right, batch.nominal_freq_hz);
+                                    motion_right.push_with_partner(
+                                        &batch.right,
+                                        &batch.left,
+                                        batch.nominal_freq_hz,
+                                    );
                                 }
                                 Some((
                                     hr_right.push_batch(&batch.right, ts),
                                     br_right.push_batch(&batch.right),
                                     motion_right.motion_15s(),
                                     motion_right.restlessness_5m(),
+                                    motion_right.is_mature_5m(),
                                 ))
                             } else {
                                 None
                             };
                             if ml.is_some() || mr.is_some() {
                                 let mut g = evt_state.inner.write().await;
-                                if let Some((m, br, mot, rest)) = ml {
+                                if let Some((m, br, mot, rest, mature)) = ml {
                                     if g.left.present {
                                         g.left.heart_rate_bpm = m.bpm;
                                         g.left.hrv_rmssd_ms = m.rmssd_ms;
-                                        g.left.breathing_rate_rpm = br;
+                                        g.left.fresh_hr_bpm = m.fresh_bpm;
+                                        g.left.fresh_hr_seq = m.fresh_seq;
+                                        g.left.breathing_rate_rpm = br.rpm;
+                                        g.left.fresh_br_rpm = br.fresh_rpm;
+                                        g.left.fresh_br_r = br.fresh_r;
+                                        g.left.fresh_br_seq = br.fresh_seq;
                                         g.left.motion_index = Some(mot);
                                         g.left.restlessness_5m = Some(rest);
+                                        g.left.motion_mature_5m = mature;
                                     }
                                 }
-                                if let Some((m, br, mot, rest)) = mr {
+                                if let Some((m, br, mot, rest, mature)) = mr {
                                     if g.right.present {
                                         g.right.heart_rate_bpm = m.bpm;
                                         g.right.hrv_rmssd_ms = m.rmssd_ms;
-                                        g.right.breathing_rate_rpm = br;
+                                        g.right.fresh_hr_bpm = m.fresh_bpm;
+                                        g.right.fresh_hr_seq = m.fresh_seq;
+                                        g.right.breathing_rate_rpm = br.rpm;
+                                        g.right.fresh_br_rpm = br.fresh_rpm;
+                                        g.right.fresh_br_r = br.fresh_r;
+                                        g.right.fresh_br_seq = br.fresh_seq;
                                         g.right.motion_index = Some(mot);
                                         g.right.restlessness_5m = Some(rest);
+                                        g.right.motion_mature_5m = mature;
                                     }
                                 }
                             }

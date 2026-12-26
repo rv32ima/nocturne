@@ -5,3 +5,6 @@ result-*
 .DS_Store
 nocturne.local.toml
 state.local.json
+__pycache__/
+*.pyc
+*.pt

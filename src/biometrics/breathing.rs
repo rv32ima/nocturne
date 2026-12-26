@@ -69,6 +69,16 @@ impl Biquad {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BreathingMetrics {
+    pub rpm: Option<f32>,
+    /// Unsmoothed, non-held per-window breathing rate (None when autocorr drops below threshold).
+    pub fresh_rpm: Option<f32>,
+    /// Normalized autocorrelation coherence (0..1) of the latest 2s evaluation (drops in phasic REM!).
+    pub fresh_r: Option<f32>,
+    pub fresh_seq: u64,
+}
+
 pub struct BreathingTracker {
     raw_fs: f64,
     decim_stride: usize,
@@ -80,6 +90,9 @@ pub struct BreathingTracker {
     decim_idx: u64,
     samples_since_eval: usize,
     last_valid: Option<(f32, u64)>,
+    last_fresh_rpm: Option<f32>,
+    last_fresh_r: Option<f32>,
+    fresh_seq: u64,
     recent_rpms: VecDeque<f64>,
     smoothed_rpm: Option<f64>,
 }
@@ -101,6 +114,9 @@ impl BreathingTracker {
             decim_idx: 0,
             samples_since_eval: 0,
             last_valid: None,
+            last_fresh_rpm: None,
+            last_fresh_r: None,
+            fresh_seq: 0,
             recent_rpms: VecDeque::with_capacity(6),
             smoothed_rpm: None,
         }
@@ -112,12 +128,12 @@ impl BreathingTracker {
 
     pub fn set_nominal_fs(&mut self, fs: f64) {
         let clamped = fs.clamp(20.0, 2000.0);
-        if (clamped - self.raw_fs).abs() / self.raw_fs > 0.08 {
+        if (clamped - self.raw_fs).abs() / self.raw_fs > 0.12 {
             *self = Self::new(clamped);
         }
     }
 
-    pub fn push_batch(&mut self, samples: &[f64]) -> Option<f32> {
+    pub fn push_batch(&mut self, samples: &[f64]) -> BreathingMetrics {
         let eval_step = (EVAL_INTERVAL_SECS * self.eff_fs).round().max(5.0) as usize;
         for &raw in samples {
             self.decim_acc += raw;
@@ -139,13 +155,19 @@ impl BreathingTracker {
                 }
             }
         }
-        self.rpm()
+        self.metrics()
     }
 
     fn evaluate_window(&mut self) {
-        let Some(raw_rpm) = estimate_breathing_rpm(&self.buf, self.eff_fs) else {
+        self.fresh_seq = self.fresh_seq.wrapping_add(1);
+        let (raw_rpm_opt, best_r) = estimate_breathing_rpm(&self.buf, self.eff_fs);
+        self.last_fresh_r = best_r.map(|r| ((r * 100.0).round() / 100.0) as f32);
+        let Some(raw_rpm) = raw_rpm_opt else {
+            self.last_fresh_rpm = None;
             return;
         };
+        self.last_fresh_rpm = Some(((raw_rpm * 10.0).round() / 10.0) as f32);
+
         let stale = self
             .last_valid
             .map(|(_, idx)| (self.decim_idx.saturating_sub(idx) as f64) / self.eff_fs > 25.0)
@@ -173,21 +195,24 @@ impl BreathingTracker {
         self.last_valid = Some((rounded, self.decim_idx));
     }
 
-    pub fn rpm(&self) -> Option<f32> {
-        if let Some((v, idx)) = self.last_valid {
+    pub fn metrics(&self) -> BreathingMetrics {
+        let rpm = self.last_valid.and_then(|(v, idx)| {
             let age_s = (self.decim_idx.saturating_sub(idx) as f64) / self.eff_fs;
-            if age_s <= HOLD_SECS {
-                return Some(v);
-            }
+            (age_s <= HOLD_SECS).then_some(v)
+        });
+        BreathingMetrics {
+            rpm,
+            fresh_rpm: self.last_fresh_rpm,
+            fresh_r: self.last_fresh_r,
+            fresh_seq: self.fresh_seq,
         }
-        None
     }
 }
 
-fn estimate_breathing_rpm(samples: &VecDeque<f64>, fs: f64) -> Option<f64> {
+fn estimate_breathing_rpm(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Option<f64>) {
     let n = samples.len();
     if n < 120 || fs < 5.0 {
-        return None;
+        return (None, None);
     }
 
     let mean = samples.iter().sum::<f64>() / (n as f64);
@@ -195,7 +220,7 @@ fn estimate_breathing_rpm(samples: &VecDeque<f64>, fs: f64) -> Option<f64> {
     let mut lp = Biquad::lowpass(fs, 0.50, 0.7071);
     let trim = (2.5 * fs).round() as usize;
     if n <= trim + 90 {
-        return None;
+        return (None, None);
     }
 
     let mut bp = Vec::with_capacity(n - trim);
@@ -211,7 +236,7 @@ fn estimate_breathing_rpm(samples: &VecDeque<f64>, fs: f64) -> Option<f64> {
     let med_abs = abs_vals[abs_vals.len() / 2];
     let p90_abs = abs_vals[(abs_vals.len() * 9) / 10];
     if p90_abs < 0.5 {
-        return None;
+        return (None, None);
     }
     let clip = (3.5 * med_abs).max(1.25 * p90_abs);
     let mut sig: Vec<f64> = bp.iter().map(|&v| v.clamp(-clip, clip)).collect();
@@ -223,7 +248,7 @@ fn estimate_breathing_rpm(samples: &VecDeque<f64>, fs: f64) -> Option<f64> {
     let lag_min = (fs * 60.0 / MAX_RPM).round().max(3.0) as usize;
     let lag_max = (fs * 60.0 / MIN_RPM).round() as usize;
     if sig.len() <= lag_max + 10 || lag_max <= lag_min {
-        return None;
+        return (None, None);
     }
 
     let mut corr = vec![0.0f64; lag_max + 2];
@@ -255,7 +280,8 @@ fn estimate_breathing_rpm(samples: &VecDeque<f64>, fs: f64) -> Option<f64> {
         }
     }
     if best_lag == 0 || best_r < MIN_AUTOCORR {
-        return None;
+        let reported_r = if best_r.is_finite() { Some(best_r.max(0.0)) } else { Some(0.0) };
+        return (None, reported_r);
     }
 
     // Subharmonic protection: if half-lag (double frequency = 1 breath vs 2 breaths) is nearly
@@ -274,6 +300,7 @@ fn estimate_breathing_rpm(samples: &VecDeque<f64>, fs: f64) -> Option<f64> {
         }
         if sub_lag > 0 && sub_r >= best_r * 0.72 && sub_r >= MIN_AUTOCORR {
             best_lag = sub_lag;
+            best_r = sub_r;
         }
     }
 
@@ -290,9 +317,9 @@ fn estimate_breathing_rpm(samples: &VecDeque<f64>, fs: f64) -> Option<f64> {
     let refined_lag = (best_lag as f64) + delta;
     let rpm = 60.0 * fs / refined_lag;
     if (MIN_RPM..=MAX_RPM).contains(&rpm) {
-        Some(rpm)
+        (Some(rpm), Some(best_r))
     } else {
-        None
+        (None, Some(best_r))
     }
 }
 
@@ -318,7 +345,7 @@ mod tests {
                 + 5_000.0 * (2.0 * PI * 6.0 * t).sin() * ((2.0 * PI * hr_hz * t).sin().max(0.0));
             batch.push(dc + breath + cardiac);
             if batch.len() == 40 {
-                rpm = tracker.push_batch(&batch);
+                rpm = tracker.push_batch(&batch).rpm;
                 batch.clear();
             }
         }
@@ -345,7 +372,7 @@ mod tests {
             }
             batch.push(v);
             if batch.len() == 40 {
-                rpm = tracker.push_batch(&batch);
+                rpm = tracker.push_batch(&batch).rpm;
                 batch.clear();
             }
         }

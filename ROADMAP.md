@@ -24,16 +24,14 @@ Each side can now switch between `fixed` (wall-clock curve) and `adaptive` (anch
 - **One-write nightly summary (`src/sessions.rs`):** Accumulates per-side sleep vitals and 15m thermal traces strictly in RAM all night (bridging brief <15m bathroom exits) and flushes one atomic ~1 KB JSON summary to `/persistent/nocturne/sessions/YYYY-MM-DD-{side}.json` on morning exit (`>= 45m` in bed, `>= 15m` empty), browsable via `GET /api/sessions` and the Pod tab's Recent Nights panel.
 - **Overnight tuning (ongoing):** Tune BCG HR low-cut (`~2.8–3.0 Hz` vs `5.0 Hz`) and dual-occupancy thresholds against full-night `peer2peer` raw captures paired with Pixel Watch 4 ground truth.
 
-## Phase 4: Self-Hosted Companion ML Brain (External CPU Inference)
+## Phase 4: Self-Hosted Companion ML Brain (In Progress — Core Shipped)
 
-Keep `nocturne` on the Pod 4 tiny, deterministic, and 100% safe offline while offloading heavy history storage and neural-net inference to a separate home-lab / personal infra box (e.g., a NixOS host on the LAN):
+Keep `nocturne` on the Pod 4 tiny, deterministic, and 100% safe offline while offloading heavy history storage and ML inference to a separate NixOS host (`peer2peer` over Tailscale):
 
-- **Raw sensor tap (`GET /ws/raw`):** Zero-overhead-when-idle WebSocket streaming 50 Hz-decimated 24-bit `0x35` piezo channels (`right1`/`left1`), 6-zone `0x33` capacitance, ambient temp/humidity, water loop temps, and cover tap events (~3 KB/s) for off-device archiving (Parquet / compressed NDJSON) with zero Pod eMMC wear.
-- **TTL-bounded autopilot nudge API:** Expose `POST /api/side/{side}/autopilot` (and matching MQTT topic) accepting `{ offset_f, ttl_secs, stage, reason }`. The Pod remains authoritative: hard-clamping offsets (e.g., +/- 4 F), enforcing dew-point/min/max safety, and automatically decaying back to the local deterministic schedule if the external ML box reboots or drops off the network.
-- **Wearable-calibrated training data:** Pair archived raw Pod 4 nights against consumer wearable exports (e.g., Pixel Watch / Fitbit / Health Connect PPG heart rate, respiration, HRV, and 4-stage Awake/Light/Deep/REM sleep labels) to solve cold-start labeling without clinical PSG hardware.
-- **Tiny CPU-only models:**
-  - **BCG waveform -> vitals & sleep staging:** Lightweight 1D-CNN / TCN / GRU over 10-30s epochs running in < 1 ms on CPU (ONNX Runtime / PyTorch / Burn) for posture-robust HR, breathing rate, and Wake/Light/Deep/REM classification.
-  - **Personalized thermal preference model:** Contextual bandit / small MLP trained per-side directly on cover tap feedback (`-1 F` / `+1 F` taps at night) and restlessness bursts to learn each sleeper's individual thermal curve.
+- **Raw sensor + feedback tap (`GET /ws/raw` — Shipped):** Zero-overhead-when-idle WebSocket streaming 50 Hz-decimated 24-bit `0x35` piezo channels, 6-zone `0x33` capacitance, ambient temp/humidity, water loop temps, cover taps, and structured `feedback` events whenever a sleeper adjusts temp in bed.
+- **TTL-bounded autopilot nudge API (`POST/DELETE /api/side/{side}/autopilot` — Shipped):** Accepts `{ offset_f, ttl_secs, stage, confidence, reason }` while keeping the Pod authoritative (hard-clamping offsets to `±4°F`, TTL `60..3600s`, automatic clean fallback if `peer2peer` drops off the network).
+- **Self-refining Bayesian thermal & bedtime learner (`companion/nocturne_brain.py` — Shipped):** Online Bayesian Ridge regression backed by `numpy` + `scipy.linalg` Cholesky with pessimistic uncertainty shrinkage (`0°F` night #1 prior, seasonal forgetting `γ=0.97`, explicit tap/UI + implicit comfort updates) and weekday-vs-weekend `bed_entry_at` EWMA predictor, packaged declaratively as `.#brain`.
+- **Wearable-calibrated causal 1D-TCN sleep stager (`companion/train_stager.py` — Ready for Overnight Data):** PyTorch + `numpy` + `scipy` (`.#stager` / `nix develop .#ml`) zero-phase Butterworth + Welch PSD + spectral entropy feeding a compact strictly-causal dilated 1D-TCN (`~40k` params, 30.5-min receptive field, <1 ms CPU inference) ready to train against full-night `peer2peer` archives + Pixel Watch 4 labels.
 
 ## Phase 5: Home Assistant Controls & Packaging
 

@@ -75,6 +75,13 @@ impl Biquad {
 pub struct HeartMetrics {
     pub bpm: Option<f32>,
     pub rmssd_ms: Option<f32>,
+    /// Unsmoothed, non-held per-window BPM for downstream autopilot variance/stage analysis.
+    pub fresh_bpm: Option<f32>,
+    /// Normalized autocorrelation quality (0..1) of the most recent evaluation window.
+    #[allow(dead_code)]
+    pub fresh_r: Option<f32>,
+    /// Monotonically incremented only when a fresh window is evaluated (never on held copies).
+    pub fresh_seq: u64,
 }
 
 pub struct BcgTracker {
@@ -88,7 +95,11 @@ pub struct BcgTracker {
     decim_idx: u64,
     samples_since_eval: usize,
     last_timestamp_ms: Option<u32>,
-    last_valid: Option<(HeartMetrics, u64)>,
+    last_valid: Option<(f32, u64)>,
+    last_valid_rmssd: Option<(f32, u64)>,
+    last_fresh_bpm: Option<f32>,
+    last_fresh_r: Option<f32>,
+    fresh_seq: u64,
     recent_bpms: VecDeque<f64>,
     smoothed_bpm: Option<f64>,
     smoothed_rmssd: Option<f64>,
@@ -112,6 +123,10 @@ impl BcgTracker {
             samples_since_eval: 0,
             last_timestamp_ms: None,
             last_valid: None,
+            last_valid_rmssd: None,
+            last_fresh_bpm: None,
+            last_fresh_r: None,
+            fresh_seq: 0,
             recent_bpms: VecDeque::with_capacity(6),
             smoothed_bpm: None,
             smoothed_rmssd: None,
@@ -128,7 +143,7 @@ impl BcgTracker {
 
     fn reconfigure_fs(&mut self, new_fs: f64) {
         let clamped = new_fs.clamp(40.0, 2000.0);
-        if (clamped - self.raw_fs).abs() / self.raw_fs > 0.08 {
+        if (clamped - self.raw_fs).abs() / self.raw_fs > 0.12 {
             self.raw_fs = clamped;
             self.decim_stride = (clamped / TARGET_DECIM_FS).round().max(1.0) as usize;
             self.eff_fs = clamped / (self.decim_stride as f64);
@@ -143,9 +158,11 @@ impl BcgTracker {
     pub fn push_batch(&mut self, samples: &[f64], timestamp_ms: Option<u32>) -> HeartMetrics {
         if let (Some(prev), Some(curr)) = (self.last_timestamp_ms, timestamp_ms) {
             let dt = curr.wrapping_sub(prev);
-            if (10..=500).contains(&dt) && !samples.is_empty() {
+            if (15..=500).contains(&dt) && !samples.is_empty() {
                 let measured_fs = (samples.len() as f64) * 1000.0 / f64::from(dt);
-                self.reconfigure_fs(0.9 * self.raw_fs + 0.1 * measured_fs);
+                if measured_fs >= 0.5 * self.raw_fs && measured_fs <= 2.0 * self.raw_fs {
+                    self.reconfigure_fs(0.95 * self.raw_fs + 0.05 * measured_fs);
+                }
             }
         }
         if timestamp_ms.is_some() {
@@ -176,9 +193,14 @@ impl BcgTracker {
     }
 
     fn evaluate_window(&mut self) {
-        let Some((raw_bpm, raw_rmssd)) = estimate_jwave_hr(&self.buf, self.eff_fs) else {
+        self.fresh_seq = self.fresh_seq.wrapping_add(1);
+        let (raw_bpm_opt, raw_rmssd, best_r) = estimate_jwave_hr(&self.buf, self.eff_fs);
+        self.last_fresh_r = best_r.map(|r| ((r * 100.0).round() / 100.0) as f32);
+        let Some(raw_bpm) = raw_bpm_opt else {
+            self.last_fresh_bpm = None;
             return;
         };
+        self.last_fresh_bpm = Some(((raw_bpm * 10.0).round() / 10.0) as f32);
 
         // Reset smoothing if we haven't had a fresh lock in >15s so fast transitions aren't sluggish.
         let stale_ema = self
@@ -205,45 +227,51 @@ impl BcgTracker {
             med_bpm
         };
         self.smoothed_bpm = Some(ema_bpm);
+        let bpm_out = ((ema_bpm * 10.0).round() / 10.0) as f32;
+        self.last_valid = Some((bpm_out, self.decim_idx));
 
-        let ema_rmssd = match (raw_rmssd, self.smoothed_rmssd) {
-            (Some(r), Some(prev)) if !stale_ema => {
-                let next = 0.25 * r + 0.75 * prev;
-                self.smoothed_rmssd = Some(next);
-                Some(next)
-            }
-            (Some(r), _) => {
-                self.smoothed_rmssd = Some(r);
-                Some(r)
-            }
-            (None, prev) => prev,
-        };
-
-        let metrics = HeartMetrics {
-            bpm: Some(((ema_bpm * 10.0).round() / 10.0) as f32),
-            rmssd_ms: ema_rmssd.map(|v| ((v * 10.0).round() / 10.0) as f32),
-        };
-        self.last_valid = Some((metrics, self.decim_idx));
+        if let Some(r) = raw_rmssd {
+            let rmssd_stale = self
+                .last_valid_rmssd
+                .map(|(_, idx)| (self.decim_idx.saturating_sub(idx) as f64) / self.eff_fs > 20.0)
+                .unwrap_or(true);
+            let next = match self.smoothed_rmssd {
+                Some(prev) if !rmssd_stale => 0.25 * r + 0.75 * prev,
+                _ => r,
+            };
+            self.smoothed_rmssd = Some(next);
+            let rmssd_out = ((next * 10.0).round() / 10.0) as f32;
+            self.last_valid_rmssd = Some((rmssd_out, self.decim_idx));
+        }
     }
 
     pub fn metrics(&self) -> HeartMetrics {
-        // Hold the last coherent reading for up to 30s across brief rolls/shifts so the UI and
-        // HA sensor stay calm instead of flickering to null.
-        if let Some((m, valid_idx)) = self.last_valid {
-            let age_s = (self.decim_idx.saturating_sub(valid_idx) as f64) / self.eff_fs;
-            if age_s <= HOLD_SECS {
-                return m;
-            }
+        // Hold the last coherent reading for up to 30s across brief rolls/shifts for calm UI/HA,
+        // while keeping `fresh_bpm`/`fresh_r`/`fresh_seq` strictly unheld for autopilot stats.
+        let bpm = self.last_valid.and_then(|(v, idx)| {
+            let age_s = (self.decim_idx.saturating_sub(idx) as f64) / self.eff_fs;
+            (age_s <= HOLD_SECS).then_some(v)
+        });
+        let rmssd_ms = self.last_valid_rmssd.and_then(|(v, idx)| {
+            let age_s = (self.decim_idx.saturating_sub(idx) as f64) / self.eff_fs;
+            (age_s <= HOLD_SECS).then_some(v)
+        });
+        HeartMetrics {
+            bpm,
+            rmssd_ms,
+            fresh_bpm: self.last_fresh_bpm,
+            fresh_r: self.last_fresh_r,
+            fresh_seq: self.fresh_seq,
         }
-        HeartMetrics::default()
     }
 }
 
 /// Core 5–15 Hz J-wave energy-envelope autocorrelation estimator + guided IBI RMSSD.
-fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> Option<(f64, Option<f64>)> {
+/// Returns `(locked_bpm, rmssd_ms, best_autocorr_r)`.
+fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Option<f64>, Option<f64>) {
     let n = samples.len();
     if n < 200 || fs < 30.0 {
-        return None;
+        return (None, None, None);
     }
 
     let mean = samples.iter().sum::<f64>() / (n as f64);
@@ -256,7 +284,7 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> Option<(f64, Option<f6
 
     let trim = (0.6 * fs).round() as usize;
     if n <= trim * 2 + 80 {
-        return None;
+        return (None, None, None);
     }
 
     let mut bp = Vec::with_capacity(n - trim);
@@ -274,14 +302,14 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> Option<(f64, Option<f6
     let med_abs = abs_vals[abs_vals.len() / 2];
     let p90_abs = abs_vals[(abs_vals.len() * 9) / 10];
     if p90_abs < 0.25 {
-        return None;
+        return (None, None, None);
     }
     let clip = (3.5 * med_abs).max(0.75 * p90_abs);
 
-    // Rectified J-wave energy envelope: LP @ 2.5 Hz (one smooth hump per beat) + HP @ 0.70 Hz
-    // (strips slow respiratory amplitude modulation of the J-wave).
+    // Rectified J-wave energy envelope: LP @ 2.5 Hz (one smooth hump per beat) + HP @ 0.50 Hz
+    // (strips 0.15-0.35 Hz respiratory modulation while keeping 42-55 bpm deep sleep unattenuated).
     let mut env_lp = Biquad::lowpass(fs, 2.5, 0.7071);
-    let mut env_hp = Biquad::highpass(fs, 0.70, 0.7071);
+    let mut env_hp = Biquad::highpass(fs, 0.50, 0.7071);
     let mut env = Vec::with_capacity(bp.len().saturating_sub(trim));
     for (i, &v) in bp.iter().enumerate() {
         let clipped = v.clamp(-clip, clip).abs();
@@ -294,7 +322,7 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> Option<(f64, Option<f6
     let lag_min = (fs * 60.0 / MAX_BPM).round().max(5.0) as usize;
     let lag_max = (fs * 60.0 / MIN_BPM).round() as usize;
     if env.len() <= lag_max + 20 || lag_max <= lag_min {
-        return None;
+        return (None, None, None);
     }
 
     // Unbiased normalized autocorrelation across 42..130 bpm.
@@ -323,7 +351,7 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> Option<(f64, Option<f6
     }
 
     if best_r < MIN_AUTOCORR {
-        return None;
+        return (None, None, Some(best_r.max(0.0)));
     }
 
     // Subharmonic protection: if lag/2 (fundamental HR) is also strongly correlated (>=65% of
@@ -365,7 +393,7 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> Option<(f64, Option<f6
     let interp_lag = (best_lag as f64) + delta;
     let bpm = (60.0 * fs / interp_lag).clamp(MIN_BPM, MAX_BPM);
 
-    // Guided peak-picking on the clean J-wave envelope for HRV RMSSD.
+    // Guided peak-picking on the clean J-wave envelope for HRV RMSSD (strictly adjacent beats only).
     let min_sep = (0.70 * interp_lag).max(4.0);
     let max_sep = 1.32 * interp_lag;
     let mut peaks: Vec<(f64, f64)> = Vec::new();
@@ -391,18 +419,21 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> Option<(f64, Option<f6
         }
     }
 
-    let mut ibis_ms = Vec::new();
-    for w in peaks.windows(2) {
+    let mut ibis_ms: Vec<(usize, f64)> = Vec::new();
+    for (pair_idx, w) in peaks.windows(2).enumerate() {
         let dt_samp = w[1].0 - w[0].0;
         if dt_samp >= 0.72 * interp_lag && dt_samp <= max_sep {
-            ibis_ms.push(dt_samp * 1000.0 / fs);
+            ibis_ms.push((pair_idx, dt_samp * 1000.0 / fs));
         }
     }
 
     let mut diff_sq = 0.0;
     let mut diff_n = 0usize;
     for w in ibis_ms.windows(2) {
-        let d = w[1] - w[0];
+        if w[1].0 != w[0].0 + 1 {
+            continue;
+        }
+        let d = w[1].1 - w[0].1;
         if d.abs() < 200.0 {
             diff_sq += d * d;
             diff_n += 1;
@@ -414,7 +445,7 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> Option<(f64, Option<f6
         None
     };
 
-    Some((bpm, rmssd_ms))
+    (Some(bpm), rmssd_ms, Some(best_r))
 }
 
 #[cfg(test)]

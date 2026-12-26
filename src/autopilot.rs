@@ -1,10 +1,10 @@
-//! Biometric cyclical Adaptive Schedules (Local Autopilot).
+//! Biometric cyclical Adaptive Schedules (Local Autopilot) with TTL-bounded ML nudge hook.
 //!
 //! Automatically detects sleep onset and cycles between `awake`, `light`, `deep` (slow-wave),
-//! and `rem` stages throughout the night using live cardiorespiratory + motion telemetry
-//! (24-bit piezo motion/restlessness, BCG heart rate, and breathing rate) with anti-thrash
-//! dwell hysteresis, bounded ambient room compensation (+/- 2 F), and rate-limited
-//! restlessness nudges (+/- 2 F, 0.5 F / 15m).
+//! and `rem` stages using fresh (non-held) BCG heart rate, breathing rate & autocorrelation
+//! coherence, and high-passed partner-cancelled piezo motion. Uses tick-rate-independent time
+//! constants, 4-minute sample-variance windows, anti-thrash dwell hysteresis, bounded ambient
+//! room compensation (+/- 2 F), and restlessness recovery toward the sleeper's own baseline.
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 
@@ -15,17 +15,20 @@ use chrono::{DateTime, Duration, Utc};
 use crate::config::AdaptiveConfig;
 
 const NEUTRAL_ROOM_F: f32 = 70.0;
-const NEUTRAL_BED_F: f32 = 78.0;
 const RESTLESS_TRIGGER: f32 = 35.0;
 const CALM_THRESHOLD: f32 = 15.0;
 
 const BIO_WINDOW_SECS: i64 = 6 * 60;
+const MIN_STATS_SPAN_SECS: i64 = 4 * 60;
+const MIN_STATS_SAMPLES: usize = 8;
+const BASELINE_HR_TAU_SECS: f64 = 120.0 * 60.0; // 2-hour time constant, tick-rate invariant
 const REM_MIN_LATENCY_MINS: i64 = 55;
 const STAGE_CONFIRM_MINS: i64 = 3;
 const AWAKE_CONFIRM_MINS: i64 = 4;
 const ONSET_CONFIRM_MINS: i64 = 5;
 const DEEP_REM_MIN_DWELL_MINS: i64 = 15;
 const LIGHT_MIN_DWELL_MINS: i64 = 8;
+const PRE_SLEEP_EMPTY_OFF_MINS: i64 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SleepStage {
@@ -45,6 +48,16 @@ impl SleepStage {
             SleepStage::Rem => "rem",
         }
     }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "awake" => Some(SleepStage::Awake),
+            "light" => Some(SleepStage::Light),
+            "deep" => Some(SleepStage::Deep),
+            "rem" => Some(SleepStage::Rem),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -59,11 +72,17 @@ pub struct AdaptiveSideState {
     pub candidate_stage: Option<(SleepStage, DateTime<Utc>)>,
     pub hr_win: VecDeque<(DateTime<Utc>, f32)>,
     pub br_win: VecDeque<(DateTime<Utc>, f32)>,
+    pub br_r_win: VecDeque<(DateTime<Utc>, f32)>,
+    pub last_hr_seq: u64,
+    pub last_br_seq: u64,
+    pub last_baseline_update_at: Option<DateTime<Utc>>,
     pub baseline_hr: Option<f32>,
     pub entry_hr_sum: f64,
     pub entry_hr_count: u32,
     pub restless_offset_f: f32,
     pub last_restless_step_at: Option<DateTime<Utc>>,
+    pub last_wake_ended_gen: u64,
+    pub last_manual_off_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,16 +101,32 @@ pub struct AdaptiveInputs<'a> {
     pub now_utc: DateTime<Utc>,
     pub local_hhmm: &'a str,
     pub power_off_hhmm: &'a str,
+    pub day_enabled: bool,
     pub present: bool,
     pub restlessness_5m: f32,
-    pub heart_rate_bpm: Option<f32>,
-    pub breathing_rate_rpm: Option<f32>,
+    pub motion_mature_5m: bool,
+    /// Fresh, non-held HR reading & monotonic evaluation sequence from `BcgTracker`.
+    pub fresh_hr_bpm: Option<f32>,
+    pub fresh_hr_seq: u64,
+    /// Fresh, non-held breathing rate, autocorr coherence (0..1), and sequence from `BreathingTracker`.
+    pub fresh_br_rpm: Option<f32>,
+    pub fresh_br_r: Option<f32>,
+    pub fresh_br_seq: u64,
     pub ambient_f: Option<f32>,
     pub ambient_humidity_pct: Option<f32>,
     pub thermal_wake_active: bool,
+    pub wake_ended_gen: u64,
+    pub manual_off_at: Option<DateTime<Utc>>,
+    pub external_offset_f: f32,
+    pub external_stage: Option<SleepStage>,
+    pub external_reason: Option<&'a str>,
 }
 
 impl AdaptiveSideState {
+    pub fn is_active(&self) -> bool {
+        self.bed_entry_at.is_some() || self.prep_started_at.is_some()
+    }
+
     pub fn reset(&mut self) {
         self.prep_started_at = None;
         self.bed_entry_at = None;
@@ -102,6 +137,8 @@ impl AdaptiveSideState {
         self.candidate_stage = None;
         self.hr_win.clear();
         self.br_win.clear();
+        self.br_r_win.clear();
+        self.last_baseline_update_at = None;
         self.baseline_hr = None;
         self.entry_hr_sum = 0.0;
         self.entry_hr_count = 0;
@@ -113,11 +150,43 @@ impl AdaptiveSideState {
         let cfg = inp.cfg;
         let now = inp.now_utc;
 
+        // If Phase 1 Thermal Wake just finished or was dismissed (cover tap / UI / bed exit),
+        // end the overnight session cleanly so autopilot never resurrects power 5s later.
+        if inp.wake_ended_gen != self.last_wake_ended_gen {
+            self.last_wake_ended_gen = inp.wake_ended_gen;
+            if self.is_active() {
+                self.reset();
+                self.last_session_ended_at = Some(now);
+                return AdaptiveDecision {
+                    phase: None,
+                    target_temp_f: None,
+                    power_on: false,
+                    power_off: false,
+                    reason: Some("Wake finished · off".into()),
+                    bed_entry_at: None,
+                };
+            }
+        }
+
+        // Respect explicit user power-OFF (quad-tap / bedside power button): suspend current session.
+        if inp.manual_off_at != self.last_manual_off_at {
+            self.last_manual_off_at = inp.manual_off_at;
+            if self.is_active() {
+                self.reset();
+                self.last_session_ended_at = Some(now);
+                return AdaptiveDecision {
+                    phase: None,
+                    target_temp_f: None,
+                    power_on: false,
+                    power_off: false,
+                    reason: Some("Paused · turned off".into()),
+                    bed_entry_at: None,
+                };
+            }
+        }
+
         // Hard morning backstop: if a session is still active at wall-clock power_off, end it.
-        if inp.local_hhmm == inp.power_off_hhmm
-            && (self.bed_entry_at.is_some() || self.prep_started_at.is_some())
-            && !inp.thermal_wake_active
-        {
+        if inp.local_hhmm == inp.power_off_hhmm && self.is_active() && !inp.thermal_wake_active {
             self.reset();
             self.last_session_ended_at = Some(now);
             return AdaptiveDecision {
@@ -130,8 +199,9 @@ impl AdaptiveSideState {
             };
         }
 
-        // Start bedtime prep window at `cfg.prep_time` when idle.
-        if self.bed_entry_at.is_none()
+        // Start bedtime prep window at `cfg.prep_time` when idle (only if today's schedule is enabled).
+        if inp.day_enabled
+            && self.bed_entry_at.is_none()
             && self.prep_started_at.is_none()
             && inp.local_hhmm == cfg.prep_time
         {
@@ -139,8 +209,8 @@ impl AdaptiveSideState {
         }
 
         // Anchor `bed_entry_at` when sleeper enters bed during prep OR evening/night window
-        // (18:00..05:59) as long as a previous session didn't just auto-end within 2 hours.
-        if self.bed_entry_at.is_none() && inp.present {
+        // (19:00..05:59) as long as today's schedule is enabled and no session just ended within 2h.
+        if inp.day_enabled && self.bed_entry_at.is_none() && inp.present {
             let recently_ended = self
                 .last_session_ended_at
                 .map(|t| now - t < Duration::hours(2))
@@ -176,7 +246,7 @@ impl AdaptiveSideState {
                         bed_entry_at: None,
                     };
                 }
-                let target = (cfg.entry_temp_f + amb_offset).round().clamp(55.0, 110.0);
+                let target = round_half((cfg.entry_temp_f + amb_offset).clamp(55.0, 110.0));
                 let mut reason = format!("Prep {:.0}° · waiting for bed entry", cfg.entry_temp_f);
                 append_offset(&mut reason, "room", amb_offset);
                 return AdaptiveDecision {
@@ -204,27 +274,56 @@ impl AdaptiveSideState {
 
         let elapsed_min = (now - entry_at).num_minutes().max(0);
         if inp.present {
-            self.empty_since = None;
-            self.push_biometrics(now, elapsed_min, inp.heart_rate_bpm, inp.breathing_rate_rpm);
-        } else {
-            self.empty_since.get_or_insert(now);
-        }
-
-        // Morning auto-off: after minimum sleep duration + sustained empty bed, shut off cleanly.
-        if !inp.present && elapsed_min >= i64::from(cfg.min_sleep_minutes) {
-            if let Some(es) = self.empty_since {
-                if (now - es).num_minutes() >= i64::from(cfg.empty_off_minutes) {
-                    self.reset();
-                    self.last_session_ended_at = Some(now);
-                    return AdaptiveDecision {
-                        phase: None,
-                        target_temp_f: None,
-                        power_on: false,
-                        power_off: true,
-                        reason: Some("Morning exit · auto-off".into()),
-                        bed_entry_at: None,
-                    };
+            // Clear bio windows after any brief bed exit (>30s) so post-walk HR doesn't mix with
+            // pre-exit calm HR and falsely trigger REM irregularity.
+            if let Some(es) = self.empty_since.take() {
+                if (now - es).num_seconds() >= 30 {
+                    self.hr_win.clear();
+                    self.br_win.clear();
+                    self.br_r_win.clear();
                 }
+            }
+            self.push_biometrics(
+                now,
+                elapsed_min,
+                inp.fresh_hr_bpm,
+                inp.fresh_hr_seq,
+                inp.fresh_br_rpm,
+                inp.fresh_br_r,
+                inp.fresh_br_seq,
+            );
+        } else {
+            let es = *self.empty_since.get_or_insert(now);
+            let empty_min = (now - es).num_minutes();
+
+            // Pre-sleep empty timeout: if someone sat on the bed at 7:30 PM for 5s and left before
+            // ever falling asleep, turn off cleanly after 15m WITHOUT setting the 2h bedtime lockout.
+            if self.sleep_onset_at.is_none() && empty_min >= PRE_SLEEP_EMPTY_OFF_MINS {
+                self.reset();
+                return AdaptiveDecision {
+                    phase: None,
+                    target_temp_f: None,
+                    power_on: false,
+                    power_off: true,
+                    reason: Some("Bed empty · auto-off".into()),
+                    bed_entry_at: None,
+                };
+            }
+
+            // Morning auto-off: after minimum sleep duration + sustained empty bed, shut off cleanly.
+            if elapsed_min >= i64::from(cfg.min_sleep_minutes)
+                && empty_min >= i64::from(cfg.empty_off_minutes)
+            {
+                self.reset();
+                self.last_session_ended_at = Some(now);
+                return AdaptiveDecision {
+                    phase: None,
+                    target_temp_f: None,
+                    power_on: false,
+                    power_off: true,
+                    reason: Some("Morning exit · auto-off".into()),
+                    bed_entry_at: None,
+                };
             }
         }
 
@@ -240,9 +339,20 @@ impl AdaptiveSideState {
             };
         }
 
-        // Automatic biometric sleep-stage classification & cyclical transitions.
+        // Automatic biometric sleep-stage classification & cyclical transitions (or external ML override).
         if inp.present {
-            self.update_stage(now, elapsed_min, inp.restlessness_5m);
+            if let Some(ext_stage) = inp.external_stage {
+                if ext_stage != SleepStage::Awake && self.sleep_onset_at.is_none() {
+                    self.sleep_onset_at = Some(now);
+                }
+                if self.stage != ext_stage {
+                    self.stage = ext_stage;
+                    self.stage_entered_at = Some(now);
+                    self.candidate_stage = None;
+                }
+            } else {
+                self.update_stage(now, elapsed_min, inp.restlessness_5m);
+            }
         }
 
         let (base_temp, stage_label, detail_hint) = match self.stage {
@@ -256,29 +366,41 @@ impl AdaptiveSideState {
                 },
             ),
             SleepStage::Light => (cfg.entry_temp_f, "Light sleep", None),
-            SleepStage::Deep => (cfg.deep_temp_f, "Deep sleep", Some("auto")),
-            SleepStage::Rem => (cfg.late_temp_f, "REM sleep", Some("auto")),
+            SleepStage::Deep => (
+                cfg.deep_temp_f,
+                "Deep sleep",
+                Some(if inp.external_stage.is_some() { "ML" } else { "auto" }),
+            ),
+            SleepStage::Rem => (
+                cfg.late_temp_f,
+                "REM sleep",
+                Some(if inp.external_stage.is_some() { "ML" } else { "auto" }),
+            ),
         };
 
-        // Restlessness guard: bounded +/- 2 F toward neutral, rate-limited to 0.5 F / 15 min.
-        if cfg.restlessness_guard && inp.present {
+        // Restlessness guard: only active once asleep with a mature >=3m motion window, gently
+        // relaxing stage excursions (Deep/REM) back toward the user's own `entry_temp_f` baseline
+        // instead of pushing cool sleepers toward an arbitrary hardcoded 78 F.
+        if cfg.restlessness_guard && inp.present && self.sleep_onset_at.is_some() && inp.motion_mature_5m {
             let due = self
                 .last_restless_step_at
                 .map(|t| now - t >= Duration::minutes(15))
                 .unwrap_or(true);
             if due {
                 if inp.restlessness_5m >= RESTLESS_TRIGGER {
-                    let dir = if base_temp < NEUTRAL_BED_F { 0.5 } else { -0.5 };
-                    let next = (self.restless_offset_f + dir).clamp(-2.0, 2.0);
-                    if (next - self.restless_offset_f).abs() > 0.01 {
-                        self.restless_offset_f = next;
-                        self.last_restless_step_at = Some(now);
+                    let diff_to_entry = cfg.entry_temp_f - base_temp;
+                    if diff_to_entry.abs() >= 0.5 {
+                        let dir = if diff_to_entry > 0.0 { 0.5 } else { -0.5 };
+                        let max_mag = diff_to_entry.abs().min(2.0);
+                        let next = (self.restless_offset_f + dir).clamp(-max_mag, max_mag);
+                        if (next - self.restless_offset_f).abs() > 0.01 {
+                            self.restless_offset_f = round_half(next);
+                            self.last_restless_step_at = Some(now);
+                        }
                     }
-                } else if inp.restlessness_5m < CALM_THRESHOLD && self.restless_offset_f.abs() >= 0.5
-                {
+                } else if inp.restlessness_5m < CALM_THRESHOLD && self.restless_offset_f.abs() >= 0.5 {
                     let decay = if self.restless_offset_f > 0.0 { -0.5 } else { 0.5 };
-                    self.restless_offset_f =
-                        ((self.restless_offset_f + decay) * 2.0).round() / 2.0;
+                    self.restless_offset_f = round_half(self.restless_offset_f + decay);
                     self.last_restless_step_at = Some(now);
                 }
             }
@@ -286,9 +408,10 @@ impl AdaptiveSideState {
             self.restless_offset_f = 0.0;
         }
 
-        let target = (base_temp + amb_offset + self.restless_offset_f)
-            .round()
-            .clamp(55.0, 110.0);
+        let ext_offset = inp.external_offset_f.clamp(-4.0, 4.0);
+        let target = round_half(
+            (base_temp + amb_offset + self.restless_offset_f + ext_offset).clamp(55.0, 110.0),
+        );
 
         let mut reason = format!("{stage_label} {base_temp:.0}°");
         if let Some(h) = detail_hint {
@@ -300,6 +423,13 @@ impl AdaptiveSideState {
             amb_offset,
         );
         append_offset(&mut reason, "restless", self.restless_offset_f);
+        if ext_offset.abs() >= 0.25 {
+            if let Some(ext_r) = inp.external_reason {
+                reason.push_str(&format!(" · {ext_r}"));
+            } else {
+                append_offset(&mut reason, "learned", ext_offset);
+            }
+        }
 
         AdaptiveDecision {
             phase: Some(self.stage.as_str()),
@@ -311,12 +441,16 @@ impl AdaptiveSideState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_biometrics(
         &mut self,
         now: DateTime<Utc>,
         elapsed_min: i64,
-        hr: Option<f32>,
-        br: Option<f32>,
+        fresh_hr: Option<f32>,
+        hr_seq: u64,
+        fresh_br: Option<f32>,
+        fresh_br_r: Option<f32>,
+        br_seq: u64,
     ) {
         let cutoff = now - Duration::seconds(BIO_WINDOW_SECS);
         while self.hr_win.front().map(|(t, _)| *t < cutoff).unwrap_or(false) {
@@ -325,26 +459,51 @@ impl AdaptiveSideState {
         while self.br_win.front().map(|(t, _)| *t < cutoff).unwrap_or(false) {
             self.br_win.pop_front();
         }
-        if let Some(h) = hr {
-            if (38.0..=140.0).contains(&h) {
-                self.hr_win.push_back((now, h));
-                if self.sleep_onset_at.is_none() && elapsed_min <= 12 {
-                    self.entry_hr_sum += f64::from(h);
-                    self.entry_hr_count += 1;
-                    self.baseline_hr = Some((self.entry_hr_sum / f64::from(self.entry_hr_count)) as f32);
-                } else if self.baseline_hr.is_none() {
-                    self.baseline_hr = Some(h);
-                } else if self.stage == SleepStage::Light {
-                    // Gently track light-sleep reference without letting Deep or REM drag it away.
-                    if let Some(b) = self.baseline_hr {
-                        self.baseline_hr = Some(0.992 * b + 0.008 * h);
+        while self.br_r_win.front().map(|(t, _)| *t < cutoff).unwrap_or(false) {
+            self.br_r_win.pop_front();
+        }
+
+        // Only push genuinely fresh (non-held) HR samples so dropout holds never inject flat lines.
+        if hr_seq != self.last_hr_seq {
+            self.last_hr_seq = hr_seq;
+            if let Some(h) = fresh_hr {
+                if (38.0..=140.0).contains(&h) {
+                    self.hr_win.push_back((now, h));
+                    if self.sleep_onset_at.is_none() && elapsed_min <= 12 {
+                        self.entry_hr_sum += f64::from(h);
+                        self.entry_hr_count += 1;
+                        self.baseline_hr =
+                            Some((self.entry_hr_sum / f64::from(self.entry_hr_count)) as f32);
+                        self.last_baseline_update_at = Some(now);
+                    } else if self.baseline_hr.is_none() {
+                        self.baseline_hr = Some(h);
+                        self.last_baseline_update_at = Some(now);
+                    } else if self.stage == SleepStage::Light {
+                        // Tick-rate invariant 2-hour EMA tracking light-sleep HR baseline.
+                        let dt_secs = self
+                            .last_baseline_update_at
+                            .map(|t| (now - t).num_seconds().clamp(1, 300) as f64)
+                            .unwrap_or(5.0);
+                        let alpha = (1.0 - (-dt_secs / BASELINE_HR_TAU_SECS).exp()) as f32;
+                        if let Some(b) = self.baseline_hr {
+                            self.baseline_hr = Some(b + alpha * (h - b));
+                        }
+                        self.last_baseline_update_at = Some(now);
                     }
                 }
             }
         }
-        if let Some(b) = br {
-            if (6.0..=32.0).contains(&b) {
-                self.br_win.push_back((now, b));
+
+        // Only push genuinely fresh breathing samples + autocorr coherence (even when lock drops!).
+        if br_seq != self.last_br_seq {
+            self.last_br_seq = br_seq;
+            if let Some(b) = fresh_br {
+                if (6.0..=32.0).contains(&b) {
+                    self.br_win.push_back((now, b));
+                }
+            }
+            if let Some(r) = fresh_br_r {
+                self.br_r_win.push_back((now, r.clamp(0.0, 1.0)));
             }
         }
     }
@@ -352,6 +511,7 @@ impl AdaptiveSideState {
     fn update_stage(&mut self, now: DateTime<Utc>, elapsed_min: i64, mot5: f32) {
         let hr_stats = window_stats(&self.hr_win);
         let br_stats = window_stats(&self.br_win);
+        let br_r_mean = window_mean(&self.br_r_win);
 
         // 1. Pre-sleep onset detection: hold Bedtime/Awake while user is still reading/scrolling/moving.
         if self.sleep_onset_at.is_none() {
@@ -389,17 +549,22 @@ impl AdaptiveSideState {
             .map(|t| (now - t).num_minutes().max(0))
             .unwrap_or(0);
 
-        // 2. Classify instantaneous candidate stage from live cardiorespiratory + motion signature.
-        let raw = classify_biometric_stage(asleep_min, mot5, hr_stats, br_stats, self.baseline_hr);
+        let raw = classify_biometric_stage(
+            asleep_min,
+            mot5,
+            hr_stats,
+            br_stats,
+            br_r_mean,
+            self.baseline_hr,
+        );
 
         if raw == self.stage {
             self.candidate_stage = None;
             return;
         }
 
-        // Enforce minimum dwell so water thermal inertia never chases brief noise.
         let min_dwell = match (self.stage, raw) {
-            (_, SleepStage::Awake) => 0, // Sustained arousal can always exit a sleep stage
+            (_, SleepStage::Awake) => 0,
             (SleepStage::Deep | SleepStage::Rem, _) => DEEP_REM_MIN_DWELL_MINS,
             (SleepStage::Light, SleepStage::Deep | SleepStage::Rem) => LIGHT_MIN_DWELL_MINS,
             (SleepStage::Awake, _) => 3,
@@ -434,9 +599,14 @@ impl AdaptiveSideState {
     }
 }
 
+/// Unbiased sample mean & std-dev requiring both >= 8 fresh samples and >= 4 min time span.
 fn window_stats(win: &VecDeque<(DateTime<Utc>, f32)>) -> Option<(f32, f32)> {
     let n = win.len();
-    if n < 6 {
+    if n < MIN_STATS_SAMPLES {
+        return None;
+    }
+    let span_secs = (win.back()?.0 - win.front()?.0).num_seconds();
+    if span_secs < MIN_STATS_SPAN_SECS {
         return None;
     }
     let mean = win.iter().map(|(_, v)| f64::from(*v)).sum::<f64>() / (n as f64);
@@ -447,8 +617,20 @@ fn window_stats(win: &VecDeque<(DateTime<Utc>, f32)>) -> Option<(f32, f32)> {
             d * d
         })
         .sum::<f64>()
-        / (n as f64);
+        / ((n - 1) as f64);
     Some((mean as f32, var.sqrt() as f32))
+}
+
+fn window_mean(win: &VecDeque<(DateTime<Utc>, f32)>) -> Option<f32> {
+    if win.len() < MIN_STATS_SAMPLES {
+        return None;
+    }
+    let span_secs = (win.back()?.0 - win.front()?.0).num_seconds();
+    if span_secs < MIN_STATS_SPAN_SECS {
+        return None;
+    }
+    let mean = win.iter().map(|(_, v)| f64::from(*v)).sum::<f64>() / (win.len() as f64);
+    Some(mean as f32)
 }
 
 fn classify_biometric_stage(
@@ -456,42 +638,43 @@ fn classify_biometric_stage(
     mot5: f32,
     hr_stats: Option<(f32, f32)>,
     br_stats: Option<(f32, f32)>,
+    br_r_mean: Option<f32>,
     baseline_hr: Option<f32>,
 ) -> SleepStage {
-    // Sustained motion / tossing -> awake arousal
     if mot5 >= 28.0 {
         return SleepStage::Awake;
     }
 
     // REM sleep: after physiological latency (~55m), body is still (atonia) while cardiorespiratory
-    // variability and/or heart rate surge relative to resting baseline.
+    // variability surges OR breathing autocorrelation coherence drops (phasic REM irregularity).
     if asleep_min >= REM_MIN_LATENCY_MINS && mot5 < 14.0 {
         let hr_rem = match (hr_stats, baseline_hr) {
             (Some((mean, std)), Some(base)) => std >= 2.8 || (mean >= base + 1.5 && std >= 1.6),
             (Some((_, std)), None) => std >= 3.0,
             _ => false,
         };
-        let br_rem = br_stats.map(|(_, std)| std >= 1.35).unwrap_or(false);
-        if hr_rem || br_rem {
+        let br_var_rem = br_stats.map(|(_, std)| std >= 1.25).unwrap_or(false);
+        let br_irreg_rem = br_r_mean.map(|r| r < 0.42).unwrap_or(false) && mot5 < 10.0;
+        if hr_rem || br_var_rem || br_irreg_rem {
             return SleepStage::Rem;
         }
     }
 
-    // Deep (slow-wave) sleep: rock-still body + depressed, regular HR + steady breathing.
+    // Deep (slow-wave) sleep: rock-still body + depressed, regular HR + coherent, steady breathing
+    // (no absolute br_mean cutoff so higher-baseline breathers still enter Deep cleanly).
     if mot5 < 8.0 {
         let hr_deep = match (hr_stats, baseline_hr) {
             (Some((mean, std)), Some(base)) => mean <= base - 1.5 && std < 2.2,
             (Some((_, std)), None) => std < 1.5,
             _ => false,
         };
-        let br_steady = br_stats
-            .map(|(mean, std)| std < 1.1 && mean <= 18.5)
-            .unwrap_or(true);
-        if hr_deep && br_steady {
+        let br_regular = br_stats.map(|(_, std)| std < 1.0).unwrap_or(true)
+            && br_r_mean.map(|r| r >= 0.45).unwrap_or(true);
+        if hr_deep && br_regular {
             return SleepStage::Deep;
         }
-        // Graceful circadian fallback if HR/BR sensor temporarily loses lock in a quiet posture.
-        if hr_stats.is_none() && br_stats.is_none() && mot5 < 5.0 {
+        // Graceful circadian fallback if sensors temporarily lose lock in a quiet posture.
+        if hr_stats.is_none() && br_stats.is_none() && br_r_mean.is_none() && mot5 < 5.0 {
             if asleep_min >= 20 && asleep_min < 180 {
                 return SleepStage::Deep;
             }
@@ -501,7 +684,6 @@ fn classify_biometric_stage(
         }
     }
 
-    // Late-morning REM-heavy fallback when biometrics are unavailable after 5.5h asleep.
     if hr_stats.is_none() && br_stats.is_none() && asleep_min >= 330 && mot5 < 12.0 {
         return SleepStage::Rem;
     }
@@ -514,13 +696,16 @@ pub fn compute_ambient_offset(ambient_f: Option<f32>, humidity_pct: Option<f32>)
         return 0.0;
     };
     let humid_bump = if humidity_pct.unwrap_or(45.0) > 60.0 {
-        0.5
+        1.5
     } else {
         0.0
     };
     let raw = -(((room_f + humid_bump) - NEUTRAL_ROOM_F) * 0.25);
-    let stepped = (raw * 2.0).round() / 2.0;
-    stepped.clamp(-2.0, 2.0)
+    round_half(raw).clamp(-2.0, 2.0)
+}
+
+fn round_half(v: f32) -> f32 {
+    (v * 2.0).round() / 2.0
 }
 
 fn append_offset(buf: &mut String, label: &str, offset: f32) {
@@ -543,7 +728,7 @@ fn in_night_entry_window(hhmm: &str) -> bool {
     let Ok(hour) = h.parse::<u32>() else {
         return false;
     };
-    hour >= 18 || hour < 6
+    hour >= 19 || hour < 6
 }
 
 #[cfg(test)]
@@ -556,7 +741,7 @@ mod tests {
             prep_timeout_minutes: 120,
             entry_temp_f: 70.0,
             deep_temp_f: 67.0,
-            late_temp_f: 73.0,
+            late_temp_f: 75.0,
             empty_off_minutes: 20,
             min_sleep_minutes: 180,
             ambient_comp: true,
@@ -564,183 +749,183 @@ mod tests {
         }
     }
 
+    fn base_inputs<'a>(cfg: &'a AdaptiveConfig, now: DateTime<Utc>, hhmm: &'a str) -> AdaptiveInputs<'a> {
+        AdaptiveInputs {
+            cfg,
+            now_utc: now,
+            local_hhmm: hhmm,
+            power_off_hhmm: "10:00",
+            day_enabled: true,
+            present: false,
+            restlessness_5m: 0.0,
+            motion_mature_5m: true,
+            fresh_hr_bpm: None,
+            fresh_hr_seq: 0,
+            fresh_br_rpm: None,
+            fresh_br_r: None,
+            fresh_br_seq: 0,
+            ambient_f: Some(70.0),
+            ambient_humidity_pct: Some(45.0),
+            thermal_wake_active: false,
+            wake_ended_gen: 0,
+            manual_off_at: None,
+            external_offset_f: 0.0,
+            external_stage: None,
+            external_reason: None,
+        }
+    }
+
     #[test]
-    fn cycles_automatically_across_awake_light_deep_rem_deep_and_morning_auto_off() {
+    fn cycles_at_real_5s_cadence_including_phasic_rem_coherence_drop_and_wake_dismiss() {
         let cfg = test_cfg();
         let mut st = AdaptiveSideState::default();
         let t0 = Utc::now();
+        let mut seq: u64 = 0;
 
-        // 1. 22:00 prep starts in warm 78F room (-2F ambient offset -> 68F)
-        let d = st.step(AdaptiveInputs {
-            cfg: &cfg,
-            now_utc: t0,
-            local_hhmm: "22:00",
-            power_off_hhmm: "10:00",
-            present: false,
-            restlessness_5m: 0.0,
-            heart_rate_bpm: None,
-            breathing_rate_rpm: None,
-            ambient_f: Some(78.0),
-            ambient_humidity_pct: Some(40.0),
-            thermal_wake_active: false,
-        });
+        // 1. 22:00 prep starts in warm 72F room (-0.5 F ambient offset must NOT be swallowed!)
+        let mut inp = base_inputs(&cfg, t0, "22:00");
+        inp.ambient_f = Some(72.0);
+        let d = st.step(inp);
         assert_eq!(d.phase, Some("prep"));
-        assert_eq!(d.target_temp_f, Some(68.0));
-        assert!(d.power_on);
+        assert_eq!(d.target_temp_f, Some(69.5));
 
-        // 2. User gets into bed at 23:00 and scrolls on phone for 45 min (mot=18, HR=74) -> stays Bedtime/Awake!
+        // 2. Climb in at 23:00 with immature climb-in motion spike -> must NOT fire restlessness_guard!
         let mut t = t0 + Duration::minutes(60);
         let mut last = d;
-        for m in 0..45 {
-            t = t0 + Duration::minutes(60 + m);
-            last = st.step(AdaptiveInputs {
-                cfg: &cfg,
-                now_utc: t,
-                local_hhmm: "23:15",
-                power_off_hhmm: "10:00",
-                present: true,
-                restlessness_5m: 18.0,
-                heart_rate_bpm: Some(74.0 + ((m % 3) as f32 - 1.0)),
-                breathing_rate_rpm: Some(16.0),
-                ambient_f: Some(70.0),
-                ambient_humidity_pct: Some(45.0),
-                thermal_wake_active: false,
-            });
+        for step in 0..(45 * 12) {
+            t += Duration::seconds(5);
+            seq += 1;
+            let mut i = base_inputs(&cfg, t, "23:15");
+            i.present = true;
+            i.restlessness_5m = if step < 12 { 85.0 } else { 18.0 };
+            i.motion_mature_5m = step >= 36;
+            i.fresh_hr_bpm = Some(74.0 + ((step % 4) as f32 - 1.5));
+            i.fresh_hr_seq = seq;
+            i.fresh_br_rpm = Some(16.0);
+            i.fresh_br_r = Some(0.65);
+            i.fresh_br_seq = seq;
+            last = st.step(i);
         }
         assert_eq!(last.phase, Some("awake"));
         assert_eq!(last.target_temp_f, Some(70.0));
 
-        // 3. Falls asleep: goes still (mot=3) and HR drops to 65 bpm, steady breathing 13.5 -> auto-enters Light then Deep!
-        for step in 1..=30 {
-            t += Duration::minutes(1);
-            last = st.step(AdaptiveInputs {
-                cfg: &cfg,
-                now_utc: t,
-                local_hhmm: "00:10",
-                power_off_hhmm: "10:00",
-                present: true,
-                restlessness_5m: 3.0,
-                heart_rate_bpm: Some(65.0 + (step % 2) as f32 * 0.4),
-                breathing_rate_rpm: Some(13.5 + (step % 2) as f32 * 0.2),
-                ambient_f: Some(70.0),
-                ambient_humidity_pct: Some(45.0),
-                thermal_wake_active: false,
-            });
+        // 3. Fall asleep: still (mot=3), steady HR=65, coherent BR=14 (r=0.72) -> Light then Deep!
+        for step in 0..(30 * 12) {
+            t += Duration::seconds(5);
+            seq += 1;
+            let mut i = base_inputs(&cfg, t, "00:10");
+            i.present = true;
+            i.restlessness_5m = 3.0;
+            i.fresh_hr_bpm = Some(65.0 + (step % 2) as f32 * 0.3);
+            i.fresh_hr_seq = seq;
+            i.fresh_br_rpm = Some(14.0 + (step % 2) as f32 * 0.2);
+            i.fresh_br_r = Some(0.72);
+            i.fresh_br_seq = seq;
+            last = st.step(i);
         }
         assert_eq!(last.phase, Some("deep"));
         assert_eq!(last.target_temp_f, Some(67.0));
 
-        // 4. Advance past 60m sleep latency into REM bout (still body mot=6, variable HR 70..81 & irregular BR 14..19) -> auto-enters REM!
-        for step in 1..=55 {
-            t += Duration::minutes(1);
-            let var_hr = if step % 2 == 0 { 79.0 } else { 70.0 };
-            let var_br = if step % 2 == 0 { 18.5 } else { 14.0 };
-            last = st.step(AdaptiveInputs {
-                cfg: &cfg,
-                now_utc: t,
-                local_hhmm: "01:30",
-                power_off_hhmm: "10:00",
-                present: true,
-                restlessness_5m: 6.0,
-                heart_rate_bpm: Some(var_hr),
-                breathing_rate_rpm: Some(var_br),
-                ambient_f: Some(70.0),
-                ambient_humidity_pct: Some(45.0),
-                thermal_wake_active: false,
-            });
+        // 4. Advance past 55m latency into phasic REM: breathing loses lock (fresh_br_rpm = None,
+        //    fresh_br_r = 0.25!) -> must enter REM instead of inverting into Deep!
+        for _ in 0..(55 * 12) {
+            t += Duration::seconds(5);
+            seq += 1;
+            let mut i = base_inputs(&cfg, t, "01:30");
+            i.present = true;
+            i.restlessness_5m = 5.0;
+            i.fresh_hr_bpm = Some(72.0);
+            i.fresh_hr_seq = seq;
+            i.fresh_br_rpm = None; // Irregular phasic REM breathing dropped autocorr lock!
+            i.fresh_br_r = Some(0.25);
+            i.fresh_br_seq = seq;
+            last = st.step(i);
         }
         assert_eq!(last.phase, Some("rem"));
-        assert_eq!(last.target_temp_f, Some(73.0));
+        assert_eq!(last.target_temp_f, Some(75.0));
 
-        // 5. Cycle 2: drops BACK into calm slow-wave Deep sleep (mot=2, HR steady 64, BR steady 13.0) -> cycles back to Deep!
-        for step in 1..=25 {
-            t += Duration::minutes(1);
-            last = st.step(AdaptiveInputs {
-                cfg: &cfg,
-                now_utc: t,
-                local_hhmm: "02:15",
-                power_off_hhmm: "10:00",
-                present: true,
-                restlessness_5m: 2.0,
-                heart_rate_bpm: Some(64.0 + (step % 2) as f32 * 0.3),
-                breathing_rate_rpm: Some(13.0 + (step % 2) as f32 * 0.2),
-                ambient_f: Some(70.0),
-                ambient_humidity_pct: Some(45.0),
-                thermal_wake_active: false,
-            });
+        // 5. Cycle 2: calm steady HR=64, coherent BR=13.5 (r=0.75) -> cycles back to Deep!
+        for step in 0..(25 * 12) {
+            t += Duration::seconds(5);
+            seq += 1;
+            let mut i = base_inputs(&cfg, t, "02:15");
+            i.present = true;
+            i.restlessness_5m = 2.5;
+            i.fresh_hr_bpm = Some(64.0 + (step % 2) as f32 * 0.3);
+            i.fresh_hr_seq = seq;
+            i.fresh_br_rpm = Some(13.5);
+            i.fresh_br_r = Some(0.75);
+            i.fresh_br_seq = seq;
+            last = st.step(i);
         }
         assert_eq!(last.phase, Some("deep"));
         assert_eq!(last.target_temp_f, Some(67.0));
 
-        // 6. Past min_sleep_minutes (180m) + 21m empty bed -> morning auto-off!
-        t += Duration::minutes(60);
-        let d_out1 = st.step(AdaptiveInputs {
-            cfg: &cfg,
-            now_utc: t,
-            local_hhmm: "07:00",
-            power_off_hhmm: "10:00",
-            present: false,
-            restlessness_5m: 0.0,
-            heart_rate_bpm: None,
-            breathing_rate_rpm: None,
-            ambient_f: Some(70.0),
-            ambient_humidity_pct: Some(45.0),
-            thermal_wake_active: false,
-        });
-        assert!(!d_out1.power_off);
+        // 6. Thermal wake dismissal (wake_ended_gen increments) -> session ends and NEVER turns back ON!
+        t += Duration::seconds(5);
+        let mut i_end = base_inputs(&cfg, t, "08:00");
+        i_end.present = true;
+        i_end.wake_ended_gen = 1;
+        let d_end = st.step(i_end);
+        assert!(!d_end.power_on);
+        assert!(!st.is_active());
 
-        t += Duration::minutes(21);
-        let d_out2 = st.step(AdaptiveInputs {
-            cfg: &cfg,
-            now_utc: t,
-            local_hhmm: "07:21",
-            power_off_hhmm: "10:00",
-            present: false,
-            restlessness_5m: 0.0,
-            heart_rate_bpm: None,
-            breathing_rate_rpm: None,
-            ambient_f: Some(70.0),
-            ambient_humidity_pct: Some(45.0),
-            thermal_wake_active: false,
-        });
-        assert!(d_out2.power_off);
+        // 5 seconds later while still in bed, must stay OFF (not resurrect!)
+        t += Duration::seconds(5);
+        let mut i_after = base_inputs(&cfg, t, "08:00");
+        i_after.present = true;
+        i_after.wake_ended_gen = 1;
+        let d_after = st.step(i_after);
+        assert!(!d_after.power_on);
     }
 
     #[test]
-    fn prep_times_out_if_nobody_gets_into_bed() {
+    fn brief_evening_sit_down_turns_off_after_15m_without_locking_out_bedtime() {
         let cfg = test_cfg();
         let mut st = AdaptiveSideState::default();
         let t0 = Utc::now();
 
-        let d1 = st.step(AdaptiveInputs {
-            cfg: &cfg,
-            now_utc: t0,
-            local_hhmm: "22:00",
-            power_off_hhmm: "10:00",
-            present: false,
-            restlessness_5m: 0.0,
-            heart_rate_bpm: None,
-            breathing_rate_rpm: None,
-            ambient_f: Some(70.0),
-            ambient_humidity_pct: Some(45.0),
-            thermal_wake_active: false,
-        });
+        // Sit on bed at 19:30 for 5 seconds
+        let mut i1 = base_inputs(&cfg, t0, "19:30");
+        i1.present = true;
+        assert!(st.step(i1).power_on);
+
+        // Leave bed -> after 16m pre-sleep empty timeout, turns OFF cleanly
+        let i2 = base_inputs(&cfg, t0 + Duration::minutes(1), "19:31");
+        assert!(!st.step(i2).power_off);
+        let i3 = base_inputs(&cfg, t0 + Duration::minutes(17), "19:47");
+        assert!(st.step(i3).power_off);
+
+        // Real bedtime 30 minutes later at 20:17 -> must engage immediately (NOT locked out for 2h!)
+        let mut i4 = base_inputs(&cfg, t0 + Duration::minutes(47), "20:17");
+        i4.present = true;
+        let d4 = st.step(i4);
+        assert!(d4.power_on);
+        assert_eq!(d4.phase, Some("awake"));
+    }
+
+    #[test]
+    fn external_ml_nudge_is_clamped_and_prep_times_out() {
+        let cfg = test_cfg();
+        let mut st = AdaptiveSideState::default();
+        let t0 = Utc::now();
+
+        let d1 = st.step(base_inputs(&cfg, t0, "22:00"));
         assert!(d1.power_on);
 
-        let d2 = st.step(AdaptiveInputs {
-            cfg: &cfg,
-            now_utc: t0 + Duration::minutes(121),
-            local_hhmm: "00:01",
-            power_off_hhmm: "10:00",
-            present: false,
-            restlessness_5m: 0.0,
-            heart_rate_bpm: None,
-            breathing_rate_rpm: None,
-            ambient_f: Some(70.0),
-            ambient_humidity_pct: Some(45.0),
-            thermal_wake_active: false,
-        });
-        assert!(d2.power_off);
-        assert_eq!(d2.phase, None);
+        // External ML nudge requesting -9F gets hard-clamped to -4F on Deep (67 - 4 = 63F)
+        let mut i_ml = base_inputs(&cfg, t0 + Duration::minutes(5), "22:05");
+        i_ml.present = true;
+        i_ml.external_stage = Some(SleepStage::Deep);
+        i_ml.external_offset_f = -9.0;
+        i_ml.external_reason = Some("learned -4.0°");
+        let d_ml = st.step(i_ml);
+        assert_eq!(d_ml.phase, Some("deep"));
+        assert_eq!(d_ml.target_temp_f, Some(63.0));
+
+        // Fresh state: prep timeout if nobody ever gets into bed
+        let mut st2 = AdaptiveSideState::default();
+        assert!(st2.step(base_inputs(&cfg, t0, "22:00")).power_on);
+        assert!(st2.step(base_inputs(&cfg, t0 + Duration::minutes(121), "00:01")).power_off);
     }
 }

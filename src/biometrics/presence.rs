@@ -275,7 +275,12 @@ impl PresenceDetector {
                             || cap_eff >= CAP_SINGLE_ZONE_MASS
                     };
                     if currently_present {
+                        // During HOLD, if the opposite sleeper is actively shifting (high piezo),
+                        // don't let 45% crosstalk subtraction falsely evict a quiet sleeper whose
+                        // body is still clearly on the capacitance pad.
+                        let partner_spiking = other_ptp_raw >= 500_000.0;
                         (has_body_support && ptp >= PIEZO_HOLD_PTP && cap_eff >= CAP_FUSED_HOLD)
+                            || (has_body_support && partner_spiking && alive && cap_eff >= CAP_FUSED_HOLD)
                             || (alive
                                 && (cap_eff >= CAP_SOLO_HOLD
                                     || (second_zone >= SECOND_ZONE_ENTER && cap_eff >= 550.0)))

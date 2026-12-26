@@ -50,6 +50,13 @@
             ];
             targets = [ "aarch64-unknown-linux-musl" ];
           };
+          mlPython = pkgs.python3.withPackages (
+            ps: with ps; [
+              numpy
+              scipy
+              torch
+            ]
+          );
         in
         {
           default = pkgs.mkShell {
@@ -58,6 +65,11 @@
               pkgs.pkg-config
             ];
             RUST_LOG = "nocturne=debug";
+          };
+          ml = pkgs.mkShell {
+            packages = [
+              mlPython
+            ];
           };
         }
       );
@@ -70,6 +82,13 @@
             targets = [ "aarch64-unknown-linux-musl" ];
           };
           craneLib = (crane.mkLib pkgs).overrideToolchain rustBin;
+          mlPython = pkgs.python3.withPackages (
+            ps: with ps; [
+              numpy
+              scipy
+              torch
+            ]
+          );
 
           # Keep Cargo/Rust files plus embedded `ui/` assets (`include_str!`) while
           # allowing `buildDepsOnly` to stay completely cached across src/ui edits.
@@ -108,6 +127,20 @@
               cargoArtifacts = pod4Artifacts;
             }
           );
+          brain = pkgs.writeShellApplication {
+            name = "nocturne-brain";
+            runtimeInputs = [ mlPython ];
+            text = ''
+              exec python3 ${./companion/nocturne_brain.py} "$@"
+            '';
+          };
+          stager = pkgs.writeShellApplication {
+            name = "nocturne-train-stager";
+            runtimeInputs = [ mlPython ];
+            text = ''
+              exec python3 ${./companion/train_stager.py} "$@"
+            '';
+          };
         }
       );
     };

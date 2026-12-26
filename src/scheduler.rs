@@ -104,14 +104,19 @@ pub fn spawn(state: AppState) {
                 if side_cfg.away {
                     adaptive_states[idx].reset();
                     last_adaptive_cmd[idx] = None;
+                    state.clear_adaptive_meta(side).await;
                     continue;
                 }
                 let Some(day_sched) = side_cfg.schedule_for(local.weekday()) else {
                     continue;
                 };
-                if !day_sched.enabled {
+                if !day_sched.enabled
+                    && !(side_cfg.schedule_mode == ScheduleMode::Adaptive
+                        && adaptive_states[idx].is_active())
+                {
                     adaptive_states[idx].reset();
                     last_adaptive_cmd[idx] = None;
+                    state.clear_adaptive_meta(side).await;
                     continue;
                 }
 
@@ -122,38 +127,58 @@ pub fn spawn(state: AppState) {
                     .unwrap_or(false);
 
                 let mut sched_set_temp = false;
-                if !skip_sched {
+                if skip_sched {
+                    adaptive_states[idx].reset();
+                    last_adaptive_cmd[idx] = None;
+                    state.clear_adaptive_meta(side).await;
+                } else {
                     match side_cfg.schedule_mode {
                         ScheduleMode::Fixed => {
                             adaptive_states[idx].reset();
                             last_adaptive_cmd[idx] = None;
-                            if let Some((on, temp_f)) = evaluate_schedule_trigger(day_sched, &hhmm) {
-                                let key = format!("sched:{}:{minute_stamp}", side.as_str());
-                                if fired_minute_keys.insert(key) {
-                                    tracing::info!(
-                                        side = side.as_str(),
-                                        enabled = on,
-                                        ?temp_f,
-                                        time = %hhmm,
-                                        "Applying scheduled thermal step"
-                                    );
-                                    state.set_side_thermal(side, Some(on), temp_f).await;
-                                    if temp_f.is_some() {
-                                        sched_set_temp = true;
+                            if day_sched.enabled {
+                                if let Some((on, temp_f)) =
+                                    evaluate_schedule_trigger(day_sched, &hhmm)
+                                {
+                                    let key = format!("sched:{}:{minute_stamp}", side.as_str());
+                                    if fired_minute_keys.insert(key) {
+                                        tracing::info!(
+                                            side = side.as_str(),
+                                            enabled = on,
+                                            ?temp_f,
+                                            time = %hhmm,
+                                            "Applying scheduled thermal step"
+                                        );
+                                        state.set_side_thermal(side, Some(on), temp_f).await;
+                                        if temp_f.is_some() {
+                                            sched_set_temp = true;
+                                        }
                                     }
                                 }
                             }
                         }
                         ScheduleMode::Adaptive => {
+                            let active_ext = side_rt
+                                .external_autopilot
+                                .as_ref()
+                                .filter(|e| e.expires_at > now_utc);
+                            if side_rt.external_autopilot.is_some() && active_ext.is_none() {
+                                state.clear_external_autopilot(side).await;
+                            }
                             let dec = adaptive_states[idx].step(AdaptiveInputs {
                                 cfg: &side_cfg.adaptive,
                                 now_utc,
                                 local_hhmm: &hhmm,
                                 power_off_hhmm: &day_sched.power_off,
+                                day_enabled: day_sched.enabled,
                                 present: side_rt.present,
                                 restlessness_5m: side_rt.restlessness_5m.unwrap_or(0.0),
-                                heart_rate_bpm: side_rt.heart_rate_bpm,
-                                breathing_rate_rpm: side_rt.breathing_rate_rpm,
+                                motion_mature_5m: side_rt.motion_mature_5m,
+                                fresh_hr_bpm: side_rt.fresh_hr_bpm,
+                                fresh_hr_seq: side_rt.fresh_hr_seq,
+                                fresh_br_rpm: side_rt.fresh_br_rpm,
+                                fresh_br_r: side_rt.fresh_br_r,
+                                fresh_br_seq: side_rt.fresh_br_seq,
                                 ambient_f: snap.hardware.ambient.as_ref().map(|a| a.temp_f),
                                 ambient_humidity_pct: snap
                                     .hardware
@@ -161,6 +186,13 @@ pub fn spawn(state: AppState) {
                                     .as_ref()
                                     .map(|a| a.humidity_pct),
                                 thermal_wake_active: side_rt.thermal_wake_active,
+                                wake_ended_gen: side_rt.wake_ended_gen,
+                                manual_off_at: side_rt.manual_off_at,
+                                external_offset_f: active_ext.map(|e| e.offset_f).unwrap_or(0.0),
+                                external_stage: active_ext
+                                    .and_then(|e| e.stage.as_deref())
+                                    .and_then(crate::autopilot::SleepStage::from_str),
+                                external_reason: active_ext.and_then(|e| e.reason.as_deref()),
                             });
                             state.update_adaptive_meta(side, &dec).await;
                             if dec.power_off {
@@ -192,6 +224,8 @@ pub fn spawn(state: AppState) {
                                         sched_set_temp = true;
                                     }
                                 }
+                            } else if !adaptive_states[idx].is_active() {
+                                last_adaptive_cmd[idx] = None;
                             }
                         }
                     }

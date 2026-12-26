@@ -39,6 +39,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/side/{side}/schedule/{day}", put(update_day_schedule))
         .route("/api/side/{side}/schedule/copy", post(copy_schedule))
         .route("/api/side/{side}/adaptive", put(update_adaptive))
+        .route(
+            "/api/side/{side}/autopilot",
+            post(set_external_autopilot).delete(clear_external_autopilot),
+        )
         .route("/api/side/{side}/taps", put(update_taps))
         .route("/api/unit", post(set_unit))
         .route("/api/prime", post(trigger_prime))
@@ -203,9 +207,24 @@ async fn set_side_thermal(
     Json(req): Json<ThermalReq>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let side = parse_side(&side)?;
+    let prev_f = {
+        let g = state.inner.read().await;
+        match side {
+            Side::Left => g.left.target_temp_f,
+            Side::Right => g.right.target_temp_f,
+        }
+    };
+    if req.is_on == Some(false) {
+        state.mark_manual_off(side).await;
+    }
     state
         .set_side_thermal(side, req.is_on, req.target_temp_f)
         .await;
+    if let Some(new_f) = req.target_temp_f {
+        state
+            .emit_thermal_feedback(side, "ui", prev_f, new_f.clamp(55.0, 110.0))
+            .await;
+    }
     Ok(Json(state.snapshot().await))
 }
 
@@ -324,6 +343,52 @@ async fn update_adaptive(
     state
         .update_side_adaptive(side, req.schedule_mode, req.adaptive)
         .await;
+    Ok(Json(state.snapshot().await))
+}
+
+#[derive(Deserialize)]
+struct ExternalAutopilotReq {
+    #[serde(default)]
+    offset_f: f32,
+    #[serde(default)]
+    stage: Option<String>,
+    #[serde(default = "default_autopilot_ttl")]
+    ttl_secs: u32,
+    #[serde(default)]
+    confidence: Option<f32>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn default_autopilot_ttl() -> u32 {
+    900
+}
+
+async fn set_external_autopilot(
+    State(state): State<AppState>,
+    Path(side): Path<String>,
+    Json(req): Json<ExternalAutopilotReq>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let side = parse_side(&side)?;
+    state
+        .set_external_autopilot(
+            side,
+            req.offset_f,
+            req.stage,
+            req.ttl_secs,
+            req.confidence,
+            req.reason,
+        )
+        .await;
+    Ok(Json(state.snapshot().await))
+}
+
+async fn clear_external_autopilot(
+    State(state): State<AppState>,
+    Path(side): Path<String>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let side = parse_side(&side)?;
+    state.clear_external_autopilot(side).await;
     Ok(Json(state.snapshot().await))
 }
 
