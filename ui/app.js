@@ -272,21 +272,42 @@ function buildAdaptiveCurvePoints(adaptive, powerOffHhmm, bedEntryAt) {
   if (!adaptive) return [];
   const prepMin = hhmmToNightMin(adaptive.prep_time || "22:00");
   const liveEntry = isoToNightMin(bedEntryAt);
-  const anchorMin = liveEntry != null ? liveEntry : Math.min(900, prepMin + 15);
-  const deepMin = Math.min(930, anchorMin + Number(adaptive.onset_minutes ?? 40));
-  const lateMin = Math.min(945, anchorMin + Number(adaptive.deep_end_minutes ?? 210));
-  const offMin = Math.max(lateMin + 20, Math.min(960, hhmmToNightMin(powerOffHhmm || "10:00")));
+  const anchorMin = liveEntry != null ? liveEntry : Math.min(840, prepMin + 20);
+  const offMin = Math.max(anchorMin + 120, Math.min(960, hhmmToNightMin(powerOffHhmm || "10:00")));
+
+  const entryF = Number(adaptive.entry_temp_f ?? 70);
+  const deepF = Number(adaptive.deep_temp_f ?? 67);
+  const remF = Number(adaptive.late_temp_f ?? 73);
+  const lightF = (entryF + deepF) / 2;
 
   const pts = [];
   if (liveEntry != null && prepMin < anchorMin - 5) {
-    pts.push({ time: adaptive.prep_time, nightMin: prepMin, temp_f: adaptive.entry_temp_f, kind: "ad-prep", tag: "Prep" });
-    pts.push({ time: nightMinToHhmm(anchorMin), nightMin: anchorMin, temp_f: adaptive.entry_temp_f, kind: "ad-anchor", tag: "In bed" });
+    pts.push({ time: adaptive.prep_time, nightMin: prepMin, temp_f: entryF, kind: "ad-prep", tag: "Bedtime" });
+    pts.push({ time: nightMinToHhmm(anchorMin), nightMin: anchorMin, temp_f: entryF, kind: "ad-anchor", tag: "In bed" });
   } else {
-    pts.push({ time: adaptive.prep_time, nightMin: prepMin, temp_f: adaptive.entry_temp_f, kind: "ad-prep", tag: "Prep" });
+    pts.push({ time: adaptive.prep_time, nightMin: prepMin, temp_f: entryF, kind: "ad-prep", tag: "Bedtime" });
   }
-  pts.push({ time: nightMinToHhmm(deepMin), nightMin: deepMin, temp_f: adaptive.deep_temp_f, kind: "ad-deep", tag: "Deep" });
-  pts.push({ time: nightMinToHhmm(lateMin), nightMin: lateMin, temp_f: adaptive.late_temp_f, kind: "ad-late", tag: "REM" });
-  pts.push({ time: powerOffHhmm || "10:00", nightMin: offMin, temp_f: adaptive.late_temp_f, kind: "off" });
+
+  // Illustrative ~90m ultradian sleep cycles (real transitions are auto-detected live from BCG + motion)
+  const cycles = [
+    { dt: 30, temp_f: deepF, kind: "ad-deep", tag: "Deep" },
+    { dt: 95, temp_f: remF, kind: "ad-wave" },
+    { dt: 145, temp_f: deepF, kind: "ad-wave" },
+    { dt: 215, temp_f: remF, kind: "ad-late", tag: "REM" },
+    { dt: 270, temp_f: lightF, kind: "ad-wave" },
+    { dt: 335, temp_f: remF, kind: "ad-wave" },
+    { dt: 400, temp_f: entryF, kind: "ad-wave" },
+    { dt: 455, temp_f: remF, kind: "ad-wave" },
+  ];
+
+  let lastTemp = entryF;
+  for (const c of cycles) {
+    const nm = anchorMin + c.dt;
+    if (nm >= offMin - 15) break;
+    pts.push({ time: nightMinToHhmm(nm), nightMin: nm, temp_f: c.temp_f, kind: c.kind, tag: c.tag });
+    lastTemp = c.temp_f;
+  }
+  pts.push({ time: powerOffHhmm || "10:00", nightMin: offMin, temp_f: lastTemp, kind: "off" });
   return pts;
 }
 
@@ -379,7 +400,7 @@ function renderMiniCurveSvg(sched, accent, mode = "fixed", adaptive = null, bedE
   }
 
   const dots = pts.slice(0, -1)
-    .filter((p) => !hasTw || p.nightMin < rStart || p.nightMin > hEnd)
+    .filter((p) => p.kind !== "ad-wave" && (!hasTw || p.nightMin < rStart || p.nightMin > hEnd))
     .map((p) =>
       `<circle cx="${mapMinX(p.nightMin).toFixed(1)}" cy="${mapY(p.temp_f).toFixed(1)}" r="2.5" fill="${accent}"/>`
     ).join("");
@@ -584,9 +605,9 @@ function defaultCurveHint() {
       const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
       return rt.adaptive_reason
         ? `In bed ${hhmm} · ${rt.adaptive_reason}`
-        : `Anchored to bed entry ${hhmm} · drag points to tune`;
+        : `In bed ${hhmm} · auto-detecting deep & REM cycles live`;
     }
-    return "Adaptive preview · shifts live when you get into bed";
+    return "Auto-detects sleep onset, deep & REM cycles live · drag handles to tune temps";
   }
   return "Drag any point to adjust time or temperature";
 }
@@ -612,9 +633,7 @@ function renderScheduleView() {
       prep_time: "22:00",
       prep_timeout_minutes: 120,
       entry_temp_f: 70,
-      onset_minutes: 40,
       deep_temp_f: 67,
-      deep_end_minutes: 210,
       late_temp_f: 73,
       empty_off_minutes: 20,
       min_sleep_minutes: 180,
@@ -644,12 +663,11 @@ function renderScheduleView() {
   const thermalBodyHtml = isAdaptive
     ? `
       <div class="field-row"><label>Bedtime prep</label><input type="time" id="ad-prep-time" value="${adaptiveDraft.prep_time}"/></div>
+      <div class="field-row"><label>Bedtime & light (°F)</label><input type="number" id="ad-entry-temp" min="55" max="110" value="${Math.round(adaptiveDraft.entry_temp_f)}"/></div>
+      <div class="field-row"><label>Deep sleep (°F)</label><input type="number" id="ad-deep-temp" min="55" max="110" value="${Math.round(adaptiveDraft.deep_temp_f)}"/></div>
+      <div class="field-row"><label>REM sleep (°F)</label><input type="number" id="ad-late-temp" min="55" max="110" value="${Math.round(adaptiveDraft.late_temp_f)}"/></div>
+      <div class="subcard-sub" style="margin-top:4px;"><span>Automatic transitions · BCG + motion</span></div>
       <div class="field-row"><label>Prep timeout (min)</label><input type="number" id="ad-prep-to" min="15" max="360" step="15" value="${adaptiveDraft.prep_timeout_minutes}"/></div>
-      <div class="field-row"><label>Entry / onset temp (°F)</label><input type="number" id="ad-entry-temp" min="55" max="110" value="${Math.round(adaptiveDraft.entry_temp_f)}"/></div>
-      <div class="field-row"><label>Onset duration (min)</label><input type="number" id="ad-onset-min" min="10" max="120" step="5" value="${adaptiveDraft.onset_minutes}"/></div>
-      <div class="field-row"><label>Deep sleep temp (°F)</label><input type="number" id="ad-deep-temp" min="55" max="110" value="${Math.round(adaptiveDraft.deep_temp_f)}"/></div>
-      <div class="field-row"><label>Deep phase end (min)</label><input type="number" id="ad-deep-end" min="45" max="480" step="15" value="${adaptiveDraft.deep_end_minutes}"/></div>
-      <div class="field-row"><label>Late / REM temp (°F)</label><input type="number" id="ad-late-temp" min="55" max="110" value="${Math.round(adaptiveDraft.late_temp_f)}"/></div>
       <div class="field-row"><label>Empty-bed auto-off (min)</label><input type="number" id="ad-empty-off" min="5" max="120" step="5" value="${adaptiveDraft.empty_off_minutes}"/></div>
       <div class="field-row"><label>Morning cutoff</label><input type="time" id="ed-off" value="${schedDraft.power_off}"/></div>
       <div class="subcard-sub" style="margin-top:4px;">
@@ -751,9 +769,7 @@ function renderScheduleView() {
       adaptiveDraft.prep_time = document.getElementById("ad-prep-time").value || "22:00";
       adaptiveDraft.prep_timeout_minutes = Math.max(15, Math.min(360, Number(document.getElementById("ad-prep-to").value) || 120));
       adaptiveDraft.entry_temp_f = Math.max(55, Math.min(110, Number(document.getElementById("ad-entry-temp").value) || 70));
-      adaptiveDraft.onset_minutes = Math.max(10, Math.min(120, Number(document.getElementById("ad-onset-min").value) || 40));
       adaptiveDraft.deep_temp_f = Math.max(55, Math.min(110, Number(document.getElementById("ad-deep-temp").value) || 67));
-      adaptiveDraft.deep_end_minutes = Math.max(adaptiveDraft.onset_minutes + 30, Math.min(480, Number(document.getElementById("ad-deep-end").value) || 210));
       adaptiveDraft.late_temp_f = Math.max(55, Math.min(110, Number(document.getElementById("ad-late-temp").value) || 73));
       adaptiveDraft.empty_off_minutes = Math.max(5, Math.min(120, Number(document.getElementById("ad-empty-off").value) || 20));
       adaptiveDraft.ambient_comp = document.getElementById("ad-ambient").checked;
@@ -1020,7 +1036,7 @@ function renderScheduleCurveSvg(sched) {
 
   // Interactive draggable nodes with collision-safe placement + background halo
   const nodes = pts
-    .filter((p) => !hasTw || p.kind === "off" || p.nightMin < rStart || p.nightMin > hEnd)
+    .filter((p) => p.kind !== "ad-wave" && (!hasTw || p.kind === "off" || p.nightMin < rStart || p.nightMin > hEnd))
     .map((p) => {
       const x = curveMapMinX(p.nightMin, m);
       const y = curveMapY(p.temp_f, m);
@@ -1130,26 +1146,16 @@ function attachCurveDrag(svg) {
     const hint = document.getElementById("curve-hint");
 
     if (draggingNode.kind.startsWith("ad-") && adaptiveDraft) {
-      const liveEntry = isoToNightMin(state?.[schedSide]?.bed_entry_at);
-      const anchorMin = liveEntry != null ? liveEntry : hhmmToNightMin(adaptiveDraft.prep_time) + 15;
       if (draggingNode.kind === "ad-prep") {
         adaptiveDraft.prep_time = time;
         adaptiveDraft.entry_temp_f = temp_f;
-        if (hint) hint.textContent = `Prep ${time} · ${fmtTemp(temp_f)}`;
+        if (hint) hint.textContent = `Bedtime prep ${time} · ${fmtTemp(temp_f)}`;
       } else if (draggingNode.kind === "ad-deep") {
-        adaptiveDraft.onset_minutes = Math.max(10, Math.min(120, Math.round((nightMin - anchorMin) / 5) * 5));
         adaptiveDraft.deep_temp_f = temp_f;
-        if (adaptiveDraft.deep_end_minutes < adaptiveDraft.onset_minutes + 30) {
-          adaptiveDraft.deep_end_minutes = adaptiveDraft.onset_minutes + 30;
-        }
-        if (hint) hint.textContent = `Deep +${adaptiveDraft.onset_minutes}m · ${fmtTemp(temp_f)}`;
+        if (hint) hint.textContent = `Deep sleep · ${fmtTemp(temp_f)} (auto-detected cycles)`;
       } else if (draggingNode.kind === "ad-late") {
-        adaptiveDraft.deep_end_minutes = Math.max(
-          adaptiveDraft.onset_minutes + 30,
-          Math.min(480, Math.round((nightMin - anchorMin) / 15) * 15)
-        );
         adaptiveDraft.late_temp_f = temp_f;
-        if (hint) hint.textContent = `REM +${adaptiveDraft.deep_end_minutes}m · ${fmtTemp(temp_f)}`;
+        if (hint) hint.textContent = `REM sleep · ${fmtTemp(temp_f)} (auto-detected cycles)`;
       }
       renderScheduleCurveSvg(schedDraft);
       return;

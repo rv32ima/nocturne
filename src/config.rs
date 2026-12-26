@@ -458,19 +458,13 @@ pub struct AdaptiveConfig {
     /// Max minutes to hold prep temp if nobody gets into bed (default 120m = 2h).
     #[serde(default = "default_prep_timeout_minutes")]
     pub prep_timeout_minutes: u16,
-    /// Target temperature during prep and sleep onset (°F).
+    /// Target temperature for bedtime prep, awake/onset, and light sleep (°F).
     #[serde(default = "default_entry_temp_f")]
     pub entry_temp_f: f32,
-    /// Minutes after bed entry before deep-sleep dip begins (default 40m).
-    #[serde(default = "default_onset_minutes")]
-    pub onset_minutes: u16,
-    /// Deep-sleep phase target temperature (°F).
+    /// Deep-sleep (slow-wave) target temperature (°F), entered automatically on calm cycles.
     #[serde(default = "default_deep_temp_f")]
     pub deep_temp_f: f32,
-    /// Minutes after bed entry when deep phase transitions to late-night/REM lift (default 210m).
-    #[serde(default = "default_deep_end_minutes")]
-    pub deep_end_minutes: u16,
-    /// Late-night / REM lift target temperature (°F).
+    /// REM / late-night target temperature (°F), entered automatically on REM cycles.
     #[serde(default = "default_late_temp_f")]
     pub late_temp_f: f32,
     /// Morning auto-off: turn off after this many minutes of empty bed once past min_sleep_minutes.
@@ -496,14 +490,8 @@ fn default_prep_timeout_minutes() -> u16 {
 fn default_entry_temp_f() -> f32 {
     70.0
 }
-fn default_onset_minutes() -> u16 {
-    40
-}
 fn default_deep_temp_f() -> f32 {
     67.0
-}
-fn default_deep_end_minutes() -> u16 {
-    210
 }
 fn default_late_temp_f() -> f32 {
     73.0
@@ -521,9 +509,7 @@ impl Default for AdaptiveConfig {
             prep_time: default_prep_time(),
             prep_timeout_minutes: default_prep_timeout_minutes(),
             entry_temp_f: default_entry_temp_f(),
-            onset_minutes: default_onset_minutes(),
             deep_temp_f: default_deep_temp_f(),
-            deep_end_minutes: default_deep_end_minutes(),
             late_temp_f: default_late_temp_f(),
             empty_off_minutes: default_empty_off_minutes(),
             min_sleep_minutes: default_min_sleep_minutes(),
@@ -539,8 +525,6 @@ impl AdaptiveConfig {
         self.deep_temp_f = self.deep_temp_f.clamp(55.0, 110.0);
         self.late_temp_f = self.late_temp_f.clamp(55.0, 110.0);
         self.prep_timeout_minutes = self.prep_timeout_minutes.clamp(15, 360);
-        self.onset_minutes = self.onset_minutes.clamp(10, 120);
-        self.deep_end_minutes = self.deep_end_minutes.clamp(self.onset_minutes + 30, 480);
         self.empty_off_minutes = self.empty_off_minutes.clamp(5, 120);
         self.min_sleep_minutes = self.min_sleep_minutes.clamp(30, 480);
     }

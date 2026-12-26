@@ -13,7 +13,7 @@ Unified wake alarms now fold thermal warm-up directly into `AlarmConfig` (`therm
 Each side can now switch between `fixed` (wall-clock curve) and `adaptive` (anchored to actual `bed_entry_at` detected by capacitance + piezo presence), with zero cloud black boxes:
 
 1. **Bedtime prep & timeout:** Starts at `prep_time` holding `entry_temp_f` and auto-shuts off after `prep_timeout_minutes` (default 120m) if nobody gets into bed.
-2. **Bedtime-relative sleep phases:** Anchors `onset` (early-advancing to `deep` after 20m if `restlessness_5m < 12`) -> `deep` dip (`deep_temp_f`) -> `late` REM lift (`late_temp_f`) -> Phase 1 `wake` ramp handoff -> morning auto-off (`empty_off_minutes` after `min_sleep_minutes`) plus wall-clock `power_off` backstop.
+2. **Automatic cyclical sleep-stage detection:** Detects sleep onset (staying at bedtime temp while reading/scrolling) and cycles automatically across `awake`, `light`, `deep` (rock-still + lowered steady HR/breathing), and `rem` (still body + elevated cardiorespiratory variability after REM latency) with anti-thrash dwell hysteresis, handing off to Phase 1 `wake` and morning empty-bed auto-off — only 3 comfort temps (`bedtime`, `deep`, `REM`) to configure, zero manual phase-minute cutoffs.
 3. **Bounded closed-loop nudges:** Live cover `[ambient]` room temp/humidity compensation (`±2°F` around `70°F`) and rolling 5-minute 24-bit piezo `restlessness_guard` (`±2°F` toward neutral, rate-limited `0.5°F / 15m`).
 4. **Zero mystery state & live-shifting UI:** Every active adjustment is exposed via `adaptive_reason` in `/api/state`, Bedside cards, Home Assistant MQTT (`Schedule Mode` select, `Motion Index`, `Autopilot` sensor), and a live-shifting draggable Adaptive SVG curve in Schedules.
 

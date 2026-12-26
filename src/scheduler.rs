@@ -152,6 +152,8 @@ pub fn spawn(state: AppState) {
                                 power_off_hhmm: &day_sched.power_off,
                                 present: side_rt.present,
                                 restlessness_5m: side_rt.restlessness_5m.unwrap_or(0.0),
+                                heart_rate_bpm: side_rt.heart_rate_bpm,
+                                breathing_rate_rpm: side_rt.breathing_rate_rpm,
                                 ambient_f: snap.hardware.ambient.as_ref().map(|a| a.temp_f),
                                 ambient_humidity_pct: snap
                                     .hardware
