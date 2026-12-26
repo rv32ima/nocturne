@@ -381,6 +381,12 @@ async fn main() {
                                         rhrv: g.right.hrv_rmssd_ms,
                                         lbr: g.left.breathing_rate_rpm,
                                         rbr: g.right.breathing_rate_rpm,
+                                        lbr_r: g.left.fresh_br_r,
+                                        rbr_r: g.right.fresh_br_r,
+                                        lrest: g.left.restlessness_5m,
+                                        rrest: g.right.restlessness_5m,
+                                        lstage: g.left.adaptive_phase.clone(),
+                                        rstage: g.right.adaptive_phase.clone(),
                                         ptp: g.hardware.piezo_ptp,
                                     });
                                 }

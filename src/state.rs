@@ -349,6 +349,18 @@ pub enum RawSensorEvent {
         lbr: Option<f32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         rbr: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lbr_r: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rbr_r: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lrest: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rrest: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lstage: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rstage: Option<String>,
         ptp: [f64; 2],
     },
     Ambient {
