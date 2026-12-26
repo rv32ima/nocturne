@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 
 use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::config::AdaptiveConfig;
 
@@ -30,13 +31,36 @@ const DEEP_REM_MIN_DWELL_MINS: i64 = 15;
 const LIGHT_MIN_DWELL_MINS: i64 = 8;
 const PRE_SLEEP_EMPTY_OFF_MINS: i64 = 15;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SleepStage {
     #[default]
     Awake,
     Light,
     Deep,
     Rem,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdaptiveCheckpoint {
+    #[serde(default)]
+    pub prep_started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub bed_entry_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub sleep_onset_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_session_ended_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub stage: SleepStage,
+    #[serde(default)]
+    pub stage_entered_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub baseline_hr: Option<f32>,
+    #[serde(default)]
+    pub restless_offset_f: f32,
+    #[serde(default)]
+    pub manual_trim_f: f32,
 }
 
 impl SleepStage {
@@ -81,6 +105,7 @@ pub struct AdaptiveSideState {
     pub entry_hr_count: u32,
     pub restless_offset_f: f32,
     pub last_restless_step_at: Option<DateTime<Utc>>,
+    pub manual_trim_f: f32,
     pub last_wake_ended_gen: u64,
     pub last_manual_off_at: Option<DateTime<Utc>>,
 }
@@ -117,12 +142,69 @@ pub struct AdaptiveInputs<'a> {
     pub thermal_wake_active: bool,
     pub wake_ended_gen: u64,
     pub manual_off_at: Option<DateTime<Utc>>,
+    /// Session-scoped manual temp delta from cover taps or UI adjustments since last tick.
+    pub manual_delta_f: f32,
     pub external_offset_f: f32,
     pub external_stage: Option<SleepStage>,
     pub external_reason: Option<&'a str>,
 }
 
 impl AdaptiveSideState {
+    pub fn from_checkpoint(cp: Option<AdaptiveCheckpoint>, now: DateTime<Utc>) -> Self {
+        let Some(cp) = cp else {
+            return Self::default();
+        };
+        let fresh_session = cp
+            .bed_entry_at
+            .or(cp.prep_started_at)
+            .map(|t| now - t < Duration::hours(14) && t <= now + Duration::minutes(5))
+            .unwrap_or(false);
+        let fresh_end = cp
+            .last_session_ended_at
+            .map(|t| now - t < Duration::hours(2) && t <= now + Duration::minutes(5))
+            .unwrap_or(false);
+        if !fresh_session && !fresh_end {
+            return Self::default();
+        }
+        Self {
+            prep_started_at: if fresh_session { cp.prep_started_at } else { None },
+            bed_entry_at: if fresh_session { cp.bed_entry_at } else { None },
+            sleep_onset_at: if fresh_session { cp.sleep_onset_at } else { None },
+            last_session_ended_at: if fresh_end { cp.last_session_ended_at } else { None },
+            stage: if fresh_session { cp.stage } else { SleepStage::Awake },
+            stage_entered_at: if fresh_session { cp.stage_entered_at } else { None },
+            baseline_hr: if fresh_session { cp.baseline_hr } else { None },
+            restless_offset_f: if fresh_session {
+                cp.restless_offset_f.clamp(-2.0, 2.0)
+            } else {
+                0.0
+            },
+            manual_trim_f: if fresh_session {
+                cp.manual_trim_f.clamp(-6.0, 6.0)
+            } else {
+                0.0
+            },
+            ..Self::default()
+        }
+    }
+
+    pub fn checkpoint(&self) -> Option<AdaptiveCheckpoint> {
+        if !self.is_active() && self.last_session_ended_at.is_none() {
+            return None;
+        }
+        Some(AdaptiveCheckpoint {
+            prep_started_at: self.prep_started_at,
+            bed_entry_at: self.bed_entry_at,
+            sleep_onset_at: self.sleep_onset_at,
+            last_session_ended_at: self.last_session_ended_at,
+            stage: self.stage,
+            stage_entered_at: self.stage_entered_at,
+            baseline_hr: self.baseline_hr.map(|v| (v * 10.0).round() / 10.0),
+            restless_offset_f: self.restless_offset_f,
+            manual_trim_f: self.manual_trim_f,
+        })
+    }
+
     pub fn is_active(&self) -> bool {
         self.bed_entry_at.is_some() || self.prep_started_at.is_some()
     }
@@ -144,6 +226,7 @@ impl AdaptiveSideState {
         self.entry_hr_count = 0;
         self.restless_offset_f = 0.0;
         self.last_restless_step_at = None;
+        self.manual_trim_f = 0.0;
     }
 
     pub fn step(&mut self, inp: AdaptiveInputs<'_>) -> AdaptiveDecision {
@@ -408,9 +491,14 @@ impl AdaptiveSideState {
             self.restless_offset_f = 0.0;
         }
 
+        if inp.manual_delta_f.abs() >= 0.25 {
+            self.manual_trim_f = round_half((self.manual_trim_f + inp.manual_delta_f).clamp(-6.0, 6.0));
+        }
+
         let ext_offset = inp.external_offset_f.clamp(-4.0, 4.0);
         let target = round_half(
-            (base_temp + amb_offset + self.restless_offset_f + ext_offset).clamp(55.0, 110.0),
+            (base_temp + amb_offset + self.restless_offset_f + ext_offset + self.manual_trim_f)
+                .clamp(55.0, 110.0),
         );
 
         let mut reason = format!("{stage_label} {base_temp:.0}°");
@@ -423,6 +511,7 @@ impl AdaptiveSideState {
             amb_offset,
         );
         append_offset(&mut reason, "restless", self.restless_offset_f);
+        append_offset(&mut reason, "trim", self.manual_trim_f);
         if ext_offset.abs() >= 0.25 {
             if let Some(ext_r) = inp.external_reason {
                 reason.push_str(&format!(" · {ext_r}"));
@@ -769,6 +858,7 @@ mod tests {
             thermal_wake_active: false,
             wake_ended_gen: 0,
             manual_off_at: None,
+            manual_delta_f: 0.0,
             external_offset_f: 0.0,
             external_stage: None,
             external_reason: None,
@@ -927,5 +1017,48 @@ mod tests {
         let mut st2 = AdaptiveSideState::default();
         assert!(st2.step(base_inputs(&cfg, t0, "22:00")).power_on);
         assert!(st2.step(base_inputs(&cfg, t0 + Duration::minutes(121), "00:01")).power_off);
+    }
+
+    #[test]
+    fn preserves_midnight_manual_trim_across_stages_and_survives_post_6am_restart() {
+        let cfg = test_cfg();
+        let mut st = AdaptiveSideState::default();
+        let t0 = Utc::now();
+
+        // Enter bed at 23:00 and reach Deep (67F)
+        let mut i1 = base_inputs(&cfg, t0, "23:00");
+        i1.present = true;
+        i1.external_stage = Some(SleepStage::Deep);
+        let d1 = st.step(i1);
+        assert_eq!(d1.target_temp_f, Some(67.0));
+
+        // Sleeper double-taps -2F in the middle of the night -> 65F with trim -2°
+        let mut i_tap = base_inputs(&cfg, t0 + Duration::minutes(30), "23:30");
+        i_tap.present = true;
+        i_tap.external_stage = Some(SleepStage::Deep);
+        i_tap.manual_delta_f = -2.0;
+        let d_tap = st.step(i_tap);
+        assert_eq!(d_tap.target_temp_f, Some(65.0));
+        assert!(d_tap.reason.as_deref().unwrap_or("").contains("trim −2°"));
+
+        // Daemon restarts at 06:15 AM (outside 19:00..05:59 entry window!) -> checkpoint restores cleanly!
+        let cp = st.checkpoint().expect("expected checkpoint");
+        let t_restart = t0 + Duration::minutes(435);
+        let mut restored = AdaptiveSideState::from_checkpoint(Some(cp), t_restart);
+        assert!(restored.is_active());
+        assert_eq!(restored.manual_trim_f, -2.0);
+
+        // Transition to REM (base 75F) after restart preserves the -2F manual trim -> 73F!
+        let mut i_rem = base_inputs(&cfg, t_restart, "06:15");
+        i_rem.present = true;
+        i_rem.external_stage = Some(SleepStage::Rem);
+        let d_rem = restored.step(i_rem);
+        assert_eq!(d_rem.phase, Some("rem"));
+        assert_eq!(d_rem.target_temp_f, Some(73.0));
+
+        // Morning bed exit for 21m still triggers morning auto-off after restart!
+        let _ = restored.step(base_inputs(&cfg, t_restart + Duration::minutes(5), "06:20"));
+        let d_off = restored.step(base_inputs(&cfg, t_restart + Duration::minutes(26), "06:41"));
+        assert!(d_off.power_off);
     }
 }

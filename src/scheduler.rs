@@ -17,7 +17,12 @@ pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         let mut fired_minute_keys: HashSet<String> = HashSet::new();
         let mut last_minute_stamp = String::new();
-        let mut adaptive_states = [AdaptiveSideState::default(), AdaptiveSideState::default()];
+        let (l_cp, r_cp) = state.initial_adaptive_checkpoints().await;
+        let boot_now = Utc::now();
+        let mut adaptive_states = [
+            AdaptiveSideState::from_checkpoint(l_cp, boot_now),
+            AdaptiveSideState::from_checkpoint(r_cp, boot_now),
+        ];
         let mut last_adaptive_cmd: [Option<(bool, Option<f32>)>; 2] = [None, None];
         let mut session_acc = [SessionAccumulator::default(), SessionAccumulator::default()];
         let sessions_dir = state.sessions_dir().await;
@@ -105,6 +110,7 @@ pub fn spawn(state: AppState) {
                     adaptive_states[idx].reset();
                     last_adaptive_cmd[idx] = None;
                     state.clear_adaptive_meta(side).await;
+                    state.save_adaptive_checkpoint(side, None).await;
                     continue;
                 }
                 let Some(day_sched) = side_cfg.schedule_for(local.weekday()) else {
@@ -136,6 +142,7 @@ pub fn spawn(state: AppState) {
                         ScheduleMode::Fixed => {
                             adaptive_states[idx].reset();
                             last_adaptive_cmd[idx] = None;
+                            state.save_adaptive_checkpoint(side, None).await;
                             if day_sched.enabled {
                                 if let Some((on, temp_f)) =
                                     evaluate_schedule_trigger(day_sched, &hhmm)
@@ -165,6 +172,7 @@ pub fn spawn(state: AppState) {
                             if side_rt.external_autopilot.is_some() && active_ext.is_none() {
                                 state.clear_external_autopilot(side).await;
                             }
+                            let manual_delta_f = state.take_manual_temp_delta(side).await;
                             let dec = adaptive_states[idx].step(AdaptiveInputs {
                                 cfg: &side_cfg.adaptive,
                                 now_utc,
@@ -188,6 +196,7 @@ pub fn spawn(state: AppState) {
                                 thermal_wake_active: side_rt.thermal_wake_active,
                                 wake_ended_gen: side_rt.wake_ended_gen,
                                 manual_off_at: side_rt.manual_off_at,
+                                manual_delta_f,
                                 external_offset_f: active_ext.map(|e| e.offset_f).unwrap_or(0.0),
                                 external_stage: active_ext
                                     .and_then(|e| e.stage.as_deref())
@@ -195,6 +204,9 @@ pub fn spawn(state: AppState) {
                                 external_reason: active_ext.and_then(|e| e.reason.as_deref()),
                             });
                             state.update_adaptive_meta(side, &dec).await;
+                            state
+                                .save_adaptive_checkpoint(side, adaptive_states[idx].checkpoint())
+                                .await;
                             if dec.power_off {
                                 let cmd = Some((false, None));
                                 if last_adaptive_cmd[idx] != cmd {

@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, RwLock};
 
-use crate::autopilot::AdaptiveDecision;
+use crate::autopilot::{AdaptiveCheckpoint, AdaptiveDecision};
 use crate::biometrics::presence::PresenceBaseline;
 use crate::config::{
     c_to_f, AdaptiveConfig, AlarmPattern, Config, LedMode, ScheduleMode, Side, TapAction,
@@ -34,6 +34,10 @@ pub struct PersistedState {
     pub left_thermal: Option<PersistedThermal>,
     #[serde(default)]
     pub right_thermal: Option<PersistedThermal>,
+    #[serde(default)]
+    pub left_adaptive: Option<AdaptiveCheckpoint>,
+    #[serde(default)]
+    pub right_adaptive: Option<AdaptiveCheckpoint>,
 }
 
 impl PersistedState {
@@ -106,6 +110,8 @@ pub struct SideRuntime {
     pub wake_ended_gen: u64,
     #[serde(skip)]
     pub manual_off_at: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    pub pending_manual_delta_f: f32,
     pub alarm_ringing: bool,
     #[serde(default)]
     pub thermal_wake_active: bool,
@@ -146,6 +152,7 @@ impl Default for SideRuntime {
             fresh_br_seq: 0,
             wake_ended_gen: 0,
             manual_off_at: None,
+            pending_manual_delta_f: 0.0,
             alarm_ringing: false,
             thermal_wake_active: false,
             thermal_wake_phase: None,
@@ -304,6 +311,8 @@ pub struct AppInner {
     pub right_alarm_gen: u64,
     pub left_wake: ThermalWakeTracker,
     pub right_wake: ThermalWakeTracker,
+    pub left_adaptive_cp: Option<AdaptiveCheckpoint>,
+    pub right_adaptive_cp: Option<AdaptiveCheckpoint>,
     pub hardware: HardwareTelemetry,
     pub logs: VecDeque<McuLogEntry>,
 }
@@ -322,6 +331,8 @@ impl AppInner {
                 is_on: self.right.is_on,
                 target_temp_f: self.right.target_temp_f,
             }),
+            left_adaptive: self.left_adaptive_cp.clone(),
+            right_adaptive: self.right_adaptive_cp.clone(),
         }
     }
 }
@@ -462,6 +473,8 @@ impl AppState {
             right_alarm_gen: 0,
             left_wake: ThermalWakeTracker::default(),
             right_wake: ThermalWakeTracker::default(),
+            left_adaptive_cp: persisted.left_adaptive,
+            right_adaptive_cp: persisted.right_adaptive,
             hardware,
             logs: VecDeque::with_capacity(64),
         };
@@ -954,6 +967,7 @@ impl AppState {
             }
             TapAction::TempDelta { delta_f } => {
                 let next = (curr_temp + f32::from(delta_f)).clamp(55.0, 110.0);
+                self.record_manual_temp_delta(side, next - curr_temp).await;
                 self.emit_thermal_feedback(side, "tap", curr_temp, next)
                     .await;
                 self.set_side_thermal(side, Some(true), Some(next)).await;
@@ -1064,6 +1078,55 @@ impl AppState {
             Side::Right => &mut g.right,
         };
         rt.manual_off_at = Some(Utc::now());
+        rt.pending_manual_delta_f = 0.0;
+    }
+
+    pub async fn record_manual_temp_delta(&self, side: Side, delta_f: f32) {
+        if delta_f.abs() < 0.25 {
+            return;
+        }
+        let mut g = self.inner.write().await;
+        let rt = match side {
+            Side::Left => &mut g.left,
+            Side::Right => &mut g.right,
+        };
+        if rt.present {
+            rt.pending_manual_delta_f = (rt.pending_manual_delta_f + delta_f).clamp(-6.0, 6.0);
+        }
+    }
+
+    pub async fn take_manual_temp_delta(&self, side: Side) -> f32 {
+        let mut g = self.inner.write().await;
+        let rt = match side {
+            Side::Left => &mut g.left,
+            Side::Right => &mut g.right,
+        };
+        let d = rt.pending_manual_delta_f;
+        rt.pending_manual_delta_f = 0.0;
+        d
+    }
+
+    pub async fn initial_adaptive_checkpoints(
+        &self,
+    ) -> (Option<AdaptiveCheckpoint>, Option<AdaptiveCheckpoint>) {
+        let g = self.inner.read().await;
+        (g.left_adaptive_cp.clone(), g.right_adaptive_cp.clone())
+    }
+
+    pub async fn save_adaptive_checkpoint(&self, side: Side, cp: Option<AdaptiveCheckpoint>) {
+        let (ps, path) = {
+            let mut g = self.inner.write().await;
+            let slot = match side {
+                Side::Left => &mut g.left_adaptive_cp,
+                Side::Right => &mut g.right_adaptive_cp,
+            };
+            if *slot == cp {
+                return;
+            }
+            *slot = cp;
+            (g.to_persisted(), g.config.state_path.clone())
+        };
+        ps.save_atomic(&path);
     }
 
     pub async fn clear_adaptive_meta(&self, side: Side) {

@@ -221,8 +221,12 @@ async fn set_side_thermal(
         .set_side_thermal(side, req.is_on, req.target_temp_f)
         .await;
     if let Some(new_f) = req.target_temp_f {
+        let clamped = new_f.clamp(55.0, 110.0);
         state
-            .emit_thermal_feedback(side, "ui", prev_f, new_f.clamp(55.0, 110.0))
+            .record_manual_temp_delta(side, clamped - prev_f)
+            .await;
+        state
+            .emit_thermal_feedback(side, "ui", prev_f, clamped)
             .await;
     }
     Ok(Json(state.snapshot().await))
