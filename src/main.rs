@@ -1,14 +1,3 @@
-mod autopilot;
-mod biometrics;
-mod config;
-mod hardware;
-mod mqtt;
-mod protocol;
-mod scheduler;
-mod sessions;
-mod state;
-mod web;
-
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -17,13 +6,14 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
-use crate::biometrics::breathing::BreathingTracker;
-use crate::biometrics::heart_rate::BcgTracker;
-use crate::biometrics::motion::MotionTracker;
-use crate::biometrics::presence::PresenceDetector;
-use crate::config::{c_to_f, Config, LedMode};
-use crate::hardware::{HardwareCmd, HardwareEvent};
-use crate::state::{AppState, PersistedState, RawSensorEvent};
+use nocturne::biometrics::breathing::BreathingTracker;
+use nocturne::biometrics::heart_rate::BcgTracker;
+use nocturne::biometrics::motion::MotionTracker;
+use nocturne::biometrics::presence::PresenceDetector;
+use nocturne::config::{c_to_f, Config, LedMode};
+use nocturne::hardware::{HardwareCmd, HardwareEvent};
+use nocturne::state::{AppState, PersistedState, RawSensorEvent};
+use nocturne::{hardware, mqtt, scheduler, web};
 
 #[derive(Parser, Debug)]
 #[command(name = "nocturne", version, about = "Offline-first Rust daemon & OLED bedside UI for Eight Sleep Pod 4")]
@@ -271,7 +261,7 @@ async fn main() {
                             }
                         }
                         HardwareEvent::CapWater(cw) => {
-                            let snap: crate::state::CapWaterSnapshot = cw.into();
+                            let snap: nocturne::state::CapWaterSnapshot = cw.into();
                             let ps = {
                                 let mut g = evt_state.inner.write().await;
                                 g.hardware.capwater = Some(snap);
@@ -423,11 +413,11 @@ async fn main() {
                             };
                             if cancel_left_wake {
                                 tracing::info!("Left bed exit during thermal wake; ending heat hold");
-                                evt_state.end_thermal_wake(crate::config::Side::Left, true, true).await;
+                                evt_state.end_thermal_wake(nocturne::config::Side::Left, true, true).await;
                             }
                             if cancel_right_wake {
                                 tracing::info!("Right bed exit during thermal wake; ending heat hold");
-                                evt_state.end_thermal_wake(crate::config::Side::Right, true, true).await;
+                                evt_state.end_thermal_wake(nocturne::config::Side::Right, true, true).await;
                             }
                         }
                         HardwareEvent::Piezo(batch) => {

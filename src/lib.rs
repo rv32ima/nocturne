@@ -1,0 +1,14 @@
+//! Nocturne library exports shared between the `nocturne` Pod 4 daemon and the
+//! `nocturne-replay` offline regression harness.
+//! SPDX-License-Identifier: GPL-3.0-only
+
+pub mod autopilot;
+pub mod biometrics;
+pub mod config;
+pub mod hardware;
+pub mod mqtt;
+pub mod protocol;
+pub mod scheduler;
+pub mod sessions;
+pub mod state;
+pub mod web;

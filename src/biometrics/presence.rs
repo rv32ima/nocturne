@@ -125,16 +125,17 @@ impl PiezoWindow {
 }
 
 pub struct PresenceDetector {
+    epoch: Instant,
     baseline: Option<PresenceBaseline>,
     delta_threshold: f32,
     raw_threshold: u16,
-    calibrating_since: Option<Instant>,
+    calibrating_since: Option<Duration>,
     cal_sum: [f64; 6],
     cal_count: u64,
     left_present: bool,
     right_present: bool,
-    left_candidate_since: Option<(bool, Instant)>,
-    right_candidate_since: Option<(bool, Instant)>,
+    left_candidate_since: Option<(bool, Duration)>,
+    right_candidate_since: Option<(bool, Duration)>,
     last_zones: [u16; 6],
     piezo_left: PiezoWindow,
     piezo_right: PiezoWindow,
@@ -151,6 +152,7 @@ impl PresenceDetector {
             b
         });
         Self {
+            epoch: Instant::now(),
             baseline,
             delta_threshold: delta,
             raw_threshold: 1350,
@@ -176,7 +178,7 @@ impl PresenceDetector {
     }
 
     pub fn start_calibration(&mut self) {
-        self.calibrating_since = Some(Instant::now());
+        self.calibrating_since = Some(self.epoch.elapsed());
         self.cal_sum = [0.0; 6];
         self.cal_count = 0;
     }
@@ -191,10 +193,18 @@ impl PresenceDetector {
         self.piezo_right.push(right);
     }
 
-    /// Feed a 6-zone capacitance frame; returns `(PresenceState, Option<new_baseline>)`.
+    /// Feed a 6-zone capacitance frame using wall-clock monotonic time.
     pub fn update(&mut self, zones: [u16; 6]) -> (PresenceState, Option<PresenceBaseline>) {
+        self.update_at(zones, self.epoch.elapsed())
+    }
+
+    /// Deterministic version of `update` using an explicit monotonic timestamp (for offline replay).
+    pub fn update_at(
+        &mut self,
+        zones: [u16; 6],
+        now: Duration,
+    ) -> (PresenceState, Option<PresenceBaseline>) {
         self.last_zones = zones;
-        let now = Instant::now();
         let mut completed_baseline = None;
 
         if let Some(started) = self.calibrating_since {
@@ -202,7 +212,7 @@ impl PresenceDetector {
                 self.cal_sum[i] += f64::from(z);
             }
             self.cal_count += 1;
-            if now.duration_since(started) >= CALIBRATION_WINDOW && self.cal_count > 0 {
+            if now.saturating_sub(started) >= CALIBRATION_WINDOW && self.cal_count > 0 {
                 let mut avg = [0.0f32; 6];
                 for i in 0..6 {
                     avg[i] = (self.cal_sum[i] / self.cal_count as f64) as f32;
@@ -412,9 +422,9 @@ fn second_largest(mut v: [f32; 3]) -> f32 {
 
 fn debounce(
     current: &mut bool,
-    candidate: &mut Option<(bool, Instant)>,
+    candidate: &mut Option<(bool, Duration)>,
     raw: bool,
-    now: Instant,
+    now: Duration,
 ) {
     if raw == *current {
         *candidate = None;
@@ -423,7 +433,7 @@ fn debounce(
     let hold = if raw { ENTRY_HOLD } else { EXIT_HOLD };
     match *candidate {
         Some((val, since)) if val == raw => {
-            if now.duration_since(since) >= hold {
+            if now.saturating_sub(since) >= hold {
                 *current = raw;
                 *candidate = None;
             }
@@ -473,11 +483,12 @@ mod tests {
 
         // Real capture: user on Right (cap +367, piezo 408k) while empty Left has +285 blanket drift
         // but quiet piezo (108k). Only Right should trigger.
+        let mut t = Duration::from_secs(0);
         feed_piezo_ptp(&mut det, 108_000.0, 408_000.0);
         let drifted_zones = [1070, 1073, 1108, 1243, 1567, 1122];
-        let _ = det.update(drifted_zones);
-        det.right_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
-        let (st, _) = det.update(drifted_zones);
+        let _ = det.update_at(drifted_zones, t);
+        t += ENTRY_HOLD + Duration::from_secs(1);
+        let (st, _) = det.update_at(drifted_zones, t);
         assert!(!st.left, "empty left with quiet piezo must stay empty despite cap drift");
         assert!(st.right, "occupied right with active piezo + cap rise must trigger");
 
@@ -485,7 +496,8 @@ mod tests {
         // Left cap_eff (0 < 150), so Left stays empty.
         feed_piezo_ptp(&mut det, 921_000.0, 2_300_000.0);
         let heavy_right = [1006, 1012, 1092, 1453, 2659, 1453];
-        let (st, _) = det.update(heavy_right);
+        t += Duration::from_secs(1);
+        let (st, _) = det.update_at(heavy_right, t);
         assert!(!st.left);
         assert!(st.right);
 
@@ -493,10 +505,10 @@ mod tests {
         // retains +123 cap drift and 492k mechanical rattle from Left — Right must clear!
         feed_piezo_ptp(&mut det, 4_041_000.0, 492_000.0);
         let moved_to_left = [1311, 1501, 1157, 1202, 1506, 1068];
-        let _ = det.update(moved_to_left);
-        det.left_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
-        det.right_candidate_since = Some((false, Instant::now() - EXIT_HOLD - Duration::from_secs(1)));
-        let (st, _) = det.update(moved_to_left);
+        t += Duration::from_secs(1);
+        let _ = det.update_at(moved_to_left, t);
+        t += EXIT_HOLD + Duration::from_secs(1);
+        let (st, _) = det.update_at(moved_to_left, t);
         assert!(st.left, "left should enter when user switches to left");
         assert!(!st.right, "right must clear despite +123 cap drift and 492k piezo rattle");
 
@@ -504,9 +516,10 @@ mod tests {
         // leaves +630 on Left, so both sides clear after EXIT_HOLD.
         feed_piezo_ptp(&mut det, 20_000.0, 25_000.0);
         let stale_empty = [1164, 1242, 1130, 1062, 1296, 1064];
-        let _ = det.update(stale_empty);
-        det.left_candidate_since = Some((false, Instant::now() - EXIT_HOLD - Duration::from_secs(1)));
-        let (st, _) = det.update(stale_empty);
+        t += Duration::from_secs(1);
+        let _ = det.update_at(stale_empty, t);
+        t += EXIT_HOLD + Duration::from_secs(1);
+        let (st, _) = det.update_at(stale_empty, t);
         assert!(!st.left && !st.right);
     }
 
@@ -520,18 +533,20 @@ mod tests {
         };
         let mut det = PresenceDetector::new(Some(bl));
         let zones = [1209, 1305, 1708, 1443, 2165, 1336];
+        let mut t = Duration::from_secs(0);
 
         // Moderate movement: 61% mechanical coupling into empty Left piezo.
         feed_piezo_ptp(&mut det, 419_735.0, 690_119.0);
-        let _ = det.update(zones);
-        det.right_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
-        let (st, _) = det.update(zones);
+        let _ = det.update_at(zones, t);
+        t += ENTRY_HOLD + Duration::from_secs(1);
+        let (st, _) = det.update_at(zones, t);
         assert!(!st.left, "single-zone centerline spill must not trigger empty left");
         assert!(st.right, "right sleeper must trigger cleanly");
 
         // Violent shift on Right rattling Left piezo to 900k: Left STILL must stay empty!
         feed_piezo_ptp(&mut det, 900_000.0, 1_500_000.0);
-        let _ = det.update(zones);
+        t += Duration::from_secs(1);
+        let _ = det.update_at(zones, t);
         assert!(
             det.left_candidate_since.is_none(),
             "heavy rattle + single-zone spill must not even start left entry debounce"
@@ -541,9 +556,10 @@ mod tests {
         // shifting on Right: BOTH sides must detect occupied!
         let both_in_bed = [1420, 1950, 1450, 1443, 2165, 1336];
         feed_piezo_ptp(&mut det, 350_000.0, 1_500_000.0);
-        let _ = det.update(both_in_bed);
-        det.left_candidate_since = Some((true, Instant::now() - ENTRY_HOLD - Duration::from_secs(1)));
-        let (st, _) = det.update(both_in_bed);
+        t += Duration::from_secs(1);
+        let _ = det.update_at(both_in_bed, t);
+        t += ENTRY_HOLD + Duration::from_secs(1);
+        let (st, _) = det.update_at(both_in_bed, t);
         assert!(st.left && st.right, "both real sleepers must register occupied");
     }
 
@@ -552,9 +568,12 @@ mod tests {
         let mut det = PresenceDetector::new(None);
         det.force_state(true, true, [1500; 6]);
         det.start_calibration();
-        let _ = det.update([980, 790, 1130, 1640, 1210, 1000]);
-        det.calibrating_since = Some(Instant::now() - CALIBRATION_WINDOW - Duration::from_secs(1));
-        let (st, completed) = det.update([980, 790, 1130, 1640, 1210, 1000]);
+        let start = det.calibrating_since.unwrap();
+        let _ = det.update_at([980, 790, 1130, 1640, 1210, 1000], start);
+        let (st, completed) = det.update_at(
+            [980, 790, 1130, 1640, 1210, 1000],
+            start + CALIBRATION_WINDOW + Duration::from_secs(1),
+        );
         assert!(completed.is_some());
         assert!(!st.calibrating);
         assert!(!st.left && !st.right);

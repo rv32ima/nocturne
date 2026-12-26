@@ -5,9 +5,17 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "Clean, offline-first Rust daemon and OLED bedside UI for Eight Sleep Pod 4"
 
+[lib]
+name = "nocturne"
+path = "src/lib.rs"
+
 [[bin]]
 name = "nocturne"
 path = "src/main.rs"
+
+[[bin]]
+name = "nocturne-replay"
+path = "src/bin/nocturne-replay.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws", "json"] }
