@@ -2,6 +2,8 @@
 """Unit tests for Nocturne's Phase 4 self-refining Bayesian bedtime & thermal learner."""
 
 import datetime
+import gzip
+import json
 import math
 import tempfile
 import unittest
@@ -13,9 +15,21 @@ from nocturne_brain import (
     BayesianThermalLearner,
     BedtimePredictor,
     SideBrain,
+    StagerManager,
     build_features,
+    evaluate_promotion_gate,
+    merge_sleep_labels,
 )
-from train_stager import FEATURE_KEYS, compute_epoch_features, train_tcn
+from train_stager import (
+    FEATURE_KEYS,
+    EpochAccumulator,
+    NumpyCausalTCN,
+    compute_epoch_features,
+    export_model_npz,
+    inventory_paired_nights,
+    run_loocv_and_train,
+    train_tcn,
+)
 
 
 class TestNocturneBrain(unittest.TestCase):
@@ -110,7 +124,144 @@ class TestNocturneBrain(unittest.TestCase):
         self.assertGreater(val_acc, 0.85)
         self.assertEqual(mean.shape[0], len(FEATURE_KEYS))
         self.assertEqual(std.shape[0], len(FEATURE_KEYS))
-        self.assertLess(sum(p.numel() for p in model.parameters()), 60_000)
+        self.assertLess(sum(p.numel() for p in model.parameters()), 40_000)
+
+        # Verify pure-NumPy .npz export matches PyTorch logits 1:1
+        import torch
+
+        with tempfile.TemporaryDirectory() as td:
+            npz = Path(td) / "stager.npz"
+            export_model_npz(model, mean, std, npz)
+            np_tcn = NumpyCausalTCN.load(npz)
+            np_logits = np_tcn.forward_logits(x[:64])
+            with torch.inference_mode():
+                xt = torch.from_numpy(((x[:64] - mean) / std).astype(np.float32).T).unsqueeze(0)
+                pt_logits = model(xt).squeeze(0).cpu().numpy()
+            self.assertLess(float(np.max(np.abs(np_logits - pt_logits))), 1e-4)
+
+    def test_cumulative_label_merge_preserves_older_nights(self):
+        night1 = [
+            {"start_ms": 1_700_000_000_000, "end_ms": 1_700_000_600_000, "stage": "light"},
+            {"start_ms": 1_700_000_600_000, "end_ms": 1_700_001_200_000, "stage": "deep"},
+        ]
+        night2_overlap = [
+            {"start_ms": 1_700_000_600_000, "end_ms": 1_700_001_200_000, "stage": "DEEP"},
+            {"start_ms": 1_700_086_400_000, "end_ms": 1_700_087_000_000, "stage": "rem"},
+        ]
+        merged = merge_sleep_labels(night1, night2_overlap)
+        self.assertEqual(len(merged), 3)
+        self.assertEqual([m["stage"] for m in merged], ["light", "deep", "rem"])
+
+    def test_dual_stream_accumulator_inventory_and_loocv_promotion_gate(self):
+        # Verify EpochAccumulator distinguishes dual-stream 0x34+0x35 from legacy 0x35-only
+        acc = EpochAccumulator(side="right", epoch_secs=30)
+        base_ms = 1_798_300_000_000
+        t_p = np.arange(1500) / 100.0
+        t_l = np.arange(750) / 50.0
+        p_vals = (5000.0 * np.sin(2.0 * math.pi * 8.0 * t_p)).astype(int).tolist()
+        l_vals = (80000.0 * np.sin(2.0 * math.pi * 0.25 * t_l)).astype(int).tolist()
+        acc.feed({"t": "piezo", "ts": base_ms + 1000, "hz": 100, "l": [0] * 1500, "r": p_vals})
+        acc.feed({"t": "lps", "ts": base_ms + 1000, "hz": 50, "l": [0] * 750, "r": l_vals})
+        acc.feed(
+            {
+                "t": "cap",
+                "ts": base_ms + 2000,
+                "z": [1000, 1000, 1000, 1400, 1450, 1420],
+                "lp": False,
+                "rp": True,
+                "rhr": 62.0,
+                "rhrv": 85.0,
+                "rbr": 15.0,
+                "rbr_r": 0.62,
+                "rrest": 8.0,
+                "rstage": "deep",
+            }
+        )
+        ep = acc.finish()
+        self.assertIsNotNone(ep)
+        self.assertEqual(ep["has_piezo34"], 1.0)
+        self.assertEqual(ep["pod_stage"], "deep")
+        self.assertAlmostEqual(ep["pod_br_r_mean"], 0.62, delta=0.01)
+
+        # Verify multi-night LOO-CV + pure-NumPy export + promotion gate
+        rng = np.random.default_rng(11)
+        ready_nights = []
+        for ni in range(3):
+            y = np.array(([0] * 8 + [1] * 12 + [2] * 12 + [3] * 8), dtype=np.int64)
+            eps = []
+            for idx, cls in enumerate(y.tolist()):
+                row = {k: float(rng.normal(0.0, 0.25)) for k in FEATURE_KEYS}
+                row[FEATURE_KEYS[cls]] += 3.0
+                row["has_piezo34"] = 1.0
+                row["epoch_ts_ms"] = base_ms + ni * 86_400_000 + idx * 30_000
+                eps.append(row)
+            ready_nights.append(
+                {
+                    "date": f"2026-12-{25 + ni:02d}",
+                    "epochs": eps,
+                    "y": y,
+                    "pod_y": [1] * len(y),  # weak all-light heuristic baseline
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            out_npz = Path(td) / "cand.npz"
+            rep = run_loocv_and_train(ready_nights, out_npz, steps=60, lr=5e-3)
+            self.assertEqual(rep["cv_mode"], "leave_one_night_out")
+            self.assertEqual(rep["nights_used"], 3)
+            self.assertGreater(rep["cv_metrics"]["macro_f1"], 0.85)
+            self.assertLess(rep["export_max_diff"], 1e-3)
+
+            # Gated at 7 nights -> rejected until enrollment complete
+            ok_7, reason_7 = evaluate_promotion_gate(rep, None, target_nights=7)
+            self.assertFalse(ok_7)
+            self.assertIn("3/7", reason_7)
+
+            # Once enrollment target (3) reached and beats heuristic -> promoted!
+            ok_3, _ = evaluate_promotion_gate(rep, None, target_nights=3)
+            self.assertTrue(ok_3)
+
+            # Active model with identical macro-F1 -> rejected (+0.005 margin required)
+            ok_same, _ = evaluate_promotion_gate(rep, rep, target_nights=3)
+            self.assertFalse(ok_same)
+
+            # StagerManager rollback & toggle persistence
+            mgr = StagerManager(Path(td), raw_dir=None, side="right", target_nights=3)
+            mgr.active_model = {"path": str(out_npz), "nights_used": 3, "cv_metrics": rep["cv_metrics"]}
+            mgr.previous_model = {"path": str(out_npz), "nights_used": 2, "cv_metrics": rep["cv_metrics"]}
+            mgr._save_state_atomic()
+            mgr._reload_active_model()
+            self.assertTrue(mgr.status_dict()["model_loaded"])
+            self.assertFalse(mgr.toggle_enabled())
+            self.assertFalse(mgr.status_dict()["model_loaded"])
+            self.assertTrue(mgr.rollback())
+            self.assertEqual(mgr.active_model["nights_used"], 2)
+
+            # Verify archive inventory classifies ready vs legacy_0x35 cleanly
+            raw_dir = Path(td) / "raw"
+            raw_dir.mkdir()
+            arch = raw_dir / "nocturne-2026-12-27.jsonl.gz"
+            with gzip.open(arch, "wt", encoding="utf-8") as fh:
+                for b in range(65):
+                    ts = base_ms + b * 30_000
+                    fh.write(json.dumps({"t": "piezo", "ts": ts + 500, "hz": 100, "l": [0] * 1100, "r": p_vals[:1100]}) + "\n")
+                    fh.write(json.dumps({"t": "lps", "ts": ts + 500, "hz": 50, "l": [0] * 600, "r": l_vals[:600]}) + "\n")
+                    fh.write(json.dumps({"t": "cap", "ts": ts + 1000, "z": [1000, 1000, 1000, 1400, 1420, 1410], "lp": False, "rp": True}) + "\n")
+            lbls = Path(td) / "health-labels-right.json"
+            lbls.write_text(
+                json.dumps(
+                    [
+                        {"start_ms": base_ms, "end_ms": base_ms + 32 * 30_000, "stage": "light"},
+                        {"start_ms": base_ms + 32 * 30_000, "end_ms": base_ms + 70 * 30_000, "stage": "deep"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            inv = inventory_paired_nights(
+                raw_dir, lbls, "right", cache_dir=Path(td) / "cache", target_nights=7, min_labeled_epochs=60
+            )
+            self.assertEqual(inv["ready_count"], 1)
+            self.assertEqual(inv["nights"][0]["status"], "ready")
 
 
 if __name__ == "__main__":

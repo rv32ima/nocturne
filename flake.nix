@@ -131,6 +131,12 @@
             targets = [ "aarch64-unknown-linux-musl" ];
           };
           craneLib = (crane.mkLib pkgs).overrideToolchain rustBin;
+          brainPython = pkgs.python3.withPackages (
+            ps: with ps; [
+              numpy
+              scipy
+            ]
+          );
           mlPython = pkgs.python3.withPackages (
             ps: with ps; [
               numpy
@@ -159,6 +165,13 @@
             doCheck = false;
           };
           pod4Artifacts = craneLib.buildDepsOnly pod4Common;
+          stagerPkg = pkgs.writeShellApplication {
+            name = "nocturne-train-stager";
+            runtimeInputs = [ mlPython ];
+            text = ''
+              exec python3 ${./companion}/train_stager.py "$@"
+            '';
+          };
         in
         {
           default = craneLib.buildPackage (
@@ -176,18 +189,12 @@
             }
           );
           ui = uiPkg;
+          stager = stagerPkg;
           brain = pkgs.writeShellApplication {
             name = "nocturne-brain";
-            runtimeInputs = [ mlPython ];
+            runtimeInputs = [ brainPython ];
             text = ''
-              exec python3 ${./companion}/nocturne_brain.py "$@"
-            '';
-          };
-          stager = pkgs.writeShellApplication {
-            name = "nocturne-train-stager";
-            runtimeInputs = [ mlPython ];
-            text = ''
-              exec python3 ${./companion}/train_stager.py "$@"
+              exec python3 ${./companion}/nocturne_brain.py --trainer-bin ${stagerPkg}/bin/nocturne-train-stager "$@"
             '';
           };
         }

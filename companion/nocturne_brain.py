@@ -15,6 +15,7 @@ SPDX-License-Identifier: GPL-3.0-only
 
 import argparse
 import base64
+from collections import deque
 import datetime
 import hashlib
 import html
@@ -26,18 +27,19 @@ import secrets
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import linalg as sla
 
-# Allow importing sibling fetch_google_health.py regardless of cwd / Nix store wrapper path
+# Allow importing sibling modules regardless of cwd / Nix store wrapper path
 _COMPANION_DIR = str(Path(__file__).resolve().parent)
 if _COMPANION_DIR not in sys.path:
     sys.path.insert(0, _COMPANION_DIR)
@@ -46,6 +48,11 @@ try:
 except Exception as _ghealth_err:
     print(f"[brain] WARNING: failed to import fetch_google_health: {_ghealth_err}", flush=True)
     ghealth = None  # type: ignore[assignment]
+try:
+    import train_stager as stager_lib
+except Exception as _stager_err:
+    print(f"[brain] WARNING: failed to import train_stager: {_stager_err}", flush=True)
+    stager_lib = None  # type: ignore[assignment]
 
 STOP = False
 
@@ -456,8 +463,37 @@ class SideBrain:
         return offset_f, conf, reason
 
 
+def merge_sleep_labels(existing: List[dict], incoming: List[dict]) -> List[dict]:
+    """Merge & deduplicate wearable sleep-stage segments cumulatively across days."""
+    seen = {}
+    for seg in list(existing) + list(incoming):
+        if not isinstance(seg, dict):
+            continue
+        start_ms = seg.get("start_ms")
+        end_ms = seg.get("end_ms")
+        stage = seg.get("stage")
+        if not isinstance(start_ms, int) or not isinstance(end_ms, int) or not isinstance(stage, str):
+            continue
+        key = (start_ms, end_ms, stage.lower())
+        seen[key] = {"start_ms": start_ms, "end_ms": end_ms, "stage": stage.lower()}
+    return [seen[k] for k in sorted(seen.keys())]
+
+
+def merge_hr_series(existing: List[dict], incoming: List[dict], max_age_days: int = 14) -> List[dict]:
+    """Merge wearable HR samples cumulatively, keeping the most recent `max_age_days`."""
+    cutoff_ms = int((time.time() - max_age_days * 86400) * 1000)
+    by_ts: Dict[int, dict] = {}
+    for row in list(existing) + list(incoming):
+        if not isinstance(row, dict):
+            continue
+        ts = row.get("ts_ms")
+        if isinstance(ts, int) and ts >= cutoff_ms:
+            by_ts[ts] = row
+    return [by_ts[ts] for ts in sorted(by_ts.keys())]
+
+
 class GoogleHealthSync:
-    """Headless background Google Health v4 poller (activity/workouts + sleep/HR archives)."""
+    """Headless background Google Health v4 poller (activity/workouts + cumulative sleep/HR archives)."""
 
     def __init__(
         self,
@@ -466,12 +502,14 @@ class GoogleHealthSync:
         side: str = "right",
         activity_interval_secs: float = 1800.0,
         sleep_interval_secs: float = 21600.0,
+        on_labels_updated: Optional[Callable[[], None]] = None,
     ):
         self.data_dir = data_dir
         self.token_path = token_path
         self.side = side
         self.activity_interval_secs = max(300.0, activity_interval_secs)
         self.sleep_interval_secs = max(1800.0, sleep_interval_secs)
+        self.on_labels_updated = on_labels_updated
         self._lock = threading.Lock()
         self._activity: Optional[Dict[str, Any]] = None
         self._last_sync_at: Optional[str] = None
@@ -481,6 +519,25 @@ class GoogleHealthSync:
         self._last_hr_samples = 0
         self._warned_missing = False
         self._load_cached_activity()
+        self._load_cached_counts()
+
+    def _load_cached_counts(self) -> None:
+        lp = self.data_dir / f"health-labels-{self.side}.json"
+        if lp.exists():
+            try:
+                d = json.loads(lp.read_text(encoding="utf-8"))
+                if isinstance(d, list):
+                    self._last_sleep_segments = len(d)
+            except Exception:
+                pass
+        hp = self.data_dir / f"health-hr-{self.side}.json"
+        if hp.exists():
+            try:
+                d = json.loads(hp.read_text(encoding="utf-8"))
+                if isinstance(d, list):
+                    self._last_hr_samples = len(d)
+            except Exception:
+                pass
 
     def status_dict(self) -> Dict[str, Any]:
         with self._lock:
@@ -578,23 +635,53 @@ class GoogleHealthSync:
 
             now_ts = time.time()
             if now_ts - self._last_sleep_sync >= self.sleep_interval_secs:
-                start_iso = (now - datetime.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                labels_path = self.data_dir / f"health-labels-{self.side}.json"
+                hr_path = self.data_dir / f"health-hr-{self.side}.json"
+                existing_labels: List[dict] = []
+                if labels_path.exists():
+                    try:
+                        loaded = json.loads(labels_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, list):
+                            existing_labels = loaded
+                    except Exception:
+                        pass
+                existing_hr: List[dict] = []
+                if hr_path.exists():
+                    try:
+                        loaded = json.loads(hr_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, list):
+                            existing_hr = loaded
+                    except Exception:
+                        pass
+
+                # Backfill 14 days when history is short; otherwise 3 days to pick up late edits.
+                lookback_days = 14 if len(existing_labels) < 150 else 3
+                start_iso = (now - datetime.timedelta(days=lookback_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
                 sleep_pts = ghealth.fetch_datapoints(access, "sleep", start_iso)
                 hr_pts = ghealth.fetch_datapoints(access, "heart-rate", start_iso)
-                labels = ghealth.extract_stage_labels(sleep_pts)
-                hr_rows = ghealth.extract_hr_series(hr_pts)
-                if labels:
-                    self._write_atomic(self.data_dir / f"health-labels-{self.side}.json", labels)
-                if hr_rows:
-                    self._write_atomic(self.data_dir / f"health-hr-{self.side}.json", hr_rows)
+                incoming_labels = ghealth.extract_stage_labels(sleep_pts)
+                incoming_hr = ghealth.extract_hr_series(hr_pts)
+                merged_labels = merge_sleep_labels(existing_labels, incoming_labels)
+                merged_hr = merge_hr_series(existing_hr, incoming_hr)
+                if merged_labels:
+                    self._write_atomic(labels_path, merged_labels)
+                if merged_hr:
+                    self._write_atomic(hr_path, merged_hr)
                 with self._lock:
-                    self._last_sleep_segments = len(labels)
-                    self._last_hr_samples = len(hr_rows)
+                    self._last_sleep_segments = len(merged_labels)
+                    self._last_hr_samples = len(merged_hr)
                 self._last_sleep_sync = now_ts
                 print(
-                    f"[health:{self.side}] sleep/HR synced: {len(labels)} stage segments, {len(hr_rows)} HR samples",
+                    f"[health:{self.side}] sleep/HR synced ({lookback_days}d): "
+                    f"+{len(incoming_labels)} -> {len(merged_labels)} cumulative stage segments, "
+                    f"{len(merged_hr)} HR samples",
                     flush=True,
                 )
+                if self.on_labels_updated is not None and incoming_labels:
+                    try:
+                        self.on_labels_updated()
+                    except Exception:
+                        pass
         except Exception as exc:
             with self._lock:
                 self._last_error = str(exc)
@@ -612,6 +699,459 @@ class GoogleHealthSync:
         t = threading.Thread(target=_worker, name="google-health-sync", daemon=True)
         t.start()
         return t
+
+
+def evaluate_promotion_gate(
+    report: dict,
+    active_model: Optional[dict],
+    target_nights: int = 7,
+    min_macro_f1: float = 0.45,
+    min_sleep_wake_acc: float = 0.78,
+    min_improvement: float = 0.005,
+) -> Tuple[bool, str]:
+    """Decide whether a freshly trained candidate TCN may be promoted to live inference."""
+    nights_used = int(report.get("nights_used", 0))
+    if nights_used < target_nights:
+        return False, f"enrollment incomplete ({nights_used}/{target_nights} nights)"
+
+    cv = report.get("cv_metrics") or {}
+    heur = report.get("heuristic_metrics") or {}
+    cand_f1 = float(cv.get("macro_f1", 0.0))
+    cand_sw = float(cv.get("acc_sleep_wake", 0.0))
+
+    if cand_f1 < min_macro_f1:
+        return False, f"held-out macro-F1 {cand_f1:.3f} below floor {min_macro_f1:.2f}"
+    if cand_sw < min_sleep_wake_acc:
+        return False, f"held-out sleep/wake {cand_sw:.3f} below floor {min_sleep_wake_acc:.2f}"
+
+    if active_model is not None:
+        active_f1 = float((active_model.get("cv_metrics") or {}).get("macro_f1", 0.0))
+        if cand_f1 < active_f1 + min_improvement:
+            return (
+                False,
+                f"macro-F1 {cand_f1:.3f} did not improve over active {active_f1:.3f} (+{min_improvement:.3f} required)",
+            )
+        return True, f"improved macro-F1 {active_f1:.3f} -> {cand_f1:.3f} over {nights_used} nights"
+
+    heur_cov = float(heur.get("coverage", 0.0))
+    heur_f1 = float(heur.get("macro_f1", 0.0))
+    if heur_cov >= 0.50 and cand_f1 < heur_f1 + min_improvement:
+        return (
+            False,
+            f"macro-F1 {cand_f1:.3f} did not beat Pod heuristic {heur_f1:.3f}",
+        )
+    return True, f"beat baseline on {nights_used}-night LOO-CV (macro-F1 {cand_f1:.3f}, sleep/wake {cand_sw:.1%})"
+
+
+class StagerManager:
+    """Auto-enrollment, subprocess PyTorch training, gated promotion, and live pure-NumPy TCN inference."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        raw_dir: Optional[Path],
+        side: str = "right",
+        trainer_bin: Optional[str] = None,
+        target_nights: int = 7,
+        retrain_interval_days: float = 7.0,
+        scan_interval_secs: float = 21600.0,
+    ):
+        self.data_dir = data_dir
+        self.raw_dir = raw_dir
+        self.side = side
+        self.trainer_bin = trainer_bin
+        self.target_nights = max(2, int(target_nights))
+        self.retrain_interval_days = max(1.0, float(retrain_interval_days))
+        self.scan_interval_secs = max(900.0, float(scan_interval_secs))
+
+        self.state_path = data_dir / f"stager-state-{side}.json"
+        self.cache_dir = data_dir / "stager-cache"
+        self.models_dir = data_dir / "stager-models" / side
+        self.labels_path = data_dir / f"health-labels-{side}.json"
+
+        self._lock = threading.Lock()
+        self._job_lock = threading.Lock()
+        self.enabled: bool = True
+        self.auto_train: bool = True
+        self.active_model: Optional[dict] = None
+        self.previous_model: Optional[dict] = None
+        self.last_run: Optional[dict] = None
+        self.inventory: Optional[dict] = None
+        self.last_scan_at: Optional[str] = None
+        self.last_error: Optional[str] = None
+        self._scanning: bool = False
+        self._training: bool = False
+
+        self._active_tcn: Optional[Any] = None
+        self._acc = stager_lib.EpochAccumulator(side=side) if stager_lib is not None else None
+        self._ring: deque = deque(maxlen=64)
+        self._last_ring_ts_ms: Optional[int] = None
+        self._live_pred: Optional[dict] = None
+
+        self._load_state()
+        self._reload_active_model()
+
+    def _load_state(self) -> None:
+        if not self.state_path.exists():
+            return
+        try:
+            d = json.loads(self.state_path.read_text(encoding="utf-8"))
+            self.enabled = bool(d.get("enabled", True))
+            self.auto_train = bool(d.get("auto_train", True))
+            self.active_model = d.get("active_model")
+            self.previous_model = d.get("previous_model")
+            self.last_run = d.get("last_run")
+            self.inventory = d.get("inventory")
+            self.last_scan_at = d.get("last_scan_at")
+            self.last_error = d.get("last_error")
+        except Exception as exc:
+            print(f"[stager:{self.side}] failed loading state ({exc}); starting fresh", flush=True)
+
+    def _save_state_atomic(self) -> None:
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            payload = {
+                "side": self.side,
+                "enabled": self.enabled,
+                "auto_train": self.auto_train,
+                "target_nights": self.target_nights,
+                "active_model": self.active_model,
+                "previous_model": self.previous_model,
+                "last_run": self.last_run,
+                "inventory": self.inventory,
+                "last_scan_at": self.last_scan_at,
+                "last_error": self.last_error,
+            }
+        tmp = self.state_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(self.state_path)
+
+    def _reload_active_model(self) -> None:
+        if stager_lib is None:
+            return
+        with self._lock:
+            active = dict(self.active_model) if self.active_model else None
+            enabled = self.enabled
+        if not enabled or not active or not active.get("path"):
+            with self._lock:
+                self._active_tcn = None
+            return
+        p = Path(active["path"])
+        if not p.exists():
+            with self._lock:
+                self._active_tcn = None
+                self.last_error = f"active model file missing: {p.name}"
+            return
+        try:
+            tcn = stager_lib.NumpyCausalTCN.load(p)
+            with self._lock:
+                self._active_tcn = tcn
+                self.last_error = None
+            print(f"[stager:{self.side}] loaded pure-NumPy TCN {p.name}", flush=True)
+        except Exception as exc:
+            with self._lock:
+                self._active_tcn = None
+                self.last_error = f"model load failed: {exc}"
+            print(f"[stager:{self.side}] failed loading {p}: {exc}", flush=True)
+
+    def feed_raw_event(self, ev: dict) -> Optional[dict]:
+        """Feed live `/ws/raw` event into the 30s epoch ring buffer and run <1 ms TCN inference."""
+        if self._acc is None:
+            return None
+        kind = ev.get("t")
+        if kind not in ("piezo", "lps", "cap"):
+            return None
+        ep = self._acc.feed(ev)
+        if ep is None:
+            return None
+        ts_ms = int(ep["epoch_ts_ms"])
+        with self._lock:
+            if self._last_ring_ts_ms is not None and (ts_ms - self._last_ring_ts_ms) >= 45 * 60 * 1000:
+                self._ring.clear()
+            self._ring.append(ep)
+            self._last_ring_ts_ms = ts_ms
+            tcn = self._active_tcn if self.enabled else None
+            window = list(self._ring) if tcn is not None else None
+        if tcn is not None and window:
+            try:
+                stage, conf, probs = tcn.predict_last(window)
+                pred = {
+                    "stage": stage,
+                    "confidence": round(conf, 3),
+                    "probs": probs,
+                    "epoch_ts_ms": ts_ms,
+                    "updated_at_ts": time.time(),
+                }
+                with self._lock:
+                    self._live_pred = pred
+                return pred
+            except Exception as exc:
+                print(f"[stager:{self.side}] live inference warning: {exc}", flush=True)
+        return None
+
+    def live_stage_override(self, now_ts: float, max_age_secs: float = 120.0) -> Optional[Tuple[str, float]]:
+        with self._lock:
+            if not self.enabled or self._active_tcn is None or self._live_pred is None:
+                return None
+            pred = dict(self._live_pred)
+        if (now_ts - float(pred.get("updated_at_ts", 0.0))) > max_age_secs:
+            return None
+        conf = float(pred.get("confidence", 0.0))
+        if conf < 0.45:
+            return None
+        return str(pred["stage"]), conf
+
+    def scan_inventory(self) -> Optional[dict]:
+        if stager_lib is None or self.raw_dir is None:
+            return None
+        with self._job_lock:
+            with self._lock:
+                self._scanning = True
+            try:
+                inv = stager_lib.inventory_paired_nights(
+                    self.raw_dir,
+                    self.labels_path,
+                    self.side,
+                    cache_dir=self.cache_dir,
+                    target_nights=self.target_nights,
+                )
+                summary = {
+                    "side": self.side,
+                    "archive_count": inv["archive_count"],
+                    "label_segments": inv["label_segments"],
+                    "ready_count": inv["ready_count"],
+                    "target_nights": inv["target_nights"],
+                    "nights": inv["nights"],
+                }
+                with self._lock:
+                    self.inventory = summary
+                    self.last_scan_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    self.last_error = None
+                self._save_state_atomic()
+                print(
+                    f"[stager:{self.side}] enrollment scan: {summary['ready_count']}/{self.target_nights} "
+                    f"clean 0x34 nights ready ({len(summary['nights'])} sessions across {summary['archive_count']} archives)",
+                    flush=True,
+                )
+                return summary
+            except Exception as exc:
+                with self._lock:
+                    self.last_error = f"scan failed: {exc}"
+                print(f"[stager:{self.side}] scan warning: {exc}", flush=True)
+                return None
+            finally:
+                with self._lock:
+                    self._scanning = False
+
+    def should_auto_train(self, inv: dict) -> bool:
+        with self._lock:
+            if not self.auto_train:
+                return False
+            last_run = dict(self.last_run) if self.last_run else None
+        ready = int(inv.get("ready_count", 0))
+        if ready < self.target_nights:
+            return False
+        if last_run is None:
+            return True
+        if ready > int(last_run.get("nights_used", 0)):
+            return True
+        ran_at = last_run.get("trained_at")
+        if isinstance(ran_at, str):
+            try:
+                dt = datetime.datetime.fromisoformat(ran_at.replace("Z", "+00:00"))
+                age_days = (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds() / 86400.0
+                if age_days >= self.retrain_interval_days:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _trainer_command(self, model_out: Path, report_out: Path) -> List[str]:
+        if self.trainer_bin:
+            base = [self.trainer_bin]
+        else:
+            base = [sys.executable, str(Path(__file__).resolve().parent / "train_stager.py")]
+        return base + [
+            "--raw-dir",
+            str(self.raw_dir),
+            "--cache-dir",
+            str(self.cache_dir),
+            "--side",
+            self.side,
+            "--labels",
+            str(self.labels_path),
+            "--model-out",
+            str(model_out),
+            "--report-out",
+            str(report_out),
+            "--target-nights",
+            str(self.target_nights),
+        ]
+
+    def run_training_job(self, force: bool = False) -> Optional[dict]:
+        """Invoke PyTorch `train_stager.py` in a short-lived subprocess and gate promotion."""
+        if stager_lib is None or self.raw_dir is None:
+            return None
+        inv = self.scan_inventory()
+        if inv is None:
+            return None
+        ready = int(inv.get("ready_count", 0))
+        if ready == 0:
+            with self._lock:
+                self.last_error = "no paired high-res sleep nights available yet"
+            self._save_state_atomic()
+            return None
+        if not force and not self.should_auto_train(inv):
+            return None
+
+        with self._job_lock:
+            with self._lock:
+                self._training = True
+                self.last_error = None
+            ts_tag = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            self.models_dir.mkdir(parents=True, exist_ok=True)
+            cand_npz = self.models_dir / f"tcn-{ts_tag}.npz"
+            report_path = self.models_dir / f"report-{ts_tag}.json"
+            try:
+                cmd = self._trainer_command(cand_npz, report_path)
+                print(f"[stager:{self.side}] launching background training ({ready} clean nights)...", flush=True)
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=900,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+                    raise RuntimeError(f"trainer exited {proc.returncode}: {' | '.join(err_tail)}")
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                with self._lock:
+                    cur_active = dict(self.active_model) if self.active_model else None
+                promoted, reason = evaluate_promotion_gate(
+                    report, cur_active, target_nights=self.target_nights
+                )
+                run_record = {
+                    "trained_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "cv_mode": report.get("cv_mode"),
+                    "nights_used": report.get("nights_used", ready),
+                    "night_dates": report.get("night_dates", []),
+                    "param_count": report.get("param_count"),
+                    "export_max_diff": report.get("export_max_diff"),
+                    "cv_metrics": report.get("cv_metrics"),
+                    "heuristic_metrics": report.get("heuristic_metrics"),
+                    "promoted": promoted,
+                    "reason": reason,
+                    "path": str(cand_npz) if promoted else None,
+                }
+                with self._lock:
+                    self.last_run = run_record
+                    if promoted:
+                        if self.active_model is not None:
+                            self.previous_model = self.active_model
+                        self.active_model = dict(run_record)
+                if not promoted and cand_npz.exists():
+                    try:
+                        cand_npz.unlink()
+                    except OSError:
+                        pass
+                try:
+                    report_path.unlink()
+                except OSError:
+                    pass
+                self._save_state_atomic()
+                if promoted:
+                    self._reload_active_model()
+                print(
+                    f"[stager:{self.side}] training finished: promoted={promoted} ({reason})",
+                    flush=True,
+                )
+                return run_record
+            except Exception as exc:
+                with self._lock:
+                    self.last_error = f"training failed: {exc}"
+                if cand_npz.exists():
+                    try:
+                        cand_npz.unlink()
+                    except OSError:
+                        pass
+                self._save_state_atomic()
+                print(f"[stager:{self.side}] training error: {exc}", flush=True)
+                return None
+            finally:
+                with self._lock:
+                    self._training = False
+
+    def toggle_enabled(self) -> bool:
+        with self._lock:
+            self.enabled = not self.enabled
+            enabled = self.enabled
+        self._save_state_atomic()
+        self._reload_active_model()
+        return enabled
+
+    def rollback(self) -> bool:
+        with self._lock:
+            if not self.previous_model:
+                return False
+            self.active_model, self.previous_model = self.previous_model, self.active_model
+            self.enabled = True
+        self._save_state_atomic()
+        self._reload_active_model()
+        return True
+
+    def trigger_scan_async(self, allow_auto_train: bool = True) -> None:
+        def _go() -> None:
+            inv = self.scan_inventory()
+            if allow_auto_train and inv is not None and self.should_auto_train(inv):
+                self.run_training_job(force=False)
+
+        threading.Thread(target=_go, name="stager-scan", daemon=True).start()
+
+    def trigger_train_async(self) -> None:
+        threading.Thread(
+            target=lambda: self.run_training_job(force=True), name="stager-train", daemon=True
+        ).start()
+
+    def start(self) -> threading.Thread:
+        def _worker() -> None:
+            # Let initial WS + Google Health sync settle for 10s before scanning archives
+            for _ in range(10):
+                if STOP:
+                    return
+                time.sleep(1.0)
+            while not STOP:
+                inv = self.scan_inventory()
+                if inv is not None and self.should_auto_train(inv):
+                    self.run_training_job(force=False)
+                deadline = time.time() + self.scan_interval_secs
+                while not STOP and time.time() < deadline:
+                    time.sleep(min(2.0, max(0.1, deadline - time.time())))
+
+        t = threading.Thread(target=_worker, name="stager-manager", daemon=True)
+        t.start()
+        return t
+
+    def status_dict(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "side": self.side,
+                "raw_dir_configured": self.raw_dir is not None,
+                "raw_dir_available": bool(self.raw_dir is not None and self.raw_dir.is_dir()),
+                "enabled": self.enabled,
+                "auto_train": self.auto_train,
+                "target_nights": self.target_nights,
+                "scanning": self._scanning,
+                "training": self._training,
+                "model_loaded": self._active_tcn is not None,
+                "last_scan_at": self.last_scan_at,
+                "last_error": self.last_error,
+                "inventory": dict(self.inventory) if self.inventory else None,
+                "active_model": dict(self.active_model) if self.active_model else None,
+                "previous_model": dict(self.previous_model) if self.previous_model else None,
+                "last_run": dict(self.last_run) if self.last_run else None,
+                "live_prediction": dict(self._live_pred) if self._live_pred else None,
+            }
 
 
 def http_json(url: str, method: str = "GET", body: Optional[dict] = None) -> dict:
@@ -655,13 +1195,127 @@ def _load_oauth_client_env(token_path: Path) -> Tuple[Optional[str], Optional[st
     return None, None
 
 
+def _render_stager_card(stager: Optional[StagerManager]) -> str:
+    if stager is None:
+        return ""
+    st = stager.status_dict()
+    inv = st.get("inventory") or {}
+    ready = int(inv.get("ready_count", 0))
+    target = int(st.get("target_nights", 7))
+    pct = min(100, int(round(100.0 * ready / max(1, target))))
+    active = st.get("active_model")
+    prev = st.get("previous_model")
+    last_run = st.get("last_run")
+    live = st.get("live_prediction")
+
+    if st.get("training"):
+        badge_text = "Training (LOO-CV)..."
+        badge_color = "#60a5fa"
+    elif st.get("scanning"):
+        badge_text = "Scanning archives..."
+        badge_color = "#60a5fa"
+    elif active and st.get("enabled") and st.get("model_loaded"):
+        badge_text = f"Active · {active.get('nights_used', 0)}-night TCN"
+        badge_color = "#4ade80"
+    elif active and not st.get("enabled"):
+        badge_text = "Paused (Pod heuristic active)"
+        badge_color = "#fbbf24"
+    elif ready >= target:
+        badge_text = f"Ready ({ready}/{target} nights)"
+        badge_color = "#4ade80"
+    else:
+        badge_text = f"Enrolling ({ready}/{target} nights)"
+        badge_color = "#9ca3af"
+
+    err_html = (
+        f"<div class='sub' style='color:#f87171;margin-top:6px'>{html.escape(str(st['last_error']))}</div>"
+        if st.get("last_error")
+        else ""
+    )
+
+    metrics_html = ""
+    shown_run = active or last_run
+    if shown_run and shown_run.get("cv_metrics"):
+        cv = shown_run["cv_metrics"]
+        hm = shown_run.get("heuristic_metrics") or {}
+        tag = "Active LOO-CV" if active else ("Last run (not promoted)" if not shown_run.get("promoted") else "Last run")
+        metrics_html = (
+            f"<div class='sub' style='margin-top:10px'>{html.escape(tag)}: "
+            f"macro-F1 <b>{cv.get('macro_f1', 0.0):.3f}</b> (Pod: {hm.get('macro_f1', 0.0):.3f}) · "
+            f"4-class <b>{cv.get('acc_4class', 0.0) * 100:.1f}%</b> · "
+            f"sleep/wake <b>{cv.get('acc_sleep_wake', 0.0) * 100:.1f}%</b></div>"
+        )
+        if shown_run.get("reason"):
+            metrics_html += f"<div class='sub' style='margin-top:3px'>Gate: {html.escape(str(shown_run['reason']))}</div>"
+
+    live_html = ""
+    if live and active and st.get("enabled"):
+        live_html = (
+            f"<div class='sub' style='margin-top:6px;color:#86efac'>Live TCN: "
+            f"<b>{html.escape(str(live.get('stage')))}</b> ({float(live.get('confidence', 0.0)) * 100:.0f}% conf)</div>"
+        )
+
+    status_labels = {
+        "ready": ("ready", "#4ade80"),
+        "legacy_0x35": ("low-res", "#fbbf24"),
+        "unlabeled": ("no watch labels", "#64748b"),
+        "too_short": ("too short", "#64748b"),
+    }
+    nights_html = ""
+    for n in (inv.get("nights") or [])[-8:]:
+        ns = str(n.get("status", ""))
+        nlabel, nc = status_labels.get(ns, (ns, "#64748b"))
+        nights_html += (
+            f"<div style='display:flex;justify-content:space-between;font-size:12px;color:#cbd5e1;margin-top:4px'>"
+            f"<span>{html.escape(str(n.get('date')))} · {n.get('labeled_hours', 0)}h labeled · "
+            f"{n.get('piezo34_pct', 0)}% BCG</span>"
+            f"<span style='color:{nc};font-family:monospace'>{html.escape(nlabel)}</span></div>"
+        )
+    if not nights_html:
+        if not st.get("raw_dir_available"):
+            nights_html = "<div class='sub' style='margin-top:8px'>Waiting for read-only archive path (--raw-dir)</div>"
+        else:
+            nights_html = "<div class='sub' style='margin-top:8px'>No paired sleep sessions scanned yet</div>"
+
+    toggle_btn = ""
+    if active:
+        toggle_label = "Pause Model" if st.get("enabled") else "Resume Model"
+        toggle_btn = f"<form method='post' action='/stager/toggle' style='margin:0'><button class='btn ghost' type='submit'>{toggle_label}</button></form>"
+    rollback_btn = ""
+    if prev:
+        rollback_btn = "<form method='post' action='/stager/rollback' style='margin:0'><button class='btn ghost' type='submit'>Rollback</button></form>"
+
+    train_label = "Train Now" if ready >= target else f"Dry-Run Train ({ready}/{target})"
+    train_disabled = " disabled style='opacity:0.45;cursor:not-allowed'" if (ready == 0 or st.get("training")) else ""
+
+    return f"""<div class="card">
+  <div class="lbl">SLEEP-STAGE CLASSIFIER ({html.escape(str(st['side']).upper())} SIDE · 1D-TCN)</div>
+  <div class="val" style="color:{badge_color}">{html.escape(badge_text)}</div>
+  <div style="height:6px;background:#161a22;border-radius:999px;overflow:hidden;margin-top:10px">
+    <div style="height:100%;width:{pct}%;background:{'#4ade80' if ready >= target else '#3b82f6'}"></div>
+  </div>
+  <div class="sub" style="margin-top:6px">Auto-promotes once &ge; {target} nights with cardiac BCG data beat the Pod heuristic on held-out LOO-CV · Last scan: {html.escape(str(st.get('last_scan_at') or 'pending'))}</div>
+  {live_html}
+  {metrics_html}
+  {err_html}
+  <div style="margin-top:10px;border-top:1px solid #161922;padding-top:8px">{nights_html}</div>
+  <div class="row">
+    <form method="post" action="/stager/scan" style="margin:0"><button class="btn ghost" type="submit">Rescan Nights</button></form>
+    <form method="post" action="/stager/train" style="margin:0"><button class="btn primary" type="submit"{train_disabled}>{html.escape(train_label)}</button></form>
+    {toggle_btn}
+    {rollback_btn}
+  </div>
+</div>"""
+
+
 def start_control_http_server(
     bind_addr: str,
     public_url: str,
     brains: Dict[str, SideBrain],
     health_sync: GoogleHealthSync,
+    stager: Optional[StagerManager] = None,
 ) -> Optional[threading.Thread]:
-    """Serve pitch-black OLED status & self-service Google Health OAuth over loopback (behind Tailscale HTTPS)."""
+    """Serve pitch-black OLED status, stager enrollment, & self-service Google Health OAuth over loopback."""
     if not bind_addr:
         return None
     host, _, port_s = bind_addr.rpartition(":")
@@ -704,6 +1358,7 @@ def start_control_http_server(
                     {
                         "public_url": pub,
                         "health": health_sync.status_dict(),
+                        "stager": stager.status_dict() if stager is not None else None,
                         "sides": {
                             s: {
                                 "present": b.present,
@@ -862,6 +1517,7 @@ def start_control_http_server(
                         f"<div class='sub' style='font-family:monospace;margin-top:6px'>{html.escape(w_items or 'prior baseline')}</div></div>"
                     )
 
+                stager_card = _render_stager_card(stager)
                 page = f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Nocturne Brain</title>
 <style>
@@ -890,6 +1546,7 @@ h1{{font-size:22px;font-weight:600;margin:0 0 6px;letter-spacing:-0.02em}}
     <form method="post" action="/health/sync" style="margin:0"><button class="btn ghost" type="submit">Sync Now</button></form>
   </div>
 </div>
+{stager_card}
 {side_cards}
 </body></html>"""
                 self._send_html(200, page)
@@ -900,9 +1557,27 @@ h1{{font-size:22px;font-weight:600;margin:0 0 6px;letter-spacing:-0.02em}}
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path == "/health/sync":
+                health_sync._last_sleep_sync = 0.0
                 threading.Thread(target=health_sync.poll_once, daemon=True).start()
                 self._redirect("/")
                 return
+            if stager is not None:
+                if parsed.path == "/stager/scan":
+                    stager.trigger_scan_async(allow_auto_train=True)
+                    self._redirect("/")
+                    return
+                if parsed.path == "/stager/train":
+                    stager.trigger_train_async()
+                    self._redirect("/")
+                    return
+                if parsed.path == "/stager/toggle":
+                    stager.toggle_enabled()
+                    self._redirect("/")
+                    return
+                if parsed.path == "/stager/rollback":
+                    stager.rollback()
+                    self._redirect("/")
+                    return
             self._send_html(404, "Not found")
 
         def log_message(self, format: str, *args: Any) -> None:
@@ -920,6 +1595,7 @@ def run_loop(
     data_dir: Path,
     push_interval_secs: float,
     health_sync: Optional[GoogleHealthSync] = None,
+    stager: Optional[StagerManager] = None,
     http_bind: str = "",
     public_url: str = "",
 ):
@@ -930,6 +1606,8 @@ def run_loop(
         "left": SideBrain("left", data_dir / "model-left.json"),
         "right": SideBrain("right", data_dir / "model-right.json"),
     }
+    if stager is not None:
+        stager.start()
     if health_sync is not None:
         health_sync.start()
         if http_bind:
@@ -938,6 +1616,7 @@ def run_loop(
                 public_url or f"http://{http_bind}",
                 brains,
                 health_sync,
+                stager=stager,
             )
     ambient_f: Optional[float] = None
     humidity_pct: Optional[float] = None
@@ -1023,6 +1702,8 @@ def run_loop(
                     continue
 
                 kind = ev.get("t")
+                if stager is not None and kind in ("piezo", "lps", "cap"):
+                    stager.feed_raw_event(ev)
                 if kind == "ambient":
                     tc = ev.get("temp_c")
                     if tc is not None:
@@ -1080,9 +1761,15 @@ def run_loop(
                                 and side_meta[s]["mode"] == "adaptive"
                                 and (now_ts - brains[s].last_push_ts) >= push_interval_secs
                             ):
+                                ml_stage_info = (
+                                    stager.live_stage_override(now_ts)
+                                    if (stager is not None and s == stager.side)
+                                    else None
+                                )
+                                effective_stage = ml_stage_info[0] if ml_stage_info else side_meta[s]["stage"]
                                 offset_f, conf, reason = brains[s].compute_nudge(
                                     now_local,
-                                    side_meta[s]["stage"],
+                                    effective_stage,
                                     ambient_f,
                                     humidity_pct,
                                     activity=act,
@@ -1094,15 +1781,20 @@ def run_loop(
                                     and abs(offset_f) < 0.25
                                 ):
                                     reason = f"observing · night #{brains[s].thermal.n_nights + 1}"
+                                nudge_body: Dict[str, Any] = {
+                                    "offset_f": offset_f,
+                                    "ttl_secs": NUDGE_TTL_SECS,
+                                    "confidence": round(conf, 2),
+                                    "reason": reason,
+                                }
+                                if ml_stage_info is not None:
+                                    nudge_body["stage"] = ml_stage_info[0]
+                                    nudge_body["confidence"] = round(max(conf, ml_stage_info[1]), 2)
+                                    nudge_body["reason"] = f"{reason} · TCN {ml_stage_info[0]}"
                                 http_json(
                                     f"{base_url.rstrip('/')}/api/side/{s}/adaptive/nudge",
                                     method="POST",
-                                    body={
-                                        "offset_f": offset_f,
-                                        "ttl_secs": NUDGE_TTL_SECS,
-                                        "confidence": round(conf, 2),
-                                        "reason": reason,
-                                    },
+                                    body=nudge_body,
                                 )
                     except Exception as exc:
                         print(f"[brain] state poll/push warning: {exc}", flush=True)
@@ -1153,23 +1845,49 @@ def main():
         default="",
         help="Public HTTPS base URL for OAuth redirect_uri (e.g. https://nocturne-brain.tail09d5b.ts.net)",
     )
+    parser.add_argument(
+        "--raw-dir",
+        type=Path,
+        default=None,
+        help="Read-only directory of archived nocturne-YYYY-MM-DD.jsonl.gz files for auto-enrolled TCN training",
+    )
+    parser.add_argument(
+        "--trainer-bin",
+        default=None,
+        help="Optional PyTorch trainer executable path (defaults to sibling train_stager.py via current Python)",
+    )
+    parser.add_argument(
+        "--target-nights",
+        type=int,
+        default=7,
+        help="Minimum clean paired 0x34 nights required before auto-promoting a trained sleep-stage TCN (default: 7)",
+    )
     args = parser.parse_args()
 
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)
     data_dir = Path(args.data_dir)
     token_path = args.google_health_token or (data_dir / "google_health_token.json")
+    stager = StagerManager(
+        data_dir=data_dir,
+        raw_dir=args.raw_dir,
+        side=args.google_health_side,
+        trainer_bin=args.trainer_bin,
+        target_nights=args.target_nights,
+    )
     health_sync = GoogleHealthSync(
         data_dir=data_dir,
         token_path=token_path,
         side=args.google_health_side,
         activity_interval_secs=args.health_poll_interval,
+        on_labels_updated=lambda: stager.trigger_scan_async(allow_auto_train=True),
     )
     run_loop(
         args.url,
         data_dir,
         args.push_interval,
         health_sync=health_sync,
+        stager=stager,
         http_bind=args.http_bind,
         public_url=args.public_url,
     )
