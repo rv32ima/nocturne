@@ -275,27 +275,29 @@ impl AdaptiveSideState {
         let now = inp.now_utc;
 
         // If Phase 1 Thermal Wake just finished or was dismissed (cover tap / UI / bed exit),
-        // end the overnight session cleanly so adaptive mode never resurrects power 5s later.
+        // end any active session and engage the 2h post-wake lockout so adaptive mode never
+        // resurrects power 5s later (even if the dismissal coincides with prep_time).
         if inp.wake_ended_gen != self.last_wake_ended_gen {
             self.last_wake_ended_gen = inp.wake_ended_gen;
-            if self.is_active() {
-                self.reset();
-                self.last_session_ended_at = Some(now);
-                return AdaptiveDecision {
-                    phase: None,
-                    target_temp_f: None,
-                    power_on: false,
-                    power_off: false,
-                    reason: Some("Wake finished · off".into()),
-                    bed_entry_at: None,
-                };
-            }
+            let was_active = self.is_active();
+            self.reset();
+            self.last_session_ended_at = Some(now);
+            return AdaptiveDecision {
+                phase: None,
+                target_temp_f: None,
+                power_on: false,
+                power_off: false,
+                reason: was_active.then(|| "Wake finished · off".into()),
+                bed_entry_at: None,
+            };
         }
 
-        // Respect explicit user power-OFF (quad-tap / bedside power button): suspend current session.
+        // Respect explicit user power-OFF (quad-tap / bedside power button): suspend current
+        // session and suppress auto-start for 2h even if pressed right before prep_time.
         if inp.manual_off_at != self.last_manual_off_at {
             self.last_manual_off_at = inp.manual_off_at;
-            if self.is_active() {
+            if inp.manual_off_at.is_some() {
+                let was_active = self.is_active();
                 self.reset();
                 self.last_session_ended_at = Some(now);
                 return AdaptiveDecision {
@@ -303,7 +305,7 @@ impl AdaptiveSideState {
                     target_temp_f: None,
                     power_on: false,
                     power_off: false,
-                    reason: Some("Paused · turned off".into()),
+                    reason: was_active.then(|| "Paused · turned off".into()),
                     bed_entry_at: None,
                 };
             }

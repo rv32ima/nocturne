@@ -40,6 +40,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 i2cdev = "0.6"
 
+[dev-dependencies]
+hegeltest = "0.54.10"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
