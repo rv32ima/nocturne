@@ -4,7 +4,13 @@
 use std::env;
 use std::path::PathBuf;
 
-const REQUIRED_ASSETS: [&str; 4] = ["index.html", "styles.css", "app.js", "manifest.json"];
+const REQUIRED_ASSETS: [&str; 5] = [
+    "index.html",
+    "styles.css",
+    "app.js",
+    "manifest.json",
+    "icon.png",
+];
 
 fn main() {
     println!("cargo:rerun-if-env-changed=NOCTURNE_UI_DIR");

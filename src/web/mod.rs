@@ -20,6 +20,7 @@ const INDEX_HTML: &str = include_str!(concat!(env!("NOCTURNE_UI_DIR"), "/index.h
 const STYLES_CSS: &str = include_str!(concat!(env!("NOCTURNE_UI_DIR"), "/styles.css"));
 const APP_JS: &str = include_str!(concat!(env!("NOCTURNE_UI_DIR"), "/app.js"));
 const MANIFEST_JSON: &str = include_str!(concat!(env!("NOCTURNE_UI_DIR"), "/manifest.json"));
+const ICON_PNG: &[u8] = include_bytes!(concat!(env!("NOCTURNE_UI_DIR"), "/icon.png"));
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -27,6 +28,8 @@ pub fn router(state: AppState) -> Router {
         .route("/styles.css", get(serve_css))
         .route("/app.js", get(serve_js))
         .route("/manifest.json", get(serve_manifest))
+        .route("/icon.png", get(serve_icon))
+        .route("/favicon.ico", get(serve_icon))
         .route("/ws", get(ws_handler))
         .route("/ws/raw", get(ws_raw_handler))
         .route("/api/state", get(get_state))
@@ -91,6 +94,17 @@ async fn serve_manifest() -> Response {
             "application/manifest+json; charset=utf-8",
         )],
         MANIFEST_JSON,
+    )
+        .into_response()
+}
+
+async fn serve_icon() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        ICON_PNG,
     )
         .into_response()
 }
