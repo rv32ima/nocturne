@@ -118,7 +118,9 @@ export function ScheduleCurve({
     const b = buildAdaptiveBand(adaptive, sched.power_off, bedEntryAt, hasTw, rStart);
     adaptiveGeom = b;
     wakeStartF = b.endTempF;
-    visibleNodes = b.nodes;
+    // When Thermal Wake is enabled, the bed shuts off cleanly at the end of the wake hold;
+    // Morning cutoff remains editable in the Thermal card below without a disconnected node.
+    visibleNodes = hasTw ? b.nodes.filter((n) => n.kind !== "off") : b.nodes;
   } else {
     const pts = buildOvernightPoints(sched);
     const offMin = pts.length ? pts[pts.length - 1].nightMin : 960;
