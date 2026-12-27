@@ -312,11 +312,24 @@ export interface BrainHealthStatus {
   } | null;
 }
 
+export interface BrainSideStatus {
+  present?: boolean;
+  last_stage?: string | null;
+  last_pushed_offset?: number;
+  n_explicit?: number;
+  n_implicit?: number;
+  n_nights?: number;
+  health?: BrainHealthStatus | null;
+  stager?: BrainStagerStatus | null;
+}
+
 export interface BrainStatus {
   public_url?: string;
   updated_at?: string;
+  default_side?: Side;
   health?: BrainHealthStatus | null;
   stager?: BrainStagerStatus | null;
+  sides?: Partial<Record<Side, BrainSideStatus>>;
 }
 
 export interface StateSnapshot {

@@ -839,14 +839,23 @@ const BRAIN_NIGHT_STATUS: Record<string, { label: string; cls: string }> = {
 function CompanionBrainCard({
   podBrain,
   sideNames,
+  filterSide,
 }: {
   podBrain: BrainStatus;
   sideNames: { left: string; right: string };
+  filterSide: "all" | Side;
 }) {
   const [liveBrain, setLiveBrain] = useState<BrainStatus | null>(null);
   const [directReachable, setDirectReachable] = useState<boolean | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [showNights, setShowNights] = useState(false);
+  const [selectedSide, setSelectedSide] = useState<Side>(podBrain.default_side ?? "right");
+
+  useEffect(() => {
+    if (filterSide === "left" || filterSide === "right") {
+      setSelectedSide(filterSide);
+    }
+  }, [filterSide]);
 
   const brain = liveBrain ?? podBrain;
   const baseUrl = (brain.public_url || podBrain.public_url || "").replace(/\/+$/, "");
@@ -868,8 +877,11 @@ function CompanionBrainCard({
     fetchLive();
   }, [fetchLive]);
 
-  const stager = brain.stager;
-  const health = brain.health;
+  const hasPerSide = Boolean(brain.sides?.left?.stager || brain.sides?.right?.stager || brain.sides?.left?.health || brain.sides?.right?.health);
+  const sideObj = brain.sides?.[selectedSide];
+  const stager = hasPerSide ? sideObj?.stager : brain.stager;
+  const health = hasPerSide ? sideObj?.health : brain.health;
+  const activeSide: Side = hasPerSide ? selectedSide : (stager?.side ?? health?.side ?? "right");
 
   useEffect(() => {
     if (!baseUrl || !directReachable) return;
@@ -879,10 +891,13 @@ function CompanionBrainCard({
   }, [baseUrl, directReachable, stager?.scanning, stager?.training, fetchLive]);
 
   const postAction = useCallback(
-    (path: string, label: string) => {
+    (actionPath: string, label: string) => {
       if (!baseUrl) return;
       setBusyAction(label);
-      fetch(`${baseUrl}${path}`, {
+      const url = hasPerSide
+        ? `${baseUrl}/api/side/${activeSide}${actionPath}`
+        : `${baseUrl}${actionPath}`;
+      fetch(url, {
         method: "POST",
         headers: { Accept: "application/json" },
       })
@@ -894,7 +909,7 @@ function CompanionBrainCard({
         .catch(() => setDirectReachable(false))
         .finally(() => setBusyAction(null));
     },
-    [baseUrl],
+    [baseUrl, hasPerSide, activeSide],
   );
 
   if (!stager && !health) return null;
@@ -906,7 +921,7 @@ function CompanionBrainCard({
   const active = stager?.active_model;
   const lastRun = stager?.last_run;
   const shownRun = active ?? lastRun;
-  const sideLabel = stager ? sideNames[stager.side] : health ? sideNames[health.side] : "";
+  const sideLabel = sideNames[activeSide];
 
   let statusText = `Enrolling ${ready}/${target}`;
   let statusCls = "brain-pill-dim";
@@ -935,7 +950,26 @@ function CompanionBrainCard({
       <div class="brain-head">
         <div class="brain-title-wrap">
           <span class="panel-title">Companion Brain</span>
-          {sideLabel && <span class="badge">{sideLabel}</span>}
+          {hasPerSide ? (
+            <div class="mode-seg brain-side-seg">
+              <button
+                type="button"
+                class={activeSide === "left" ? "active" : ""}
+                onClick={() => setSelectedSide("left")}
+              >
+                {sideNames.left}
+              </button>
+              <button
+                type="button"
+                class={activeSide === "right" ? "active" : ""}
+                onClick={() => setSelectedSide("right")}
+              >
+                {sideNames.right}
+              </button>
+            </div>
+          ) : (
+            sideLabel && <span class="badge">{sideLabel}</span>
+          )}
           <span class={`brain-pill ${statusCls}`}>{statusText}</span>
         </div>
         {baseUrl && (
@@ -1008,11 +1042,11 @@ function CompanionBrainCard({
           {!health.has_token && baseUrl && (
             <a
               class="brain-ext-link"
-              href={`${baseUrl}/auth/start`}
+              href={`${baseUrl}/auth/start?side=${activeSide}`}
               target="_blank"
               rel="noopener noreferrer"
             >
-              Connect →
+              Connect Google Health →
             </a>
           )}
         </div>
@@ -1057,13 +1091,15 @@ function CompanionBrainCard({
                 Rollback
               </button>
             )}
-            <button
-              class="btn btn-quiet btn-sm"
-              disabled={busyAction != null}
-              onClick={() => postAction("/health/sync", "sync")}
-            >
-              {busyAction === "sync" ? "Syncing…" : "Sync Health"}
-            </button>
+            {health?.has_token && (
+              <button
+                class="btn btn-quiet btn-sm"
+                disabled={busyAction != null}
+                onClick={() => postAction("/health/sync", "sync")}
+              >
+                {busyAction === "sync" ? "Syncing…" : "Sync Health"}
+              </button>
+            )}
           </>
         ) : (
           directReachable === false && (
@@ -1085,7 +1121,7 @@ function CompanionBrainCard({
           {nights.slice(-8).map((n) => {
             const meta = BRAIN_NIGHT_STATUS[n.status] ?? { label: n.status, cls: "brain-pill-dim" };
             return (
-              <div class="brain-night-row" key={`${n.date}-${n.occupied_hours}`}>
+              <div class="brain-night-row" key={`${activeSide}-${n.date}-${n.occupied_hours}`}>
                 <span>
                   {n.date} · {n.labeled_hours}h labeled · {n.piezo34_pct}% BCG
                 </span>
@@ -1129,6 +1165,7 @@ export function NightsView({ state }: NightsViewProps) {
         <CompanionBrainCard
           podBrain={state.brain}
           sideNames={{ left: state.config.left.name, right: state.config.right.name }}
+          filterSide={filter}
         />
       )}
       <div class="panel">

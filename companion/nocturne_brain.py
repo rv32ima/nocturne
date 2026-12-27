@@ -755,6 +755,8 @@ class StagerManager:
         target_nights: int = 7,
         retrain_interval_days: float = 7.0,
         scan_interval_secs: float = 21600.0,
+        job_lock: Optional[threading.Lock] = None,
+        on_updated: Optional[Callable[[], None]] = None,
     ):
         self.data_dir = data_dir
         self.raw_dir = raw_dir
@@ -763,6 +765,7 @@ class StagerManager:
         self.target_nights = max(2, int(target_nights))
         self.retrain_interval_days = max(1.0, float(retrain_interval_days))
         self.scan_interval_secs = max(900.0, float(scan_interval_secs))
+        self.on_updated = on_updated
 
         self.state_path = data_dir / f"stager-state-{side}.json"
         self.cache_dir = data_dir / "stager-cache"
@@ -770,7 +773,7 @@ class StagerManager:
         self.labels_path = data_dir / f"health-labels-{side}.json"
 
         self._lock = threading.Lock()
-        self._job_lock = threading.Lock()
+        self._job_lock = job_lock if job_lock is not None else threading.Lock()
         self.enabled: bool = True
         self.auto_train: bool = True
         self.active_model: Optional[dict] = None
@@ -942,6 +945,11 @@ class StagerManager:
             finally:
                 with self._lock:
                     self._scanning = False
+                if self.on_updated is not None:
+                    try:
+                        self.on_updated()
+                    except Exception:
+                        pass
 
     def should_auto_train(self, inv: dict) -> bool:
         with self._lock:
@@ -1081,6 +1089,11 @@ class StagerManager:
             finally:
                 with self._lock:
                     self._training = False
+                if self.on_updated is not None:
+                    try:
+                        self.on_updated()
+                    except Exception:
+                        pass
 
     def toggle_enabled(self) -> bool:
         with self._lock:
@@ -1277,19 +1290,20 @@ def _render_stager_card(stager: Optional[StagerManager]) -> str:
         else:
             nights_html = "<div class='sub' style='margin-top:8px'>No paired sleep sessions scanned yet</div>"
 
+    side = str(st["side"])
     toggle_btn = ""
     if active:
         toggle_label = "Pause Model" if st.get("enabled") else "Resume Model"
-        toggle_btn = f"<form method='post' action='/stager/toggle' style='margin:0'><button class='btn ghost' type='submit'>{toggle_label}</button></form>"
+        toggle_btn = f"<form method='post' action='/api/side/{side}/stager/toggle' style='margin:0'><button class='btn ghost' type='submit'>{toggle_label}</button></form>"
     rollback_btn = ""
     if prev:
-        rollback_btn = "<form method='post' action='/stager/rollback' style='margin:0'><button class='btn ghost' type='submit'>Rollback</button></form>"
+        rollback_btn = f"<form method='post' action='/api/side/{side}/stager/rollback' style='margin:0'><button class='btn ghost' type='submit'>Rollback</button></form>"
 
     train_label = "Train Now" if ready >= target else f"Dry-Run Train ({ready}/{target})"
     train_disabled = " disabled style='opacity:0.45;cursor:not-allowed'" if (ready == 0 or st.get("training")) else ""
 
     return f"""<div class="card">
-  <div class="lbl">SLEEP-STAGE CLASSIFIER ({html.escape(str(st['side']).upper())} SIDE · 1D-TCN)</div>
+  <div class="lbl">SLEEP-STAGE CLASSIFIER ({html.escape(side.upper())} SIDE · 1D-TCN)</div>
   <div class="val" style="color:{badge_color}">{html.escape(badge_text)}</div>
   <div style="height:6px;background:#161a22;border-radius:999px;overflow:hidden;margin-top:10px">
     <div style="height:100%;width:{pct}%;background:{'#4ade80' if ready >= target else '#3b82f6'}"></div>
@@ -1300,25 +1314,76 @@ def _render_stager_card(stager: Optional[StagerManager]) -> str:
   {err_html}
   <div style="margin-top:10px;border-top:1px solid #161922;padding-top:8px">{nights_html}</div>
   <div class="row">
-    <form method="post" action="/stager/scan" style="margin:0"><button class="btn ghost" type="submit">Rescan Nights</button></form>
-    <form method="post" action="/stager/train" style="margin:0"><button class="btn primary" type="submit"{train_disabled}>{html.escape(train_label)}</button></form>
+    <form method="post" action="/api/side/{side}/stager/scan" style="margin:0"><button class="btn ghost" type="submit">Rescan Nights</button></form>
+    <form method="post" action="/api/side/{side}/stager/train" style="margin:0"><button class="btn primary" type="submit"{train_disabled}>{html.escape(train_label)}</button></form>
     {toggle_btn}
     {rollback_btn}
   </div>
 </div>"""
 
 
+def _render_health_card(hs: Dict[str, Any]) -> str:
+    side = str(hs["side"])
+    act = hs.get("activity") or {}
+    status_color = "#4ade80" if hs["connected"] else ("#f87171" if hs["last_error"] else "#9ca3af")
+    status_text = (
+        "Connected"
+        if hs["connected"]
+        else (f"Error: {hs['last_error']}" if hs["last_error"] else "Not connected")
+    )
+    workouts_html = ""
+    for w in act.get("workouts") or []:
+        workouts_html += (
+            f"<div style='color:#cbd5e1;font-size:13px'>• {html.escape(str(w.get('type')))} — "
+            f"{w.get('duration_mins')}m · {w.get('azm')} AZM · {w.get('kcal')} kcal</div>"
+        )
+    if not workouts_html:
+        workouts_html = "<div style='color:#64748b;font-size:13px'>No structured workouts in last 24h</div>"
+    return f"""<div class="card">
+  <div class="lbl">GOOGLE HEALTH ({html.escape(side.upper())} SIDE)</div>
+  <div class="val" style="color:{status_color}">{html.escape(status_text)}</div>
+  <div class="sub" style="margin-top:4px">Last sync: {html.escape(str(hs['last_sync_at'] or 'never'))} · Sleep segments: {hs['sleep_segments']} · HR samples: {hs['hr_samples']}</div>
+  <div class="sub" style="margin-top:8px">24h Strain: <b>{act.get('day_strain', 0.0)}</b> · Late workout: <b>{act.get('late_workout', 0.0)}</b> · AZM: <b>{act.get('active_zone_mins_24h', 0)}</b> · Steps: <b>{act.get('steps_24h', 0)}</b></div>
+  <div style="margin-top:8px">{workouts_html}</div>
+  <div class="row">
+    <a class="btn primary" href="/auth/start?side={side}">{'Re-authorize Google Health' if hs['has_token'] else 'Connect Google Health'}</a>
+    <form method="post" action="/api/side/{side}/health/sync" style="margin:0"><button class="btn ghost" type="submit">Sync Now</button></form>
+  </div>
+</div>"""
+
+
+def resolve_token_path(
+    data_dir: Path,
+    side: str,
+    legacy_token_path: Optional[Path] = None,
+    legacy_side: str = "right",
+) -> Path:
+    """Resolve per-side Google Health OAuth token path with seamless legacy migration."""
+    per_side = data_dir / f"google_health_token-{side}.json"
+    if per_side.exists():
+        return per_side
+    if side == legacy_side:
+        legacy = legacy_token_path or (data_dir / "google_health_token.json")
+        if legacy.exists():
+            return legacy
+    return per_side
+
+
 def build_brain_status_payload(
     public_url: str,
     brains: Dict[str, SideBrain],
-    health_sync: Optional[GoogleHealthSync],
-    stager: Optional[StagerManager],
+    health_syncs: Dict[str, GoogleHealthSync],
+    stagers: Dict[str, StagerManager],
+    default_side: str = "right",
 ) -> Dict[str, Any]:
+    def_health = health_syncs.get(default_side)
+    def_stager = stagers.get(default_side)
     return {
         "public_url": public_url.rstrip("/") if public_url else "",
         "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "health": health_sync.status_dict() if health_sync is not None else None,
-        "stager": stager.status_dict() if stager is not None else None,
+        "default_side": default_side,
+        "health": def_health.status_dict() if def_health is not None else None,
+        "stager": def_stager.status_dict() if def_stager is not None else None,
         "sides": {
             s: {
                 "present": b.present,
@@ -1329,29 +1394,51 @@ def build_brain_status_payload(
                 "n_nights": b.thermal.n_nights,
                 "weights": b.thermal.human_summary(),
                 "bedtime": b.bedtime.to_dict()["predictions"],
+                "health": health_syncs[s].status_dict() if s in health_syncs else None,
+                "stager": stagers[s].status_dict() if s in stagers else None,
             }
             for s, b in brains.items()
         },
     }
 
 
+def _parse_side_action_path(path: str, qs: Dict[str, List[str]], default_side: str) -> Tuple[str, str]:
+    """Parse `/api/side/{side}/{action...}` or legacy `/{action...}?side=...`."""
+    parts = [p for p in path.split("/") if p]
+    if len(parts) >= 4 and parts[0] == "api" and parts[1] == "side" and parts[2] in ("left", "right"):
+        return parts[2], "/" + "/".join(parts[3:])
+    q_side = (qs.get("side") or [default_side])[0]
+    side = q_side if q_side in ("left", "right") else default_side
+    return side, path
+
+
 def start_control_http_server(
     bind_addr: str,
     public_url: str,
     brains: Dict[str, SideBrain],
-    health_sync: GoogleHealthSync,
-    stager: Optional[StagerManager] = None,
+    health_syncs: Dict[str, GoogleHealthSync],
+    stagers: Dict[str, StagerManager],
+    default_side: str = "right",
     on_state_change: Optional[Callable[[], None]] = None,
 ) -> Optional[threading.Thread]:
-    """Serve pitch-black OLED status, stager enrollment, & self-service Google Health OAuth over loopback."""
+    """Serve pitch-black OLED status, per-side stager enrollment, & self-service Google Health OAuth."""
     if not bind_addr:
         return None
     host, _, port_s = bind_addr.rpartition(":")
     host = host or "127.0.0.1"
     port = int(port_s) if port_s else 8765
     pub = public_url.rstrip("/")
-    pending_oauth: Dict[str, Tuple[str, float]] = {}
+    pending_oauth: Dict[str, Tuple[str, float, str]] = {}
     oauth_lock = threading.Lock()
+
+    def _find_oauth_client() -> Tuple[Optional[str], Optional[str]]:
+        for s in (default_side, "right", "left"):
+            hs = health_syncs.get(s)
+            if hs is not None:
+                cid, csec = _load_oauth_client_env(hs.token_path)
+                if cid and csec:
+                    return cid, csec
+        return None, None
 
     class BrainHttpHandler(http.server.BaseHTTPRequestHandler):
         def _cors_headers(self) -> None:
@@ -1390,7 +1477,9 @@ def start_control_http_server(
             if on_state_change is not None:
                 threading.Thread(target=on_state_change, daemon=True).start()
             if self._wants_json():
-                self._send_json(200, build_brain_status_payload(pub, brains, health_sync, stager))
+                self._send_json(
+                    200, build_brain_status_payload(pub, brains, health_syncs, stagers, default_side)
+                )
             else:
                 self._redirect("/")
 
@@ -1406,7 +1495,9 @@ def start_control_http_server(
             qs = urllib.parse.parse_qs(parsed.query)
 
             if path == "/api/status":
-                self._send_json(200, build_brain_status_payload(pub, brains, health_sync, stager))
+                self._send_json(
+                    200, build_brain_status_payload(pub, brains, health_syncs, stagers, default_side)
+                )
                 return
 
             if path == "/privacy":
@@ -1435,7 +1526,9 @@ def start_control_http_server(
                 if ghealth is None:
                     self._send_html(500, "<pre>fetch_google_health module unavailable</pre>")
                     return
-                cid, csec = _load_oauth_client_env(health_sync.token_path)
+                req_side = (qs.get("side") or [default_side])[0]
+                target_side = req_side if req_side in ("left", "right") else default_side
+                cid, csec = _find_oauth_client()
                 if not cid or not csec:
                     self._send_html(
                         500,
@@ -1454,10 +1547,9 @@ def start_control_http_server(
                 )
                 now_ts = time.time()
                 with oauth_lock:
-                    # Prune stale pending flows (>10 min)
-                    for k in [k for k, (_, ts) in pending_oauth.items() if now_ts - ts > 600]:
+                    for k in [k for k, (_, ts, _) in pending_oauth.items() if now_ts - ts > 600]:
                         pending_oauth.pop(k, None)
-                    pending_oauth[state] = (verifier, now_ts)
+                    pending_oauth[state] = (verifier, now_ts, target_side)
                 params = {
                     "client_id": cid,
                     "redirect_uri": f"{pub}/auth/callback",
@@ -1487,9 +1579,10 @@ def start_control_http_server(
                 if not code or entry is None:
                     self._send_html(400, "<body style='background:#000;color:#f88;padding:40px'>Invalid or expired OAuth state — try Connect again.</body>")
                     return
-                verifier, _ = entry
-                cid, csec = _load_oauth_client_env(health_sync.token_path)
-                if not cid or not csec:
+                verifier, _, target_side = entry
+                hs_target = health_syncs.get(target_side)
+                cid, csec = _find_oauth_client()
+                if not cid or not csec or hs_target is None:
                     self._send_html(500, "<body style='background:#000;color:#f88;padding:40px'>Missing OAuth client credentials.</body>")
                     return
                 try:
@@ -1507,57 +1600,51 @@ def start_control_http_server(
                     tok["obtained_at"] = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
                     tok["client_id"] = cid
                     tok["client_secret"] = csec
-                    ghealth.save_token(health_sync.token_path, tok)
-                    # Force immediate sync in background
-                    health_sync._last_sleep_sync = 0.0
-                    threading.Thread(target=health_sync.poll_once, daemon=True).start()
-                    self._redirect("/?connected=1")
+                    ghealth.save_token(hs_target.token_path, tok)
+                    hs_target._last_sleep_sync = 0.0
+
+                    def _post_oauth_sync() -> None:
+                        hs_target.poll_once()
+                        if on_state_change is not None:
+                            on_state_change()
+
+                    threading.Thread(target=_post_oauth_sync, daemon=True).start()
+                    self._redirect(f"/?connected={target_side}")
                 except Exception as exc:
                     self._send_html(500, f"<body style='background:#000;color:#f88;padding:40px'>Token exchange failed: {html.escape(str(exc))}</body>")
                 return
 
             if path == "/":
-                hs = health_sync.status_dict()
-                act = hs.get("activity") or {}
+                conn_side = (qs.get("connected") or [None])[0]
                 connected_banner = (
-                    "<div style='padding:10px 14px;border-radius:10px;background:#0a2a16;border:1px solid #1e6b3a;color:#86efac;margin-bottom:16px'>"
-                    "Google Health connected & syncing in background :3</div>"
-                    if qs.get("connected")
+                    f"<div style='padding:10px 14px;border-radius:10px;background:#0a2a16;border:1px solid #1e6b3a;color:#86efac;margin-bottom:16px'>"
+                    f"Google Health ({html.escape(str(conn_side))}) connected &amp; syncing in background :3</div>"
+                    if conn_side
                     else ""
                 )
-                status_color = "#4ade80" if hs["connected"] else ("#f87171" if hs["last_error"] else "#9ca3af")
-                status_text = (
-                    "Connected"
-                    if hs["connected"]
-                    else (f"Error: {hs['last_error']}" if hs["last_error"] else "Not connected")
-                )
-                workouts_html = ""
-                for w in act.get("workouts") or []:
-                    workouts_html += (
-                        f"<div style='color:#cbd5e1;font-size:13px'>• {html.escape(str(w.get('type')))} — "
-                        f"{w.get('duration_mins')}m · {w.get('azm')} AZM · {w.get('kcal')} kcal</div>"
-                    )
-                if not workouts_html:
-                    workouts_html = "<div style='color:#64748b;font-size:13px'>No structured workouts in last 24h</div>"
-
-                side_cards = ""
-                for s, b in brains.items():
+                sections_html = ""
+                for s in ("left", "right"):
+                    b = brains[s]
                     w_items = " ".join(f"{k}:{v:+.2f}" for k, v in b.thermal.human_summary().items() if abs(v) > 0.01)
-                    side_cards += (
-                        f"<div class='card'><div class='lbl'>{s.upper()} SIDE</div>"
+                    sections_html += f"<h2 style='font-size:14px;letter-spacing:0.08em;color:#94a3b8;margin:24px 0 4px'>{s.upper()} SIDE</h2>"
+                    if s in health_syncs:
+                        sections_html += _render_health_card(health_syncs[s].status_dict())
+                    if s in stagers:
+                        sections_html += _render_stager_card(stagers[s])
+                    sections_html += (
+                        f"<div class='card'><div class='lbl'>THERMAL LEARNER ({s.upper()} SIDE)</div>"
                         f"<div class='val'>{b.last_pushed_offset:+.1f}°F · {html.escape(str(b.last_stage or 'idle'))}</div>"
                         f"<div class='sub'>nights={b.thermal.n_nights} explicit={b.thermal.n_explicit} implicit={b.thermal.n_implicit}</div>"
                         f"<div class='sub' style='font-family:monospace;margin-top:6px'>{html.escape(w_items or 'prior baseline')}</div></div>"
                     )
 
-                stager_card = _render_stager_card(stager)
                 page = f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Nocturne Brain</title>
 <style>
 body{{background:#000;color:#e5e7eb;font-family:-apple-system,system-ui,sans-serif;max-width:680px;margin:0 auto;padding:28px 18px}}
 h1{{font-size:22px;font-weight:600;margin:0 0 6px;letter-spacing:-0.02em}}
 .sub{{color:#8892a6;font-size:13px}}
-.card{{background:#0a0a0c;border:1px solid #1c1f26;border-radius:16px;padding:18px;margin-top:14px}}
+.card{{background:#0a0a0c;border:1px solid #1c1f26;border-radius:16px;padding:18px;margin-top:12px}}
 .lbl{{font-size:11px;letter-spacing:0.08em;color:#6b7280;margin-bottom:6px}}
 .val{{font-size:18px;font-weight:600}}
 .row{{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}}
@@ -1568,19 +1655,7 @@ h1{{font-size:22px;font-weight:600;margin:0 0 6px;letter-spacing:-0.02em}}
 <h1>Nocturne Brain</h1>
 <div class="sub">Companion ML &amp; Google Health Sync · {html.escape(pub)}</div>
 {connected_banner}
-<div class="card">
-  <div class="lbl">GOOGLE HEALTH ({html.escape(hs['side'].upper())} SIDE)</div>
-  <div class="val" style="color:{status_color}">{html.escape(status_text)}</div>
-  <div class="sub" style="margin-top:4px">Last sync: {html.escape(str(hs['last_sync_at'] or 'never'))} · Sleep segments: {hs['sleep_segments']} · HR samples: {hs['hr_samples']}</div>
-  <div class="sub" style="margin-top:8px">24h Strain: <b>{act.get('day_strain', 0.0)}</b> · Late workout: <b>{act.get('late_workout', 0.0)}</b> · AZM: <b>{act.get('active_zone_mins_24h', 0)}</b> · Steps: <b>{act.get('steps_24h', 0)}</b></div>
-  <div style="margin-top:8px">{workouts_html}</div>
-  <div class="row">
-    <a class="btn primary" href="/auth/start">{'Re-authorize Google Health' if hs['has_token'] else 'Connect Google Health'}</a>
-    <form method="post" action="/health/sync" style="margin:0"><button class="btn ghost" type="submit">Sync Now</button></form>
-  </div>
-</div>
-{stager_card}
-{side_cards}
+{sections_html}
 </body></html>"""
                 self._send_html(200, page)
                 return
@@ -1589,26 +1664,37 @@ h1{{font-size:22px;font-weight:600;margin:0 0 6px;letter-spacing:-0.02em}}
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path == "/health/sync":
-                health_sync._last_sleep_sync = 0.0
-                threading.Thread(target=health_sync.poll_once, daemon=True).start()
+            qs = urllib.parse.parse_qs(parsed.query)
+            side, action = _parse_side_action_path(parsed.path, qs, default_side)
+            hs = health_syncs.get(side)
+            stg = stagers.get(side)
+
+            if action == "/health/sync" and hs is not None:
+                hs._last_sleep_sync = 0.0
+
+                def _sync() -> None:
+                    hs.poll_once()
+                    if on_state_change is not None:
+                        on_state_change()
+
+                threading.Thread(target=_sync, daemon=True).start()
                 self._reply_action()
                 return
-            if stager is not None:
-                if parsed.path == "/stager/scan":
-                    stager.trigger_scan_async(allow_auto_train=True)
+            if stg is not None:
+                if action == "/stager/scan":
+                    stg.trigger_scan_async(allow_auto_train=True)
                     self._reply_action()
                     return
-                if parsed.path == "/stager/train":
-                    stager.trigger_train_async()
+                if action == "/stager/train":
+                    stg.trigger_train_async()
                     self._reply_action()
                     return
-                if parsed.path == "/stager/toggle":
-                    stager.toggle_enabled()
+                if action == "/stager/toggle":
+                    stg.toggle_enabled()
                     self._reply_action()
                     return
-                if parsed.path == "/stager/rollback":
-                    stager.rollback()
+                if action == "/stager/rollback":
+                    stg.rollback()
                     self._reply_action()
                     return
             self._send_html(404, "Not found")
@@ -1627,8 +1713,9 @@ def run_loop(
     base_url: str,
     data_dir: Path,
     push_interval_secs: float,
-    health_sync: Optional[GoogleHealthSync] = None,
-    stager: Optional[StagerManager] = None,
+    health_syncs: Optional[Dict[str, GoogleHealthSync]] = None,
+    stagers: Optional[Dict[str, StagerManager]] = None,
+    default_side: str = "right",
     http_bind: str = "",
     public_url: str = "",
 ):
@@ -1639,6 +1726,8 @@ def run_loop(
         "left": SideBrain("left", data_dir / "model-left.json"),
         "right": SideBrain("right", data_dir / "model-right.json"),
     }
+    hs_map = health_syncs or {}
+    stg_map = stagers or {}
     pub_effective = public_url or (f"http://{http_bind}" if http_bind else "")
 
     def push_brain_status() -> None:
@@ -1646,24 +1735,26 @@ def run_loop(
             http_json(
                 f"{base_url.rstrip('/')}/api/brain/status",
                 method="POST",
-                body=build_brain_status_payload(pub_effective, brains, health_sync, stager),
+                body=build_brain_status_payload(pub_effective, brains, hs_map, stg_map, default_side),
             )
         except Exception:
             pass
 
-    if stager is not None:
-        stager.start()
-    if health_sync is not None:
-        health_sync.start()
-        if http_bind:
-            start_control_http_server(
-                http_bind,
-                pub_effective,
-                brains,
-                health_sync,
-                stager=stager,
-                on_state_change=push_brain_status,
-            )
+    for stg in stg_map.values():
+        stg.on_updated = push_brain_status
+        stg.start()
+    for hs in hs_map.values():
+        hs.start()
+    if http_bind and hs_map:
+        start_control_http_server(
+            http_bind,
+            pub_effective,
+            brains,
+            hs_map,
+            stg_map,
+            default_side=default_side,
+            on_state_change=push_brain_status,
+        )
     ambient_f: Optional[float] = None
     humidity_pct: Optional[float] = None
     last_state_poll = 0.0
@@ -1749,8 +1840,9 @@ def run_loop(
                     continue
 
                 kind = ev.get("t")
-                if stager is not None and kind in ("piezo", "lps", "cap"):
-                    stager.feed_raw_event(ev)
+                if kind in ("piezo", "lps", "cap"):
+                    for stg in stg_map.values():
+                        stg.feed_raw_event(ev)
                 if kind == "ambient":
                     tc = ev.get("temp_c")
                     if tc is not None:
@@ -1762,7 +1854,8 @@ def run_loop(
                 elif kind == "feedback":
                     side = ev.get("side")
                     if side in brains:
-                        act = health_sync.activity_for(side) if health_sync else None
+                        hs = hs_map.get(side)
+                        act = hs.activity_for(side) if hs else None
                         brains[side].on_explicit_feedback(
                             float(ev.get("delta_f", 0.0)),
                             ev.get("stage") or side_meta[side]["stage"],
@@ -1792,7 +1885,8 @@ def run_loop(
                                 "mode": scfg.get("schedule_mode", "fixed"),
                             }
                             brains[s].last_stage = rt.get("adaptive_phase")
-                            act = health_sync.activity_for(s) if health_sync else None
+                            hs = hs_map.get(s)
+                            act = hs.activity_for(s) if hs else None
                             brains[s].on_implicit_tick(
                                 now_ts,
                                 now_local,
@@ -1808,11 +1902,8 @@ def run_loop(
                                 and side_meta[s]["mode"] == "adaptive"
                                 and (now_ts - brains[s].last_push_ts) >= push_interval_secs
                             ):
-                                ml_stage_info = (
-                                    stager.live_stage_override(now_ts)
-                                    if (stager is not None and s == stager.side)
-                                    else None
-                                )
+                                stg = stg_map.get(s)
+                                ml_stage_info = stg.live_stage_override(now_ts) if stg is not None else None
                                 effective_stage = ml_stage_info[0] if ml_stage_info else side_meta[s]["stage"]
                                 offset_f, conf, reason = brains[s].compute_nudge(
                                     now_local,
@@ -1915,27 +2006,39 @@ def main():
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)
     data_dir = Path(args.data_dir)
-    token_path = args.google_health_token or (data_dir / "google_health_token.json")
-    stager = StagerManager(
-        data_dir=data_dir,
-        raw_dir=args.raw_dir,
-        side=args.google_health_side,
-        trainer_bin=args.trainer_bin,
-        target_nights=args.target_nights,
-    )
-    health_sync = GoogleHealthSync(
-        data_dir=data_dir,
-        token_path=token_path,
-        side=args.google_health_side,
-        activity_interval_secs=args.health_poll_interval,
-        on_labels_updated=lambda: stager.trigger_scan_async(allow_auto_train=True),
-    )
+    shared_job_lock = threading.Lock()
+    stagers: Dict[str, StagerManager] = {}
+    health_syncs: Dict[str, GoogleHealthSync] = {}
+    for s in ("left", "right"):
+        stg = StagerManager(
+            data_dir=data_dir,
+            raw_dir=args.raw_dir,
+            side=s,
+            trainer_bin=args.trainer_bin,
+            target_nights=args.target_nights,
+            job_lock=shared_job_lock,
+        )
+        stagers[s] = stg
+        tok_path = resolve_token_path(
+            data_dir,
+            s,
+            legacy_token_path=args.google_health_token,
+            legacy_side=args.google_health_side,
+        )
+        health_syncs[s] = GoogleHealthSync(
+            data_dir=data_dir,
+            token_path=tok_path,
+            side=s,
+            activity_interval_secs=args.health_poll_interval,
+            on_labels_updated=(lambda _stg=stg: _stg.trigger_scan_async(allow_auto_train=True)),
+        )
     run_loop(
         args.url,
         data_dir,
         args.push_interval,
-        health_sync=health_sync,
-        stager=stager,
+        health_syncs=health_syncs,
+        stagers=stagers,
+        default_side=args.google_health_side,
         http_bind=args.http_bind,
         public_url=args.public_url,
     )

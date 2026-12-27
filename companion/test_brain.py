@@ -14,11 +14,15 @@ import numpy as np
 from nocturne_brain import (
     BayesianThermalLearner,
     BedtimePredictor,
+    GoogleHealthSync,
     SideBrain,
     StagerManager,
+    _parse_side_action_path,
+    build_brain_status_payload,
     build_features,
     evaluate_promotion_gate,
     merge_sleep_labels,
+    resolve_token_path,
 )
 from train_stager import (
     FEATURE_KEYS,
@@ -262,6 +266,31 @@ class TestNocturneBrain(unittest.TestCase):
             )
             self.assertEqual(inv["ready_count"], 1)
             self.assertEqual(inv["nights"][0]["status"], "ready")
+
+    def test_per_side_token_resolution_and_action_routing(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            legacy = d / "google_health_token.json"
+            legacy.write_text('{"access_token":"tok"}', encoding="utf-8")
+            # Right side seamlessly reuses existing legacy token; left side gets its own independent file
+            self.assertEqual(resolve_token_path(d, "right"), legacy)
+            self.assertEqual(resolve_token_path(d, "left"), d / "google_health_token-left.json")
+
+            self.assertEqual(_parse_side_action_path("/api/side/left/stager/scan", {}, "right"), ("left", "/stager/scan"))
+            self.assertEqual(_parse_side_action_path("/api/side/right/health/sync", {}, "right"), ("right", "/health/sync"))
+            self.assertEqual(_parse_side_action_path("/stager/train", {"side": ["left"]}, "right"), ("left", "/stager/train"))
+            self.assertEqual(_parse_side_action_path("/stager/train", {}, "right"), ("right", "/stager/train"))
+
+            brains = {s: SideBrain(s, d / f"model-{s}.json") for s in ("left", "right")}
+            hs = {s: GoogleHealthSync(d, resolve_token_path(d, s), side=s) for s in ("left", "right")}
+            stg = {s: StagerManager(d, raw_dir=None, side=s) for s in ("left", "right")}
+            payload = build_brain_status_payload("https://brain.example", brains, hs, stg, default_side="right")
+            self.assertEqual(payload["sides"]["left"]["health"]["side"], "left")
+            self.assertEqual(payload["sides"]["right"]["health"]["side"], "right")
+            self.assertEqual(payload["sides"]["left"]["stager"]["side"], "left")
+            self.assertEqual(payload["sides"]["right"]["stager"]["side"], "right")
+            self.assertFalse(payload["sides"]["left"]["health"]["has_token"])
+            self.assertTrue(payload["sides"]["right"]["health"]["has_token"])
 
 
 if __name__ == "__main__":
