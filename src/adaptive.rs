@@ -23,13 +23,26 @@ const BIO_WINDOW_SECS: i64 = 6 * 60;
 const MIN_STATS_SPAN_SECS: i64 = 4 * 60;
 const MIN_STATS_SAMPLES: usize = 8;
 const BASELINE_HR_TAU_SECS: f64 = 120.0 * 60.0; // 2-hour time constant, tick-rate invariant
-const REM_MIN_LATENCY_MINS: i64 = 55;
-const STAGE_CONFIRM_MINS: i64 = 3;
-const AWAKE_CONFIRM_MINS: i64 = 4;
+const REM_MIN_LATENCY_MINS: i64 = 70;
+const STAGE_CONFIRM_MINS: i64 = 5;
+const AWAKE_CONFIRM_MINS: i64 = 6;
 const ONSET_CONFIRM_MINS: i64 = 5;
-const DEEP_REM_MIN_DWELL_MINS: i64 = 15;
-const LIGHT_MIN_DWELL_MINS: i64 = 8;
+const DEEP_REM_MIN_DWELL_MINS: i64 = 25;
+const LIGHT_MIN_DWELL_MINS: i64 = 12;
+const AWAKE_FROM_SLEEP_MIN_DWELL_MINS: i64 = 5;
 const PRE_SLEEP_EMPTY_OFF_MINS: i64 = 15;
+/// Macro circadian sleep arc timings (minutes after sleep onset):
+/// 0..45m cools smoothly from entry -> deep, 45..240m holds the cool deep-sleep trough,
+/// 240..420m ramps smoothly from deep -> late/REM temperature.
+const DEEP_RAMP_MINS: f32 = 45.0;
+const LATE_RAMP_START_MINS: f32 = 240.0;
+const LATE_RAMP_END_MINS: f32 = 420.0;
+/// Bounded real-time stage trim layered on top of the smooth macro arc (never 8-10 F cliffs!).
+const MAX_DEEP_STAGE_TRIM_F: f32 = 1.0;
+const MAX_REM_STAGE_TRIM_F: f32 = 1.5;
+/// Maximum automatic target slew rate (5.0 F/hr = 0.5 F per 6m) so Pod 4 Peltiers can track
+/// smoothly under two-person body load instead of building hour-long cooling debt.
+const AUTO_SLEW_F_PER_SEC: f32 = 5.0 / 3600.0;
 /// Auto-start adaptive session on bed entry up to 60m before `cfg.prep_time` (not during early-evening lounging).
 const EARLY_ENTRY_LEAD_MINS: i32 = 60;
 /// Require 3m of sustained presence before auto-starting a session when bedtime prep is not already running.
@@ -67,6 +80,8 @@ pub struct AdaptiveCheckpoint {
     pub restless_offset_f: f32,
     #[serde(default)]
     pub manual_trim_f: f32,
+    #[serde(default)]
+    pub smoothed_auto_target_f: Option<f32>,
 }
 
 impl SleepStage {
@@ -113,6 +128,8 @@ pub struct AdaptiveSideState {
     pub restless_offset_f: f32,
     pub last_restless_step_at: Option<DateTime<Utc>>,
     pub manual_trim_f: f32,
+    pub smoothed_auto_target_f: Option<f32>,
+    pub last_slew_at: Option<DateTime<Utc>>,
     pub last_wake_ended_gen: u64,
     pub last_manual_off_at: Option<DateTime<Utc>>,
 }
@@ -196,6 +213,11 @@ impl AdaptiveSideState {
             } else {
                 0.0
             },
+            smoothed_auto_target_f: if fresh_session {
+                cp.smoothed_auto_target_f.map(|v| v.clamp(55.0, 110.0))
+            } else {
+                None
+            },
             ..Self::default()
         }
     }
@@ -215,6 +237,9 @@ impl AdaptiveSideState {
             baseline_hr: self.baseline_hr.map(|v| (v * 10.0).round() / 10.0),
             restless_offset_f: self.restless_offset_f,
             manual_trim_f: self.manual_trim_f,
+            smoothed_auto_target_f: self
+                .smoothed_auto_target_f
+                .map(|v| (v * 10.0).round() / 10.0),
         })
     }
 
@@ -241,6 +266,8 @@ impl AdaptiveSideState {
         self.restless_offset_f = 0.0;
         self.last_restless_step_at = None;
         self.manual_trim_f = 0.0;
+        self.smoothed_auto_target_f = None;
+        self.last_slew_at = None;
     }
 
     pub fn step(&mut self, inp: AdaptiveInputs<'_>) -> AdaptiveDecision {
@@ -476,9 +503,17 @@ impl AdaptiveSideState {
             }
         }
 
-        let (base_temp, stage_label, detail_hint) = match self.stage {
+        let asleep_mins_f = self
+            .sleep_onset_at
+            .map(|t| ((now - t).num_seconds().max(0) as f32) / 60.0);
+        let macro_temp = compute_macro_sleep_temp(cfg, asleep_mins_f);
+        let stage_trim = compute_stage_trim(cfg, self.stage, asleep_mins_f.is_some());
+        let env_lo = cfg.entry_temp_f.min(cfg.deep_temp_f).min(cfg.late_temp_f);
+        let env_hi = cfg.entry_temp_f.max(cfg.deep_temp_f).max(cfg.late_temp_f);
+        let base_temp = (macro_temp + stage_trim).clamp(env_lo, env_hi);
+
+        let (stage_label, detail_hint) = match self.stage {
             SleepStage::Awake => (
-                cfg.entry_temp_f,
                 "Bedtime",
                 if self.sleep_onset_at.is_none() {
                     Some("waiting for sleep")
@@ -486,14 +521,12 @@ impl AdaptiveSideState {
                     Some("awake")
                 },
             ),
-            SleepStage::Light => (cfg.entry_temp_f, "Light sleep", None),
+            SleepStage::Light => ("Light sleep", None),
             SleepStage::Deep => (
-                cfg.deep_temp_f,
                 "Deep sleep",
                 Some(if inp.external_stage.is_some() { "ML" } else { "auto" }),
             ),
             SleepStage::Rem => (
-                cfg.late_temp_f,
                 "REM sleep",
                 Some(if inp.external_stage.is_some() { "ML" } else { "auto" }),
             ),
@@ -534,12 +567,43 @@ impl AdaptiveSideState {
         }
 
         let ext_offset = inp.external_offset_f.clamp(-4.0, 4.0);
-        let target = round_half(
-            (base_temp + amb_offset + self.restless_offset_f + ext_offset + self.manual_trim_f)
-                .clamp(55.0, 110.0),
-        );
+        let auto_desired =
+            (base_temp + amb_offset + self.restless_offset_f + ext_offset).clamp(55.0, 110.0);
 
-        let mut reason = format!("{stage_label} {base_temp:.0}°");
+        // Rate-limit automatic target changes (max 5 F/hr) so Pod 4's Peltiers track smoothly
+        // without creating cooling debt. Manual taps (`manual_trim_f`) apply AFTER the slew
+        // limiter so cover taps & UI adjustments respond instantaneously.
+        let smoothed_auto = match self.smoothed_auto_target_f {
+            None => {
+                self.smoothed_auto_target_f = Some(auto_desired);
+                self.last_slew_at = Some(now);
+                auto_desired
+            }
+            Some(prev) => {
+                let dt_secs = self
+                    .last_slew_at
+                    .map(|t| (now - t).num_seconds().max(0) as f32)
+                    .unwrap_or(0.0);
+                let max_step = dt_secs * AUTO_SLEW_F_PER_SEC;
+                let next = if (auto_desired - prev).abs() <= max_step {
+                    auto_desired
+                } else {
+                    prev + (auto_desired - prev).signum() * max_step
+                };
+                self.smoothed_auto_target_f = Some(next);
+                self.last_slew_at = Some(now);
+                next
+            }
+        };
+
+        let target = round_half((smoothed_auto + self.manual_trim_f).clamp(55.0, 110.0));
+
+        let base_disp = round_half(base_temp);
+        let mut reason = if (base_disp - base_disp.round()).abs() < 0.05 {
+            format!("{stage_label} {:.0}°", base_disp)
+        } else {
+            format!("{stage_label} {:.1}°", base_disp)
+        };
         if let Some(h) = detail_hint {
             reason.push_str(&format!(" · {h}"));
         }
@@ -643,14 +707,17 @@ impl AdaptiveSideState {
         // 1. Pre-sleep onset detection: hold Bedtime/Awake while user is still reading/scrolling/moving.
         if self.sleep_onset_at.is_none() {
             let hr_settled = match (hr_stats, self.baseline_hr) {
-                (Some((mean, std)), Some(base)) => mean <= base - 1.5 || (std < 2.2 && mot5 < 6.0),
+                (Some((mean, std)), Some(base)) => {
+                    (mean <= base - 1.5 && mot5 < 24.0) || (std < 2.2 && mot5 < 16.0)
+                }
                 _ => false,
             };
-            // Calibrated on Pod 4 overnight data: awake br_r ~0.34 vs light ~0.47 / deep ~0.68.
-            let br_settled = br_r_mean.map(|r| r >= 0.42).unwrap_or(false) && mot5 < 11.0;
-            let quiet_fallback = mot5 < 6.0 && elapsed_min >= 18;
+            // Calibrated on Night #1 + Night #2 Pod 4 data: awake br_r ~0.35 vs light ~0.47-0.53 / deep ~0.61-0.62;
+            // real Light sleep rest5m averages ~17-23 under 500 Hz 0x34 piezo.
+            let br_settled = br_r_mean.map(|r| r >= 0.44).unwrap_or(false) && mot5 < 24.0;
+            let quiet_fallback = mot5 < 16.0 && elapsed_min >= 18;
             let asleep_signal =
-                elapsed_min >= 8 && mot5 < 12.0 && (br_settled || hr_settled || quiet_fallback);
+                elapsed_min >= 8 && mot5 < 26.0 && (br_settled || hr_settled || quiet_fallback);
             if asleep_signal {
                 let since = match self.candidate_stage {
                     Some((SleepStage::Light, t)) => t,
@@ -695,7 +762,7 @@ impl AdaptiveSideState {
         }
 
         let min_dwell = match (self.stage, raw) {
-            (_, SleepStage::Awake) => 0,
+            (_, SleepStage::Awake) => AWAKE_FROM_SLEEP_MIN_DWELL_MINS,
             (SleepStage::Deep | SleepStage::Rem, _) => DEEP_REM_MIN_DWELL_MINS,
             (SleepStage::Light, SleepStage::Deep | SleepStage::Rem) => LIGHT_MIN_DWELL_MINS,
             (SleepStage::Awake, _) => 3,
@@ -764,6 +831,51 @@ fn window_mean(win: &VecDeque<(DateTime<Utc>, f32)>) -> Option<f32> {
     Some(mean as f32)
 }
 
+/// Smooth macro circadian sleep curve across the night:
+/// - Pre-onset: holds `entry_temp_f`
+/// - 0..45m asleep: cools smoothly from `entry_temp_f` to `deep_temp_f`
+/// - 45..240m asleep: holds `deep_temp_f` through the first half (slow-wave Deep window)
+/// - 240..420m asleep: ramps smoothly from `deep_temp_f` to `late_temp_f` (morning REM arc)
+/// - >=420m asleep: holds `late_temp_f`
+pub fn compute_macro_sleep_temp(cfg: &AdaptiveConfig, asleep_mins: Option<f32>) -> f32 {
+    let Some(m) = asleep_mins else {
+        return cfg.entry_temp_f;
+    };
+    if m <= 0.0 {
+        return cfg.entry_temp_f;
+    }
+    if m < DEEP_RAMP_MINS {
+        let frac = (m / DEEP_RAMP_MINS).clamp(0.0, 1.0);
+        return cfg.entry_temp_f + frac * (cfg.deep_temp_f - cfg.entry_temp_f);
+    }
+    if m <= LATE_RAMP_START_MINS {
+        return cfg.deep_temp_f;
+    }
+    if m < LATE_RAMP_END_MINS {
+        let frac = ((m - LATE_RAMP_START_MINS) / (LATE_RAMP_END_MINS - LATE_RAMP_START_MINS))
+            .clamp(0.0, 1.0);
+        return cfg.deep_temp_f + frac * (cfg.late_temp_f - cfg.deep_temp_f);
+    }
+    cfg.late_temp_f
+}
+
+/// Small, bounded real-time stage trim layered on top of the macro arc. Brief mid-night
+/// awakenings intentionally return `0.0` so waking up at 3am never blasts heat into the bed.
+fn compute_stage_trim(cfg: &AdaptiveConfig, stage: SleepStage, is_asleep: bool) -> f32 {
+    if !is_asleep {
+        return 0.0;
+    }
+    match stage {
+        SleepStage::Deep => {
+            (cfg.deep_temp_f - cfg.entry_temp_f).clamp(-MAX_DEEP_STAGE_TRIM_F, MAX_DEEP_STAGE_TRIM_F)
+        }
+        SleepStage::Rem => {
+            (cfg.late_temp_f - cfg.entry_temp_f).clamp(-MAX_REM_STAGE_TRIM_F, MAX_REM_STAGE_TRIM_F)
+        }
+        SleepStage::Light | SleepStage::Awake => 0.0,
+    }
+}
+
 fn classify_biometric_stage(
     asleep_min: i64,
     mot5: f32,
@@ -772,36 +884,42 @@ fn classify_biometric_stage(
     br_r_mean: Option<f32>,
     baseline_hr: Option<f32>,
 ) -> SleepStage {
-    if mot5 >= 28.0 {
+    // Require either sustained high movement (>=42) or elevated movement (>=28) paired with
+    // broken breathing coherence (<0.42) so brief Light/REM turns never kick the night to Awake.
+    if mot5 >= 42.0 || (mot5 >= 28.0 && br_r_mean.map(|r| r < 0.42).unwrap_or(true)) {
         return SleepStage::Awake;
     }
 
-    // REM sleep: after physiological latency (~55m), body is still (atonia) while cardiorespiratory
-    // variability surges OR breathing autocorrelation coherence drops (phasic REM irregularity).
-    // Guard HR-driven REM against high breathing coherence (>=0.52) so BCG HR jitter never
+    // REM sleep: after physiological latency (~70m), body stays below awake restlessness while
+    // cardiorespiratory variability surges OR breathing autocorrelation coherence drops.
+    // Guard HR-driven REM against high breathing coherence (>=0.54) so BCG HR jitter never
     // flips metronomic Deep sleep into REM.
-    if asleep_min >= REM_MIN_LATENCY_MINS && mot5 < 12.0 {
-        let br_not_deep = br_r_mean.map(|r| r < 0.52).unwrap_or(true);
+    if asleep_min >= REM_MIN_LATENCY_MINS && mot5 < 24.0 {
+        let br_not_deep = br_r_mean.map(|r| r < 0.54).unwrap_or(true);
         let hr_rem = br_not_deep
             && match (hr_stats, baseline_hr) {
+                // High-HRV sleepers naturally have 3-5 bpm beat-to-beat std in calm Light sleep,
+                // so require genuinely elevated mean HR above Light baseline (+3 bpm) rather than
+                // raw HR std alone.
                 (Some((mean, std)), Some(base)) => {
-                    (2.8..=12.0).contains(&std) || (mean >= base + 1.5 && (1.6..=12.0).contains(&std))
+                    (mean >= base + 3.0 && (1.8..=14.0).contains(&std))
+                        || (mean >= base + 1.0 && (6.5..=14.0).contains(&std))
                 }
-                (Some((_, std)), None) => (3.0..=12.0).contains(&std),
+                (Some((_, std)), None) => (6.5..=14.0).contains(&std),
                 _ => false,
             };
-        let br_var_rem = br_stats.map(|(_, std)| std >= 1.15).unwrap_or(false);
-        let br_irreg_rem = br_r_mean.map(|r| r < 0.45).unwrap_or(false) && mot5 < 9.0;
+        let br_var_rem = br_not_deep && br_stats.map(|(_, std)| std >= 1.45).unwrap_or(false);
+        let br_irreg_rem = br_r_mean.map(|r| r < 0.40).unwrap_or(false) && mot5 < 16.0;
         if hr_rem || br_var_rem || br_irreg_rem {
             return SleepStage::Rem;
         }
     }
 
-    // Deep (slow-wave) sleep: rock-still body + highly coherent, metronomic breathing (calibrated
-    // on Pod 4 overnight data: deep br_r ~0.68 vs light ~0.47 / awake ~0.34), or classic depressed
-    // regular HR + coherent breathing.
-    if mot5 < 10.0 {
-        let br_strong_deep = br_r_mean.map(|r| r >= 0.56).unwrap_or(false)
+    // Deep (slow-wave) sleep: low motion (<20) + highly coherent, metronomic breathing
+    // (Night #1 & #2 calibrated: deep br_r ~0.61-0.62 vs light ~0.47-0.53 / awake ~0.35),
+    // or depressed regular HR + coherent breathing.
+    if mot5 < 20.0 {
+        let br_strong_deep = br_r_mean.map(|r| r >= 0.57).unwrap_or(false)
             && br_stats.map(|(_, std)| std < 0.95).unwrap_or(true);
         let hr_deep = match (hr_stats, baseline_hr) {
             (Some((mean, std)), Some(base)) => mean <= base - 1.5 && std < 2.2,
@@ -809,12 +927,12 @@ fn classify_biometric_stage(
             _ => false,
         };
         let br_regular = br_stats.map(|(_, std)| std < 1.0).unwrap_or(true)
-            && br_r_mean.map(|r| r >= 0.45).unwrap_or(true);
+            && br_r_mean.map(|r| r >= 0.48).unwrap_or(true);
         if br_strong_deep || (hr_deep && br_regular) {
             return SleepStage::Deep;
         }
         // Graceful circadian fallback if sensors temporarily lose lock in a quiet posture.
-        if hr_stats.is_none() && br_stats.is_none() && br_r_mean.is_none() && mot5 < 5.0 {
+        if hr_stats.is_none() && br_stats.is_none() && br_r_mean.is_none() && mot5 < 8.0 {
             if (20..180).contains(&asleep_min) {
                 return SleepStage::Deep;
             }
@@ -824,7 +942,7 @@ fn classify_biometric_stage(
         }
     }
 
-    if hr_stats.is_none() && br_stats.is_none() && asleep_min >= 330 && mot5 < 12.0 {
+    if hr_stats.is_none() && br_stats.is_none() && asleep_min >= 330 && mot5 < 16.0 {
         return SleepStage::Rem;
     }
 
@@ -964,7 +1082,8 @@ mod tests {
         assert_eq!(d.phase, Some("prep"));
         assert_eq!(d.target_temp_f, Some(69.5));
 
-        // 2. Climb in at 23:00 with immature climb-in motion spike -> must NOT fire restlessness_guard!
+        // 2. Climb in at 23:00 with immature climb-in motion spike and awake irregular breathing (br_r=0.32)
+        //    -> must stay Awake at Bedtime temp (70F) and NOT fire restlessness_guard!
         let mut t = t0 + Duration::minutes(60);
         let mut last = d;
         for step in 0..(45 * 12) {
@@ -972,12 +1091,12 @@ mod tests {
             seq += 1;
             let mut i = base_inputs(&cfg, t, "23:15");
             i.present = true;
-            i.restlessness_5m = if step < 12 { 85.0 } else { 18.0 };
+            i.restlessness_5m = if step < 12 { 85.0 } else { 28.0 };
             i.motion_mature_5m = step >= 36;
             i.fresh_hr_bpm = Some(74.0 + ((step % 4) as f32 - 1.5));
             i.fresh_hr_seq = seq;
             i.fresh_br_rpm = Some(16.0);
-            i.fresh_br_r = Some(0.65);
+            i.fresh_br_r = Some(0.32);
             i.fresh_br_seq = seq;
             last = st.step(i);
         }
@@ -985,7 +1104,8 @@ mod tests {
         assert_eq!(last.target_temp_f, Some(70.0));
 
         // 3. Fall asleep: still (mot=3), steady HR=65, coherent BR=14 (r=0.72) -> Light then Deep!
-        for step in 0..(30 * 12) {
+        //    With 5m onset + 12m Light dwell + 5m Deep confirm + 45m cool ramp, allow 50m to settle into Deep (67F).
+        for step in 0..(50 * 12) {
             t += Duration::seconds(5);
             seq += 1;
             let mut i = base_inputs(&cfg, t, "00:10");
@@ -1002,7 +1122,10 @@ mod tests {
         assert_eq!(last.target_temp_f, Some(67.0));
 
         // 4. Advance past 55m latency into phasic REM: breathing loses lock (fresh_br_rpm = None,
-        //    fresh_br_r = 0.25!) -> must enter REM instead of inverting into Deep!
+        //    fresh_br_r = 0.25!) -> enters REM, but early-night REM ONLY nudges +1.5F (68.5F),
+        //    NEVER blasting an 8F spike to 75F in the middle of the first half of the night!
+        let mut prev_t = last.target_temp_f.unwrap();
+        let mut max_step_jump = 0.0f32;
         for _ in 0..(55 * 12) {
             t += Duration::seconds(5);
             seq += 1;
@@ -1015,12 +1138,16 @@ mod tests {
             i.fresh_br_r = Some(0.25);
             i.fresh_br_seq = seq;
             last = st.step(i);
+            let cur = last.target_temp_f.unwrap();
+            max_step_jump = max_step_jump.max((cur - prev_t).abs());
+            prev_t = cur;
         }
         assert_eq!(last.phase, Some("rem"));
-        assert_eq!(last.target_temp_f, Some(75.0));
+        assert_eq!(last.target_temp_f, Some(68.5));
+        assert!(max_step_jump <= 0.5, "slew limiter must prevent multi-degree jumps, got {max_step_jump}");
 
-        // 5. Cycle 2: calm steady HR=64, coherent BR=13.5 (r=0.75) -> cycles back to Deep!
-        for step in 0..(25 * 12) {
+        // 5. Cycle 2: calm steady HR=64, coherent BR=13.5 (r=0.75) -> cycles back to Deep (67F)!
+        for step in 0..(35 * 12) {
             t += Duration::seconds(5);
             seq += 1;
             let mut i = base_inputs(&cfg, t, "02:15");
@@ -1036,7 +1163,24 @@ mod tests {
         assert_eq!(last.phase, Some("deep"));
         assert_eq!(last.target_temp_f, Some(67.0));
 
-        // 6. Thermal wake dismissal (wake_ended_gen increments) -> session ends and NEVER turns back ON!
+        // 6. Late morning (7+ hours asleep) in REM -> macro circadian arc has smoothly climbed to late_temp_f (75F)!
+        for _ in 0..(320 * 12) {
+            t += Duration::seconds(5);
+            seq += 1;
+            let mut i = base_inputs(&cfg, t, "06:30");
+            i.present = true;
+            i.restlessness_5m = 5.0;
+            i.fresh_hr_bpm = Some(72.0);
+            i.fresh_hr_seq = seq;
+            i.fresh_br_rpm = None;
+            i.fresh_br_r = Some(0.25);
+            i.fresh_br_seq = seq;
+            last = st.step(i);
+        }
+        assert_eq!(last.phase, Some("rem"));
+        assert_eq!(last.target_temp_f, Some(75.0));
+
+        // 7. Thermal wake dismissal (wake_ended_gen increments) -> session ends and NEVER turns back ON!
         t += Duration::seconds(5);
         let mut i_end = base_inputs(&cfg, t, "08:00");
         i_end.present = true;
@@ -1119,7 +1263,7 @@ mod tests {
         let d1 = st.step(base_inputs(&cfg, t0, "22:00"));
         assert!(d1.power_on);
 
-        // External ML nudge requesting -9F gets hard-clamped to -4F on Deep (67 - 4 = 63F)
+        // External ML nudge requesting -9F gets hard-clamped to -4F on entry Deep (70 - 1 - 4 = 65F)
         let mut i_ml = base_inputs(&cfg, t0 + Duration::minutes(5), "22:05");
         i_ml.present = true;
         i_ml.external_stage = Some(SleepStage::Deep);
@@ -1127,7 +1271,7 @@ mod tests {
         i_ml.external_reason = Some("learned -4.0°");
         let d_ml = st.step(i_ml);
         assert_eq!(d_ml.phase, Some("deep"));
-        assert_eq!(d_ml.target_temp_f, Some(63.0));
+        assert_eq!(d_ml.target_temp_f, Some(65.0));
 
         // Fresh state: prep timeout if nobody ever gets into bed
         let mut st2 = AdaptiveSideState::default();
@@ -1141,18 +1285,22 @@ mod tests {
         let mut st = AdaptiveSideState::default();
         let t0 = Utc::now();
 
-        // Enter bed at 23:00 (after 3m dwell) and reach Deep (67F)
+        // Enter bed at 23:00 (after 3m dwell) and let macro arc cool into Deep trough (67F at +45m)
         let mut i0 = base_inputs(&cfg, t0 - Duration::minutes(3), "22:57");
         i0.present = true;
         let _ = st.step(i0);
         let mut i1 = base_inputs(&cfg, t0, "23:00");
         i1.present = true;
         i1.external_stage = Some(SleepStage::Deep);
-        let d1 = st.step(i1);
+        let _ = st.step(i1);
+        let mut i_deep = base_inputs(&cfg, t0 + Duration::minutes(45), "23:45");
+        i_deep.present = true;
+        i_deep.external_stage = Some(SleepStage::Deep);
+        let d1 = st.step(i_deep);
         assert_eq!(d1.target_temp_f, Some(67.0));
 
-        // Sleeper double-taps -2F in the middle of the night -> 65F with trim -2°
-        let mut i_tap = base_inputs(&cfg, t0 + Duration::minutes(30), "23:30");
+        // Sleeper double-taps -2F in the middle of the night -> IMMEDIATELY drops to 65F (manual taps bypass slew!)
+        let mut i_tap = base_inputs(&cfg, t0 + Duration::minutes(46), "23:46");
         i_tap.present = true;
         i_tap.external_stage = Some(SleepStage::Deep);
         i_tap.manual_delta_f = -2.0;
@@ -1167,17 +1315,21 @@ mod tests {
         assert!(restored.is_active());
         assert_eq!(restored.manual_trim_f, -2.0);
 
-        // Transition to REM (base 75F) after restart preserves the -2F manual trim -> 73F!
-        let mut i_rem = base_inputs(&cfg, t_restart, "06:15");
-        i_rem.present = true;
-        i_rem.external_stage = Some(SleepStage::Rem);
-        let d_rem = restored.step(i_rem);
+        // Glide into late morning REM (base 75F) after restart preserves the -2F manual trim -> 73F!
+        let mut d_rem = d_tap;
+        for step in 0..=120 {
+            let mut i_rem = base_inputs(&cfg, t_restart + Duration::minutes(step), "06:15");
+            i_rem.present = true;
+            i_rem.external_stage = Some(SleepStage::Rem);
+            d_rem = restored.step(i_rem);
+        }
         assert_eq!(d_rem.phase, Some("rem"));
         assert_eq!(d_rem.target_temp_f, Some(73.0));
 
         // Morning bed exit for 21m still triggers morning auto-off after restart!
-        let _ = restored.step(base_inputs(&cfg, t_restart + Duration::minutes(5), "06:20"));
-        let d_off = restored.step(base_inputs(&cfg, t_restart + Duration::minutes(26), "06:41"));
+        let t_exit = t_restart + Duration::minutes(125);
+        let _ = restored.step(base_inputs(&cfg, t_exit, "08:20"));
+        let d_off = restored.step(base_inputs(&cfg, t_exit + Duration::minutes(21), "08:41"));
         assert!(d_off.power_off);
     }
 
@@ -1221,5 +1373,63 @@ mod tests {
         i_after.prep_lead_mins = 20;
         i_after.manual_off_at = Some(t0 + Duration::minutes(2));
         assert!(!st2.step(i_after).power_on);
+    }
+
+    #[test]
+    fn night2_stage_pingpong_stays_smooth_and_never_spikes_heat_in_first_half() {
+        let cfg = test_cfg(); // entry=70, deep=67, late=75
+        let mut st = AdaptiveSideState::default();
+        let t0 = Utc::now();
+
+        // Enter bed at 00:30 (via active prep) and fall asleep immediately via external stage
+        let _ = st.step(base_inputs(&cfg, t0 - Duration::minutes(30), "22:00"));
+        let mut last_t = 70.0f32;
+        let mut max_first_half_f = 0.0f32;
+        let mut max_15m_swing_f = 0.0f32;
+
+        // Replay 7.5 hours of aggressive 15-minute REM/Deep/Awake ping-pong at 1-minute steps
+        let stages = [
+            SleepStage::Light,
+            SleepStage::Rem,
+            SleepStage::Deep,
+            SleepStage::Awake,
+            SleepStage::Deep,
+            SleepStage::Rem,
+        ];
+        for min in 0..450 {
+            let t = t0 + Duration::minutes(min);
+            let mut i = base_inputs(&cfg, t, "03:00");
+            i.present = true;
+            i.external_stage = Some(stages[(min / 15) as usize % stages.len()]);
+            let d = st.step(i);
+            let cur = d.target_temp_f.expect("active target");
+            if (45..=240).contains(&min) {
+                max_first_half_f = max_first_half_f.max(cur);
+            }
+            if min > 0 && min % 15 == 0 {
+                max_15m_swing_f = max_15m_swing_f.max((cur - last_t).abs());
+                last_t = cur;
+            } else if min == 0 {
+                last_t = cur;
+            }
+        }
+
+        // First half (0:45..4:00 asleep) MUST stay in the cool trough (<= deep + 1.5F = 68.5F)
+        // instead of blasting 75F REM heat spikes!
+        assert!(
+            max_first_half_f <= 68.5,
+            "first-half target spiked too high: {max_first_half_f}F"
+        );
+        // Slew limiter (5 F/hr = 1.25 F per 15m) guarantees <= 1.5 F swing per 15m bucket!
+        assert!(
+            max_15m_swing_f <= 1.5,
+            "15m target swing exceeded Pod 4 tracking rate: {max_15m_swing_f}F"
+        );
+        // By hour 7.5 (min 449), macro arc has glided smoothly up near late_temp_f (75F)
+        let final_t = last_t;
+        assert!(
+            (73.5..=75.0).contains(&final_t),
+            "expected smooth late-morning climb near 75F, got {final_t}F"
+        );
     }
 }
