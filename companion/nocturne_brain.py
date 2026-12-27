@@ -1308,12 +1308,40 @@ def _render_stager_card(stager: Optional[StagerManager]) -> str:
 </div>"""
 
 
+def build_brain_status_payload(
+    public_url: str,
+    brains: Dict[str, SideBrain],
+    health_sync: Optional[GoogleHealthSync],
+    stager: Optional[StagerManager],
+) -> Dict[str, Any]:
+    return {
+        "public_url": public_url.rstrip("/") if public_url else "",
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "health": health_sync.status_dict() if health_sync is not None else None,
+        "stager": stager.status_dict() if stager is not None else None,
+        "sides": {
+            s: {
+                "present": b.present,
+                "last_stage": b.last_stage,
+                "last_pushed_offset": b.last_pushed_offset,
+                "n_explicit": b.thermal.n_explicit,
+                "n_implicit": b.thermal.n_implicit,
+                "n_nights": b.thermal.n_nights,
+                "weights": b.thermal.human_summary(),
+                "bedtime": b.bedtime.to_dict()["predictions"],
+            }
+            for s, b in brains.items()
+        },
+    }
+
+
 def start_control_http_server(
     bind_addr: str,
     public_url: str,
     brains: Dict[str, SideBrain],
     health_sync: GoogleHealthSync,
     stager: Optional[StagerManager] = None,
+    on_state_change: Optional[Callable[[], None]] = None,
 ) -> Optional[threading.Thread]:
     """Serve pitch-black OLED status, stager enrollment, & self-service Google Health OAuth over loopback."""
     if not bind_addr:
@@ -1326,6 +1354,15 @@ def start_control_http_server(
     oauth_lock = threading.Lock()
 
     class BrainHttpHandler(http.server.BaseHTTPRequestHandler):
+        def _cors_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+
+        def _wants_json(self) -> bool:
+            accept = (self.headers.get("Accept") or "").lower()
+            return "application/json" in accept
+
         def _send_html(self, status: int, body: str) -> None:
             raw = body.encode("utf-8")
             self.send_response(status)
@@ -1338,6 +1375,8 @@ def start_control_http_server(
             raw = json.dumps(obj, indent=2).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self._cors_headers()
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -1347,33 +1386,27 @@ def start_control_http_server(
             self.send_header("Location", location)
             self.end_headers()
 
+        def _reply_action(self) -> None:
+            if on_state_change is not None:
+                threading.Thread(target=on_state_change, daemon=True).start()
+            if self._wants_json():
+                self._send_json(200, build_brain_status_payload(pub, brains, health_sync, stager))
+            else:
+                self._redirect("/")
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
 
             if path == "/api/status":
-                self._send_json(
-                    200,
-                    {
-                        "public_url": pub,
-                        "health": health_sync.status_dict(),
-                        "stager": stager.status_dict() if stager is not None else None,
-                        "sides": {
-                            s: {
-                                "present": b.present,
-                                "last_stage": b.last_stage,
-                                "last_pushed_offset": b.last_pushed_offset,
-                                "n_explicit": b.thermal.n_explicit,
-                                "n_implicit": b.thermal.n_implicit,
-                                "n_nights": b.thermal.n_nights,
-                                "weights": b.thermal.human_summary(),
-                                "bedtime": b.bedtime.to_dict()["predictions"],
-                            }
-                            for s, b in brains.items()
-                        },
-                    },
-                )
+                self._send_json(200, build_brain_status_payload(pub, brains, health_sync, stager))
                 return
 
             if path == "/privacy":
@@ -1559,24 +1592,24 @@ h1{{font-size:22px;font-weight:600;margin:0 0 6px;letter-spacing:-0.02em}}
             if parsed.path == "/health/sync":
                 health_sync._last_sleep_sync = 0.0
                 threading.Thread(target=health_sync.poll_once, daemon=True).start()
-                self._redirect("/")
+                self._reply_action()
                 return
             if stager is not None:
                 if parsed.path == "/stager/scan":
                     stager.trigger_scan_async(allow_auto_train=True)
-                    self._redirect("/")
+                    self._reply_action()
                     return
                 if parsed.path == "/stager/train":
                     stager.trigger_train_async()
-                    self._redirect("/")
+                    self._reply_action()
                     return
                 if parsed.path == "/stager/toggle":
                     stager.toggle_enabled()
-                    self._redirect("/")
+                    self._reply_action()
                     return
                 if parsed.path == "/stager/rollback":
                     stager.rollback()
-                    self._redirect("/")
+                    self._reply_action()
                     return
             self._send_html(404, "Not found")
 
@@ -1606,6 +1639,18 @@ def run_loop(
         "left": SideBrain("left", data_dir / "model-left.json"),
         "right": SideBrain("right", data_dir / "model-right.json"),
     }
+    pub_effective = public_url or (f"http://{http_bind}" if http_bind else "")
+
+    def push_brain_status() -> None:
+        try:
+            http_json(
+                f"{base_url.rstrip('/')}/api/brain/status",
+                method="POST",
+                body=build_brain_status_payload(pub_effective, brains, health_sync, stager),
+            )
+        except Exception:
+            pass
+
     if stager is not None:
         stager.start()
     if health_sync is not None:
@@ -1613,10 +1658,11 @@ def run_loop(
         if http_bind:
             start_control_http_server(
                 http_bind,
-                public_url or f"http://{http_bind}",
+                pub_effective,
                 brains,
                 health_sync,
                 stager=stager,
+                on_state_change=push_brain_status,
             )
     ambient_f: Optional[float] = None
     humidity_pct: Optional[float] = None
@@ -1654,6 +1700,7 @@ def run_loop(
             buf = bytearray(rest)
             backoff = 2.0
             print(f"[brain] connected to {base_url}/ws/raw", flush=True)
+            threading.Thread(target=push_brain_status, daemon=True).start()
 
             def ensure(n: int):
                 while len(buf) < n:
@@ -1796,6 +1843,7 @@ def run_loop(
                                     method="POST",
                                     body=nudge_body,
                                 )
+                        push_brain_status()
                     except Exception as exc:
                         print(f"[brain] state poll/push warning: {exc}", flush=True)
         except Exception as exc:

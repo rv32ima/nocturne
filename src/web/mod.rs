@@ -36,6 +36,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ws/raw", get(ws_raw_handler))
         .route("/api/state", get(get_state))
         .route("/api/sessions", get(get_sessions))
+        .route("/api/brain/status", post(set_brain_status))
         .route("/api/side/{side}/thermal", post(set_side_thermal))
         .route("/api/side/{side}/away", post(set_side_away))
         .route("/api/side/{side}/vibrate", post(vibrate_side))
@@ -135,6 +136,17 @@ async fn get_sessions(State(state): State<AppState>) -> impl IntoResponse {
     let dir = state.sessions_dir().await;
     let sessions = crate::sessions::list_recent_sessions(&dir, 14);
     Json(serde_json::json!({ "sessions": sessions }))
+}
+
+async fn set_brain_status(
+    State(state): State<AppState>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !payload.is_object() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    state.set_brain_status(payload).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import { fmtTemp } from "../thermal";
 import type {
+  BrainStatus,
   SessionTracePoint,
   Side,
   SleepSessionSummary,
@@ -828,6 +829,276 @@ function NightDetail({
   );
 }
 
+const BRAIN_NIGHT_STATUS: Record<string, { label: string; cls: string }> = {
+  ready: { label: "ready", cls: "brain-pill-ok" },
+  legacy_0x35: { label: "low-res", cls: "brain-pill-warn" },
+  unlabeled: { label: "no watch labels", cls: "brain-pill-dim" },
+  too_short: { label: "too short", cls: "brain-pill-dim" },
+};
+
+function CompanionBrainCard({
+  podBrain,
+  sideNames,
+}: {
+  podBrain: BrainStatus;
+  sideNames: { left: string; right: string };
+}) {
+  const [liveBrain, setLiveBrain] = useState<BrainStatus | null>(null);
+  const [directReachable, setDirectReachable] = useState<boolean | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [showNights, setShowNights] = useState(false);
+
+  const brain = liveBrain ?? podBrain;
+  const baseUrl = (brain.public_url || podBrain.public_url || "").replace(/\/+$/, "");
+
+  const fetchLive = useCallback(() => {
+    if (!baseUrl) return;
+    fetch(`${baseUrl}/api/status`, { headers: { Accept: "application/json" } })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((d: BrainStatus) => {
+        setLiveBrain(d);
+        setDirectReachable(true);
+      })
+      .catch(() => {
+        setDirectReachable(false);
+      });
+  }, [baseUrl]);
+
+  useEffect(() => {
+    fetchLive();
+  }, [fetchLive]);
+
+  const stager = brain.stager;
+  const health = brain.health;
+
+  useEffect(() => {
+    if (!baseUrl || !directReachable) return;
+    if (!stager?.scanning && !stager?.training) return;
+    const id = window.setInterval(fetchLive, 2500);
+    return () => window.clearInterval(id);
+  }, [baseUrl, directReachable, stager?.scanning, stager?.training, fetchLive]);
+
+  const postAction = useCallback(
+    (path: string, label: string) => {
+      if (!baseUrl) return;
+      setBusyAction(label);
+      fetch(`${baseUrl}${path}`, {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      })
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .then((d: BrainStatus) => {
+          setLiveBrain(d);
+          setDirectReachable(true);
+        })
+        .catch(() => setDirectReachable(false))
+        .finally(() => setBusyAction(null));
+    },
+    [baseUrl],
+  );
+
+  if (!stager && !health) return null;
+
+  const inv = stager?.inventory;
+  const ready = inv?.ready_count ?? 0;
+  const target = stager?.target_nights ?? inv?.target_nights ?? 7;
+  const pct = Math.min(100, Math.round((100 * ready) / Math.max(1, target)));
+  const active = stager?.active_model;
+  const lastRun = stager?.last_run;
+  const shownRun = active ?? lastRun;
+  const sideLabel = stager ? sideNames[stager.side] : health ? sideNames[health.side] : "";
+
+  let statusText = `Enrolling ${ready}/${target}`;
+  let statusCls = "brain-pill-dim";
+  if (stager?.training) {
+    statusText = "Training…";
+    statusCls = "brain-pill-cool";
+  } else if (stager?.scanning) {
+    statusText = "Scanning…";
+    statusCls = "brain-pill-cool";
+  } else if (active && stager?.enabled && stager?.model_loaded) {
+    statusText = `Active · ${active.nights_used}n TCN`;
+    statusCls = "brain-pill-ok";
+  } else if (active && !stager?.enabled) {
+    statusText = "Paused";
+    statusCls = "brain-pill-warn";
+  } else if (ready >= target) {
+    statusText = `Ready · ${ready}/${target}`;
+    statusCls = "brain-pill-ok";
+  }
+
+  const nights = inv?.nights ?? [];
+  const act = health?.activity;
+
+  return (
+    <div class="panel panel-compact brain-panel">
+      <div class="brain-head">
+        <div class="brain-title-wrap">
+          <span class="panel-title">Companion Brain</span>
+          {sideLabel && <span class="badge">{sideLabel}</span>}
+          <span class={`brain-pill ${statusCls}`}>{statusText}</span>
+        </div>
+        {baseUrl && (
+          <a
+            class="brain-ext-link"
+            href={baseUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Open Brain ↗
+          </a>
+        )}
+      </div>
+
+      {stager && (
+        <div class="brain-enroll">
+          <div class="brain-enroll-row">
+            <span class="brain-enroll-label">
+              Sleep-stage classifier · {ready} of {target} nights with cardiac BCG
+            </span>
+            {stager.live_prediction && active && stager.enabled && (
+              <span class="brain-live-chip">
+                Live {stager.live_prediction.stage} · {Math.round(stager.live_prediction.confidence * 100)}%
+              </span>
+            )}
+          </div>
+          <div class="brain-progress-track">
+            <div
+              class={`brain-progress-fill ${ready >= target ? "complete" : ""}`}
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+
+          {shownRun?.cv_metrics && (
+            <div class="brain-metrics-row">
+              <span>
+                {active ? "Active LOO-CV" : "Last run"}: macro-F1{" "}
+                <strong>{shownRun.cv_metrics.macro_f1.toFixed(3)}</strong>
+                {shownRun.heuristic_metrics && (
+                  <> (Pod {shownRun.heuristic_metrics.macro_f1.toFixed(3)})</>
+                )}
+              </span>
+              <span>·</span>
+              <span>4-class {(shownRun.cv_metrics.acc_4class * 100).toFixed(1)}%</span>
+              <span>·</span>
+              <span>Sleep/Wake {(shownRun.cv_metrics.acc_sleep_wake * 100).toFixed(1)}%</span>
+            </div>
+          )}
+
+          {stager.last_error && <div class="brain-err">{stager.last_error}</div>}
+        </div>
+      )}
+
+      {health && (
+        <div class="brain-health-strip">
+          <span class={`brain-health-dot ${health.connected ? "ok" : ""}`} />
+          <span>
+            Google Health {health.connected ? "connected" : health.has_token ? "error" : "not linked"}
+          </span>
+          {health.connected && act && (
+            <>
+              <span>·</span>
+              <span>Strain {Number(act.day_strain ?? 0).toFixed(2)}</span>
+              <span>·</span>
+              <span>{Math.round(Number(act.active_zone_mins_24h ?? 0))} AZM</span>
+              <span>·</span>
+              <span>{health.sleep_segments} stage segs</span>
+            </>
+          )}
+          {!health.has_token && baseUrl && (
+            <a
+              class="brain-ext-link"
+              href={`${baseUrl}/auth/start`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Connect →
+            </a>
+          )}
+        </div>
+      )}
+
+      <div class="brain-actions">
+        {directReachable && baseUrl ? (
+          <>
+            <button
+              class="btn btn-quiet btn-sm"
+              disabled={busyAction != null || stager?.scanning}
+              onClick={() => postAction("/stager/scan", "scan")}
+            >
+              {busyAction === "scan" || stager?.scanning ? "Scanning…" : "Rescan Nights"}
+            </button>
+            <button
+              class="btn btn-quiet btn-sm"
+              disabled={busyAction != null || ready === 0 || stager?.training}
+              onClick={() => postAction("/stager/train", "train")}
+            >
+              {busyAction === "train" || stager?.training
+                ? "Training…"
+                : ready >= target
+                  ? "Train Now"
+                  : `Dry-Run (${ready}/${target})`}
+            </button>
+            {active && (
+              <button
+                class="btn btn-quiet btn-sm"
+                disabled={busyAction != null}
+                onClick={() => postAction("/stager/toggle", "toggle")}
+              >
+                {stager?.enabled ? "Pause Model" : "Resume Model"}
+              </button>
+            )}
+            {stager?.previous_model && (
+              <button
+                class="btn btn-quiet btn-sm"
+                disabled={busyAction != null}
+                onClick={() => postAction("/stager/rollback", "rollback")}
+              >
+                Rollback
+              </button>
+            )}
+            <button
+              class="btn btn-quiet btn-sm"
+              disabled={busyAction != null}
+              onClick={() => postAction("/health/sync", "sync")}
+            >
+              {busyAction === "sync" ? "Syncing…" : "Sync Health"}
+            </button>
+          </>
+        ) : (
+          directReachable === false && (
+            <span class="brain-hint">Read-only snapshot (connect via Tailscale for live controls)</span>
+          )
+        )}
+        {nights.length > 0 && (
+          <button
+            class="btn btn-quiet btn-sm brain-nights-toggle"
+            onClick={() => setShowNights((v) => !v)}
+          >
+            {showNights ? "Hide Nights" : `Paired Nights (${nights.length})`}
+          </button>
+        )}
+      </div>
+
+      {showNights && nights.length > 0 && (
+        <div class="brain-nights-list">
+          {nights.slice(-8).map((n) => {
+            const meta = BRAIN_NIGHT_STATUS[n.status] ?? { label: n.status, cls: "brain-pill-dim" };
+            return (
+              <div class="brain-night-row" key={`${n.date}-${n.occupied_hours}`}>
+                <span>
+                  {n.date} · {n.labeled_hours}h labeled · {n.piezo34_pct}% BCG
+                </span>
+                <span class={`brain-pill ${meta.cls}`}>{meta.label}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function NightsView({ state }: NightsViewProps) {
   const [sessions, setSessions] = useState<SleepSessionSummary[]>([]);
   const [loading, setLoading] = useState(false);
@@ -854,6 +1125,12 @@ export function NightsView({ state }: NightsViewProps) {
 
   return (
     <section id="view-nights" class="view active">
+      {state.brain && (
+        <CompanionBrainCard
+          podBrain={state.brain}
+          sideNames={{ left: state.config.left.name, right: state.config.right.name }}
+        />
+      )}
       <div class="panel">
         <div class="panel-head nights-head">
           <div class="seg-group">

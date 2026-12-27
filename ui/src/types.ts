@@ -236,6 +236,89 @@ export interface McuLogEntry {
   line: string;
 }
 
+export interface BrainNightEntry {
+  date: string;
+  occupied_hours: number;
+  labeled_hours: number;
+  labeled_epochs: number;
+  piezo34_pct: number;
+  stages_present: string[];
+  status: string;
+}
+
+export interface BrainCvMetrics {
+  n_epochs: number;
+  acc_4class: number;
+  macro_f1: number;
+  acc_sleep_wake: number;
+  coverage?: number;
+}
+
+export interface BrainModelRun {
+  trained_at?: string;
+  cv_mode?: string;
+  nights_used: number;
+  night_dates?: string[];
+  param_count?: number;
+  cv_metrics?: BrainCvMetrics;
+  heuristic_metrics?: BrainCvMetrics;
+  promoted?: boolean;
+  reason?: string;
+}
+
+export interface BrainStagerStatus {
+  side: Side;
+  raw_dir_configured: boolean;
+  raw_dir_available: boolean;
+  enabled: boolean;
+  auto_train: boolean;
+  target_nights: number;
+  scanning: boolean;
+  training: boolean;
+  model_loaded: boolean;
+  last_scan_at?: string | null;
+  last_error?: string | null;
+  inventory?: {
+    archive_count: number;
+    label_segments: number;
+    ready_count: number;
+    target_nights: number;
+    nights: BrainNightEntry[];
+  } | null;
+  active_model?: BrainModelRun | null;
+  previous_model?: BrainModelRun | null;
+  last_run?: BrainModelRun | null;
+  live_prediction?: {
+    stage: string;
+    confidence: number;
+    epoch_ts_ms: number;
+  } | null;
+}
+
+export interface BrainHealthStatus {
+  side: Side;
+  connected: boolean;
+  has_token: boolean;
+  last_sync_at?: string | null;
+  last_error?: string | null;
+  sleep_segments: number;
+  hr_samples: number;
+  activity?: {
+    day_strain?: number;
+    late_workout?: number;
+    active_zone_mins_24h?: number;
+    steps_24h?: number;
+    total_workout_mins_24h?: number;
+  } | null;
+}
+
+export interface BrainStatus {
+  public_url?: string;
+  updated_at?: string;
+  health?: BrainHealthStatus | null;
+  stager?: BrainStagerStatus | null;
+}
+
 export interface StateSnapshot {
   version: string;
   mock_mode: boolean;
@@ -248,6 +331,7 @@ export interface StateSnapshot {
   benchmark: BenchmarkStatus;
   logs: McuLogEntry[];
   log_total?: number;
+  brain?: BrainStatus | null;
 }
 
 export interface SessionTracePoint {

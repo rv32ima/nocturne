@@ -308,6 +308,8 @@ pub struct StateSnapshot {
     pub logs: Vec<McuLogEntry>,
     #[serde(default)]
     pub log_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -346,6 +348,7 @@ pub struct AppInner {
     pub benchmark_history: Vec<BenchmarkResult>,
     pub logs: VecDeque<McuLogEntry>,
     pub log_total: u64,
+    pub brain_status: Option<(serde_json::Value, DateTime<Utc>)>,
 }
 
 impl AppInner {
@@ -555,6 +558,7 @@ impl AppState {
             benchmark_history: persisted.benchmarks,
             logs: VecDeque::with_capacity(200),
             log_total: 0,
+            brain_status: None,
         };
         Self {
             inner: Arc::new(RwLock::new(inner)),
@@ -599,6 +603,11 @@ impl AppState {
                 history: g.benchmark_history.clone(),
             }
         };
+        let brain = g
+            .brain_status
+            .as_ref()
+            .filter(|(_, ts)| (Utc::now() - *ts).num_seconds() <= 600)
+            .map(|(v, _)| v.clone());
         StateSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             mock_mode: g.mock_mode,
@@ -611,7 +620,17 @@ impl AppState {
             benchmark,
             logs: g.logs.iter().cloned().collect(),
             log_total: g.log_total,
+            brain,
         }
+    }
+
+    pub async fn set_brain_status(&self, status: serde_json::Value) {
+        let snap = {
+            let mut g = self.inner.write().await;
+            g.brain_status = Some((status, Utc::now()));
+            Self::snapshot_from_guard(&g)
+        };
+        let _ = self.events_tx.send(snap);
     }
 
     pub async fn broadcast(&self) {

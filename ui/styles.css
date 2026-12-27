@@ -1612,6 +1612,191 @@ input[type="range"] {
   transform: translate(-50%, 0);
 }
 
+/* COMPANION BRAIN CARD (NIGHTS TAB) */
+#view-nights.active {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.brain-panel {
+  border: 1px solid var(--hairline);
+}
+
+.brain-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.brain-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.brain-ext-link {
+  font-size: 12px;
+  color: var(--cool);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.brain-ext-link:hover {
+  text-decoration: underline;
+}
+
+.brain-pill {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  letter-spacing: 0.01em;
+}
+
+.brain-pill-ok {
+  background: rgba(92, 214, 160, 0.14);
+  color: var(--ok);
+}
+
+.brain-pill-cool {
+  background: rgba(110, 181, 255, 0.14);
+  color: var(--cool);
+}
+
+.brain-pill-warn {
+  background: rgba(234, 182, 93, 0.15);
+  color: #eab65d;
+}
+
+.brain-pill-dim {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ink-soft);
+}
+
+.brain-enroll {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.brain-enroll-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.brain-enroll-label {
+  font-size: 12.5px;
+  color: var(--ink-soft);
+}
+
+.brain-live-chip {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ok);
+}
+
+.brain-progress-track {
+  height: 6px;
+  background: #050608;
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+}
+
+.brain-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--cool), #8ecae6);
+  border-radius: 999px;
+  transition: width 0.35s ease;
+}
+
+.brain-progress-fill.complete {
+  background: linear-gradient(90deg, var(--ok), #86efac);
+}
+
+.brain-metrics-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-dim);
+}
+
+.brain-metrics-row strong {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.brain-err {
+  font-size: 12px;
+  color: #f09583;
+}
+
+.brain-health-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ink-soft);
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+
+.brain-health-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-dim);
+  flex-shrink: 0;
+}
+
+.brain-health-dot.ok {
+  background: var(--ok);
+  box-shadow: 0 0 8px rgba(92, 214, 160, 0.55);
+}
+
+.brain-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.brain-nights-toggle {
+  margin-left: auto;
+}
+
+.brain-hint {
+  font-size: 11.5px;
+  color: var(--ink-dim);
+}
+
+.brain-nights-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+.brain-night-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
 @media (max-width: 760px) {
   .shell {
     padding: max(10px, env(safe-area-inset-top)) 14px calc(116px + env(safe-area-inset-bottom));
