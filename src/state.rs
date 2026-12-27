@@ -236,6 +236,8 @@ impl From<AmbientReading> for AmbientSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McuLogEntry {
+    #[serde(default)]
+    pub seq: u64,
     pub ts: DateTime<Utc>,
     pub source: String,
     pub line: String,
@@ -304,6 +306,8 @@ pub struct StateSnapshot {
     pub hardware: HardwareTelemetry,
     pub benchmark: BenchmarkStatus,
     pub logs: Vec<McuLogEntry>,
+    #[serde(default)]
+    pub log_total: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -556,6 +560,7 @@ pub struct AppInner {
     pub benchmark_prev_targets: Option<(f32, f32)>,
     pub benchmark_history: Vec<BenchmarkResult>,
     pub logs: VecDeque<McuLogEntry>,
+    pub log_total: u64,
 }
 
 impl AppInner {
@@ -745,7 +750,8 @@ impl AppState {
             benchmark_gen: 0,
             benchmark_prev_targets: None,
             benchmark_history: persisted.benchmarks,
-            logs: VecDeque::with_capacity(64),
+            logs: VecDeque::with_capacity(200),
+            log_total: 0,
         };
         Self {
             inner: Arc::new(RwLock::new(inner)),
@@ -800,6 +806,7 @@ impl AppState {
             hardware: g.hardware.clone(),
             benchmark,
             logs: g.logs.iter().cloned().collect(),
+            log_total: g.log_total,
         }
     }
 
@@ -1834,10 +1841,13 @@ impl AppState {
 
     pub async fn push_log(&self, source: &str, line: String) {
         let mut g = self.inner.write().await;
-        if g.logs.len() >= 60 {
+        g.log_total = g.log_total.wrapping_add(1);
+        let seq = g.log_total;
+        if g.logs.len() >= 200 {
             g.logs.pop_front();
         }
         g.logs.push_back(McuLogEntry {
+            seq,
             ts: Utc::now(),
             source: source.to_string(),
             line,

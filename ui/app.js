@@ -35,6 +35,7 @@ let recentSessions = null;
 let sessionsLoading = false;
 let nightsSideFilter = "all";
 let benchHistoryIdx = 0;
+let lastRenderedLogSeq = 0;
 
 function pushScheduleUndo(side, daysMap, label) {
   const stack = schedUndoStack[side];
@@ -1832,14 +1833,100 @@ function renderHardwareView() {
     `;
   }
 
-  const logHtml = (state.logs || []).slice().reverse().map((l) => {
-    const ts = l.ts.slice(11, 19);
-    return `<div class="log-line"><span class="log-ts">${ts}</span><span class="log-src">[${l.source}]</span>${escapeHtml(l.line)}</div>`;
-  }).join("");
-  document.getElementById("panel-logs").innerHTML = `
-    <div class="panel-title"><span>MCU Diagnostic Feed</span><span class="panel-title-meta">${(state.logs || []).length} events</span></div>
-    <div class="log-box">${logHtml || "Waiting for MCU frames…"}</div>
-  `;
+  renderDiagnosticFeed();
+}
+
+function makeLogRow(l) {
+  const row = document.createElement("div");
+  row.className = "log-line";
+  const ts = document.createElement("span");
+  ts.className = "log-ts";
+  ts.textContent = (l.ts || "").slice(11, 19);
+  const src = document.createElement("span");
+  src.className = "log-src";
+  src.textContent = `[${l.source}]`;
+  row.appendChild(ts);
+  row.appendChild(src);
+  row.appendChild(document.createTextNode(l.line || ""));
+  return row;
+}
+
+function renderDiagnosticFeed() {
+  const panel = document.getElementById("panel-logs");
+  if (!panel) return;
+  let box = panel.querySelector("#log-box");
+  let meta = panel.querySelector("#log-count-meta");
+  if (!box || !meta) {
+    panel.innerHTML = `
+      <div class="panel-title"><span>MCU Diagnostic Feed</span><span class="panel-title-meta" id="log-count-meta">0 events</span></div>
+      <div class="log-box" id="log-box"></div>
+    `;
+    box = panel.querySelector("#log-box");
+    meta = panel.querySelector("#log-count-meta");
+    lastRenderedLogSeq = 0;
+    box.addEventListener("scroll", () => {
+      if (box.scrollTop <= 8) {
+        while (box.children.length > 200) box.removeChild(box.lastChild);
+      }
+    });
+  }
+
+  const logs = state.logs || [];
+  const total = Number(state.log_total ?? logs.length);
+  meta.textContent = total > logs.length
+    ? `${total.toLocaleString()} events · last ${logs.length}`
+    : `${total.toLocaleString()} events`;
+
+  if (logs.length === 0) {
+    if (lastRenderedLogSeq !== 0 || box.children.length === 0) {
+      box.innerHTML = `<div class="log-empty">Waiting for MCU frames…</div>`;
+      lastRenderedLogSeq = 0;
+    }
+    return;
+  }
+
+  const newestSeq = Number(logs[logs.length - 1].seq || 0);
+  if (newestSeq > 0 && newestSeq === lastRenderedLogSeq) {
+    return;
+  }
+
+  const wasScrolled = box.scrollTop > 8;
+  const prevTop = box.scrollTop;
+  const prevHeight = box.scrollHeight;
+
+  if (newestSeq === 0 || lastRenderedLogSeq === 0 || newestSeq < lastRenderedLogSeq) {
+    // Initial populate or daemon restart
+    const frag = document.createDocumentFragment();
+    for (let i = logs.length - 1; i >= 0; i--) {
+      frag.appendChild(makeLogRow(logs[i]));
+    }
+    box.innerHTML = "";
+    box.appendChild(frag);
+    if (wasScrolled) box.scrollTop = prevTop;
+    lastRenderedLogSeq = newestSeq;
+    return;
+  }
+
+  const emptyEl = box.querySelector(".log-empty");
+  if (emptyEl) emptyEl.remove();
+
+  const frag = document.createDocumentFragment();
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const seq = Number(logs[i].seq || 0);
+    if (seq <= lastRenderedLogSeq) break;
+    frag.appendChild(makeLogRow(logs[i]));
+  }
+  box.insertBefore(frag, box.firstChild);
+
+  const maxNodes = wasScrolled ? 500 : 200;
+  while (box.children.length > maxNodes) {
+    box.removeChild(box.lastChild);
+  }
+
+  if (wasScrolled) {
+    box.scrollTop = prevTop + (box.scrollHeight - prevHeight);
+  }
+  lastRenderedLogSeq = newestSeq;
 }
 
 function loadRecentSessions(force = false) {
