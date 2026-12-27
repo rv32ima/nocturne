@@ -7,6 +7,8 @@ import type {
   TempUnit,
 } from "../types";
 import {
+  MAX_F,
+  MIN_F,
   buildAdaptiveBand,
   buildOvernightPoints,
   buildSmoothCurvePaths,
@@ -18,7 +20,6 @@ import {
   getCurveMetrics,
   hhmmToNightMin,
   scheduleTempAtNightMin,
-  thermalColors,
   type CurveNode,
 } from "../thermal";
 
@@ -262,11 +263,19 @@ export function ScheduleCurve({
       onPointerCancel={finishDrag}
     >
       <defs>
-        <linearGradient id="curveGrad" x1="0" y1="1" x2="0" y2="0">
+        <linearGradient
+          id="curveGrad"
+          gradientUnits="userSpaceOnUse"
+          x1="0"
+          y1={curveMapY(MIN_F, m).toFixed(1)}
+          x2="0"
+          y2={curveMapY(MAX_F, m).toFixed(1)}
+        >
           <stop offset="0%" stop-color="#6eb5ff" />
-          <stop offset="50%" stop-color="#b7c2d0" />
-          <stop offset="80%" stop-color="#f2a65a" />
-          <stop offset="100%" stop-color="#e87a64" />
+          <stop offset="32%" stop-color="#9cc4eb" />
+          <stop offset="48%" stop-color="#cfd7e3" />
+          <stop offset="72%" stop-color="#f2a65a" />
+          <stop offset="95%" stop-color="#e87a64" />
         </linearGradient>
         <linearGradient id="curveFill" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="rgba(242,166,90,0.14)" />
@@ -500,7 +509,7 @@ export function ScheduleCurve({
       {visibleNodes.map((p, idx) => {
         const x = curveMapMinX(p.nightMin, m);
         const y = curveMapY(p.temp_f, m);
-        const col = p.kind === "off" ? "#6e7785" : thermalColors(p.temp_f).stroke;
+        const col = p.kind === "off" ? "#6e7785" : "url(#curveGrad)";
         let labelX = x;
         let labelY = p.place === "below" ? y + 21 : y - 14;
         let anchor: "start" | "middle" | "end" = "middle";
