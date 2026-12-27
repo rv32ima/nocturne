@@ -7,8 +7,6 @@ import type {
   TempUnit,
 } from "../types";
 import {
-  MAX_F,
-  MIN_F,
   buildAdaptiveBand,
   buildOvernightPoints,
   buildSmoothCurvePaths,
@@ -20,6 +18,7 @@ import {
   getCurveMetrics,
   hhmmToNightMin,
   scheduleTempAtNightMin,
+  thermalColors,
   type CurveNode,
 } from "../thermal";
 
@@ -160,6 +159,16 @@ export function ScheduleCurve({
     );
   }
 
+  const curveTemps = visibleNodes
+    .filter((p) => p.kind !== "off")
+    .map((p) => p.temp_f)
+    .filter((v) => Number.isFinite(v));
+  const gradLoF = curveTemps.length ? Math.min(...curveTemps) : 65;
+  const gradHiF = curveTemps.length ? Math.max(...curveTemps) : 78;
+  const isFlatCurve = gradHiF - gradLoF < 1;
+  const flatStroke = thermalColors(gradLoF).stroke;
+  const activeStroke = isFlatCurve ? flatStroke : "url(#curveGrad)";
+
   const toSvgCoords = (e: PointerEvent) => {
     const svg = svgRef.current;
     if (!svg) return { x: 0, y: 0 };
@@ -267,15 +276,13 @@ export function ScheduleCurve({
           id="curveGrad"
           gradientUnits="userSpaceOnUse"
           x1="0"
-          y1={curveMapY(MIN_F, m).toFixed(1)}
+          y1={curveMapY(gradLoF, m).toFixed(1)}
           x2="0"
-          y2={curveMapY(MAX_F, m).toFixed(1)}
+          y2={curveMapY(gradHiF, m).toFixed(1)}
         >
           <stop offset="0%" stop-color="#6eb5ff" />
-          <stop offset="32%" stop-color="#9cc4eb" />
-          <stop offset="48%" stop-color="#cfd7e3" />
-          <stop offset="72%" stop-color="#f2a65a" />
-          <stop offset="95%" stop-color="#e87a64" />
+          <stop offset="48%" stop-color="#b7c2d0" />
+          <stop offset="100%" stop-color="#f2a65a" />
         </linearGradient>
         <linearGradient id="curveFill" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="rgba(242,166,90,0.14)" />
@@ -374,7 +381,7 @@ export function ScheduleCurve({
             <path
               d={lineD}
               fill="none"
-              stroke="url(#curveGrad)"
+              stroke={activeStroke}
               stroke-width="2.6"
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -401,7 +408,7 @@ export function ScheduleCurve({
             <path
               d={fixedPaths.lineD}
               fill="none"
-              stroke="url(#curveGrad)"
+              stroke={activeStroke}
               stroke-width="2.6"
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -414,7 +421,7 @@ export function ScheduleCurve({
         <path
           d={postLineD}
           fill="none"
-          stroke="url(#curveGrad)"
+          stroke={activeStroke}
           stroke-width="2.2"
           stroke-dasharray="4 4"
           stroke-linecap="round"
@@ -509,7 +516,7 @@ export function ScheduleCurve({
       {visibleNodes.map((p, idx) => {
         const x = curveMapMinX(p.nightMin, m);
         const y = curveMapY(p.temp_f, m);
-        const col = p.kind === "off" ? "#6e7785" : "url(#curveGrad)";
+        const col = p.kind === "off" ? "#6e7785" : activeStroke;
         let labelX = x;
         let labelY = p.place === "below" ? y + 21 : y - 14;
         let anchor: "start" | "middle" | "end" = "middle";
