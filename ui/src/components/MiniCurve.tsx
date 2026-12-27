@@ -56,12 +56,27 @@ export function MiniCurve({
       hasTw,
       rStart,
     );
+    const pts = b.arcPts;
+    const lineD = pts
+      .map(
+        (p, i) =>
+          `${i === 0 ? "M" : "L"} ${mapMinX(p.nightMin).toFixed(1)} ${mapY(p.temp_f).toFixed(1)}`,
+      )
+      .join(" ");
+    const ribbonHi = pts
+      .map(
+        (p, i) =>
+          `${i === 0 ? "M" : "L"} ${mapMinX(p.nightMin).toFixed(1)} ${mapY(p.hi_f).toFixed(1)}`,
+      )
+      .join(" ");
+    const ribbonLo = [...pts]
+      .reverse()
+      .map((p) => `L ${mapMinX(p.nightMin).toFixed(1)} ${mapY(p.lo_f).toFixed(1)}`)
+      .join(" ");
+    const ribbonD = pts.length >= 2 ? `${ribbonHi} ${ribbonLo} Z` : "";
     const x0 = mapMinX(b.prepMin);
-    const x1 = mapMinX(b.bandEnd);
-    const yTop = mapY(b.maxF);
-    const yBot = mapY(b.minF);
-    const bandH = Math.max(4, yBot - yTop);
-    const yMid = mapY(b.entryF);
+    const yStart = mapY(b.entryF);
+    const yEnd = mapY(b.endTempF);
 
     const peakF = Number(sched?.alarm?.temp_f ?? 105);
     return (
@@ -74,40 +89,23 @@ export function MiniCurve({
           stroke="rgba(255,255,255,0.06)"
           stroke-dasharray="3 4"
         />
-        <rect
-          x={x0.toFixed(1)}
-          y={yTop.toFixed(1)}
-          width={Math.max(4, x1 - x0).toFixed(1)}
-          height={bandH.toFixed(1)}
-          rx="3"
-          fill={accent}
-          opacity="0.16"
-        />
-        <line
-          x1={x0.toFixed(1)}
-          y1={yMid.toFixed(1)}
-          x2={x1.toFixed(1)}
-          y2={yMid.toFixed(1)}
-          stroke={accent}
-          stroke-width="2"
-          stroke-linecap="round"
-          opacity="0.88"
-        />
-        <circle cx={x0.toFixed(1)} cy={yMid.toFixed(1)} r="2.5" fill={accent} />
+        {ribbonD && <path d={ribbonD} fill={accent} opacity="0.18" />}
+        {lineD && (
+          <path
+            d={lineD}
+            fill="none"
+            stroke={accent}
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            opacity="0.9"
+          />
+        )}
+        <circle cx={x0.toFixed(1)} cy={yStart.toFixed(1)} r="2.5" fill={accent} />
         {sched?.alarm?.enabled && hasTw && aMin != null && rStart != null && hEnd != null && (
           <>
-            {b.offMin > hEnd && (
-              <path
-                d={`M ${mapMinX(hEnd).toFixed(1)} ${mapY(peakF).toFixed(1)} L ${mapMinX(hEnd).toFixed(1)} ${yMid.toFixed(1)} L ${mapMinX(b.offMin).toFixed(1)} ${yMid.toFixed(1)}`}
-                fill="none"
-                stroke={accent}
-                stroke-width="1.5"
-                stroke-dasharray="3 3"
-                opacity="0.35"
-              />
-            )}
             <path
-              d={`M ${mapMinX(rStart).toFixed(1)} ${yMid.toFixed(1)} L ${mapMinX(aMin).toFixed(1)} ${mapY(peakF).toFixed(1)} L ${mapMinX(hEnd).toFixed(1)} ${mapY(peakF).toFixed(1)}`}
+              d={`M ${mapMinX(rStart).toFixed(1)} ${yEnd.toFixed(1)} L ${mapMinX(aMin).toFixed(1)} ${mapY(peakF).toFixed(1)} L ${mapMinX(hEnd).toFixed(1)} ${mapY(peakF).toFixed(1)}`}
               fill="none"
               stroke="#eab65d"
               stroke-width="2.2"
@@ -120,7 +118,7 @@ export function MiniCurve({
         {sched?.alarm?.enabled && !hasTw && (
           <circle
             cx={mapMinX(hhmmToNightMin(sched.alarm.time)).toFixed(1)}
-            cy={yMid.toFixed(1)}
+            cy={yEnd.toFixed(1)}
             r="3.2"
             fill="#eab65d"
           />

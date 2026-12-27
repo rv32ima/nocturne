@@ -116,15 +116,7 @@ export function ScheduleCurve({
   if (isAdaptive) {
     const b = buildAdaptiveBand(adaptive, sched.power_off, bedEntryAt, hasTw, rStart);
     adaptiveGeom = b;
-    wakeStartF = b.entryF;
-    if (hasTw && hEnd != null && b.offMin > hEnd) {
-      const x2 = curveMapMinX(hEnd, m);
-      const yPeak = curveMapY(peakF, m);
-      const yMid = curveMapY(b.entryF, m);
-      const xOff = curveMapMinX(b.offMin, m);
-      const dropSpan = Math.min(18, Math.max(8, (xOff - x2) * 0.22));
-      postLineD = `M ${x2.toFixed(1)} ${yPeak.toFixed(1)} C ${(x2 + dropSpan * 0.4).toFixed(1)} ${yPeak.toFixed(1)}, ${(x2 + dropSpan * 0.6).toFixed(1)} ${yMid.toFixed(1)}, ${(x2 + dropSpan).toFixed(1)} ${yMid.toFixed(1)} L ${xOff.toFixed(1)} ${yMid.toFixed(1)}`;
-    }
+    wakeStartF = b.endTempF;
     visibleNodes = b.nodes;
   } else {
     const pts = buildOvernightPoints(sched);
@@ -340,61 +332,43 @@ export function ScheduleCurve({
 
       {adaptiveGeom && (() => {
         const b = adaptiveGeom;
-        const x0 = curveMapMinX(b.prepMin, m);
-        const x1 = curveMapMinX(b.bandEnd, m);
-        const yTop = curveMapY(b.maxF, m);
-        const yBot = curveMapY(b.minF, m);
-        const bandH = Math.max(6, yBot - yTop);
-        const yMid = curveMapY(b.entryF, m);
-        const yDeep = curveMapY(b.deepF, m);
-        const yRem = curveMapY(b.remF, m);
-        const w = Math.max(4, x1 - x0);
+        const pts = b.arcPts;
+        if (!pts.length) return null;
+        const lineD = pts
+          .map(
+            (p, i) =>
+              `${i === 0 ? "M" : "L"} ${curveMapMinX(p.nightMin, m).toFixed(1)} ${curveMapY(p.temp_f, m).toFixed(1)}`,
+          )
+          .join(" ");
+        const firstX = curveMapMinX(pts[0].nightMin, m).toFixed(1);
+        const lastX = curveMapMinX(pts[pts.length - 1].nightMin, m).toFixed(1);
+        const fillD = `${lineD} L ${lastX} ${baseBottom.toFixed(1)} L ${firstX} ${baseBottom.toFixed(1)} Z`;
+        const hiEdge = pts
+          .map(
+            (p, i) =>
+              `${i === 0 ? "M" : "L"} ${curveMapMinX(p.nightMin, m).toFixed(1)} ${curveMapY(p.hi_f, m).toFixed(1)}`,
+          )
+          .join(" ");
+        const loEdge = [...pts]
+          .reverse()
+          .map(
+            (p) =>
+              `L ${curveMapMinX(p.nightMin, m).toFixed(1)} ${curveMapY(p.lo_f, m).toFixed(1)}`,
+          )
+          .join(" ");
+        const ribbonD = `${hiEdge} ${loEdge} Z`;
+
         return (
           <g>
-            <rect
-              x={x0.toFixed(1)}
-              y={yMid.toFixed(1)}
-              width={w.toFixed(1)}
-              height={Math.max(0, baseBottom - yMid).toFixed(1)}
-              fill="url(#curveFill)"
-              opacity="0.65"
-            />
-            <rect
-              x={x0.toFixed(1)}
-              y={yTop.toFixed(1)}
-              width={w.toFixed(1)}
-              height={bandH.toFixed(1)}
-              rx="6"
-              fill="url(#adaptiveBand)"
-            />
-            <line
-              x1={x0.toFixed(1)}
-              y1={yRem.toFixed(1)}
-              x2={x1.toFixed(1)}
-              y2={yRem.toFixed(1)}
-              stroke={thermalColors(b.remF).stroke}
-              stroke-width="1.25"
-              stroke-dasharray="4 4"
-              opacity="0.5"
-            />
-            <line
-              x1={x0.toFixed(1)}
-              y1={yDeep.toFixed(1)}
-              x2={x1.toFixed(1)}
-              y2={yDeep.toFixed(1)}
-              stroke={thermalColors(b.deepF).stroke}
-              stroke-width="1.25"
-              stroke-dasharray="4 4"
-              opacity="0.5"
-            />
-            <line
-              x1={x0.toFixed(1)}
-              y1={yMid.toFixed(1)}
-              x2={x1.toFixed(1)}
-              y2={yMid.toFixed(1)}
+            <path d={fillD} fill="url(#curveFill)" opacity="0.7" />
+            <path d={ribbonD} fill="url(#adaptiveBand)" opacity="0.85" />
+            <path
+              d={lineD}
+              fill="none"
               stroke="url(#curveGrad)"
-              stroke-width="2.5"
+              stroke-width="2.6"
               stroke-linecap="round"
+              stroke-linejoin="round"
             />
             {b.liveEntry != null && b.liveEntry >= b.prepMin && b.liveEntry <= b.bandEnd && (
               <line
@@ -542,7 +516,9 @@ export function ScheduleCurve({
         }
         const labelText =
           p.kind === "off"
-            ? `Off ${p.time}`
+            ? isAdaptive && hasTw
+              ? `Cutoff ${p.time}`
+              : `Off ${p.time}`
             : p.tag
               ? `${p.tag} ${fmtTemp(p.temp_f, unit)}`
               : fmtTemp(p.temp_f, unit);

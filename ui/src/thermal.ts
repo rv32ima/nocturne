@@ -162,6 +162,37 @@ export function buildOvernightPoints(sched: DaySchedule | null | undefined): Cur
   return pts;
 }
 
+export interface AdaptiveArcPoint {
+  nightMin: number;
+  temp_f: number;
+  lo_f: number;
+  hi_f: number;
+}
+
+const DEEP_RAMP_MINS = 45;
+const LATE_RAMP_START_MINS = 240;
+const LATE_RAMP_END_MINS = 420;
+
+export function computeAdaptiveMacroTemp(
+  entryF: number,
+  deepF: number,
+  remF: number,
+  asleepMin: number,
+): number {
+  if (asleepMin <= 0) return entryF;
+  if (asleepMin < DEEP_RAMP_MINS) {
+    return entryF + (asleepMin / DEEP_RAMP_MINS) * (deepF - entryF);
+  }
+  if (asleepMin <= LATE_RAMP_START_MINS) {
+    return deepF;
+  }
+  if (asleepMin < LATE_RAMP_END_MINS) {
+    const frac = (asleepMin - LATE_RAMP_START_MINS) / (LATE_RAMP_END_MINS - LATE_RAMP_START_MINS);
+    return deepF + frac * (remF - deepF);
+  }
+  return remF;
+}
+
 export function buildAdaptiveBand(
   adaptive: AdaptiveConfig,
   powerOffHhmm: string,
@@ -181,8 +212,46 @@ export function buildAdaptiveBand(
   const minF = Math.min(entryF, deepF, remF);
   const maxF = Math.max(entryF, deepF, remF);
 
-  const deepMin = prepMin + span * 0.36;
-  const remMin = prepMin + span * 0.68;
+  const anchorMin =
+    liveEntry != null && liveEntry >= prepMin && liveEntry < bandEnd - 30 ? liveEntry : prepMin;
+
+  const deepTrim = Math.max(-1.0, Math.min(1.0, deepF - entryF));
+  const remTrim = Math.max(-1.5, Math.min(1.5, remF - entryF));
+  const negTrim = Math.min(0, deepTrim, remTrim);
+  const posTrim = Math.max(0, deepTrim, remTrim);
+
+  // Sample exact macro curve breakpoints plus 15m grid so the rendered arc matches src/adaptive.rs.
+  const rawMins = new Set<number>([prepMin, anchorMin, bandEnd]);
+  for (const offset of [DEEP_RAMP_MINS, LATE_RAMP_START_MINS, LATE_RAMP_END_MINS]) {
+    const t = anchorMin + offset;
+    if (t > prepMin && t < bandEnd) rawMins.add(t);
+  }
+  for (let t = prepMin + 15; t < bandEnd; t += 15) {
+    rawMins.add(t);
+  }
+  const sortedMins = Array.from(rawMins).sort((a, b) => a - b);
+  const arcPts: AdaptiveArcPoint[] = sortedMins.map((nm) => {
+    const asleepMin = Math.max(0, nm - anchorMin);
+    const temp = computeAdaptiveMacroTemp(entryF, deepF, remF, asleepMin);
+    const activeStage = asleepMin > 0;
+    const lo = activeStage ? Math.max(minF, Math.min(maxF, temp + negTrim)) : temp;
+    const hi = activeStage ? Math.max(minF, Math.min(maxF, temp + posTrim)) : temp;
+    return { nightMin: nm, temp_f: temp, lo_f: lo, hi_f: hi };
+  });
+
+  const endTempF = arcPts.length ? arcPts[arcPts.length - 1].temp_f : entryF;
+
+  // Place Deep handle right on the cool trough and REM handle right on the morning plateau.
+  const deepTroughMid = anchorMin + (DEEP_RAMP_MINS + LATE_RAMP_START_MINS) / 2;
+  const deepMin = Math.max(
+    prepMin + Math.min(45, span * 0.25),
+    Math.min(bandEnd - Math.min(90, span * 0.35), deepTroughMid),
+  );
+  const remAnchor = anchorMin + LATE_RAMP_END_MINS;
+  const remMin = Math.max(
+    deepMin + Math.min(60, span * 0.25),
+    Math.min(bandEnd - Math.min(35, span * 0.12), remAnchor < bandEnd ? remAnchor : prepMin + span * 0.8),
+  );
 
   const nodes: CurveNode[] = [
     {
@@ -191,7 +260,7 @@ export function buildAdaptiveBand(
       temp_f: entryF,
       kind: "ad-prep",
       tag: "Bedtime",
-      place: "above",
+      place: entryF >= deepF ? "above" : "below",
     },
     {
       time: nightMinToHhmm(deepMin),
@@ -212,13 +281,27 @@ export function buildAdaptiveBand(
     {
       time: powerOffHhmm || "10:00",
       nightMin: offMin,
-      temp_f: entryF,
+      temp_f: endTempF,
       kind: "off",
       place: "below",
     },
   ];
 
-  return { prepMin, liveEntry, offMin, bandEnd, entryF, deepF, remF, minF, maxF, nodes };
+  return {
+    prepMin,
+    anchorMin,
+    liveEntry,
+    offMin,
+    bandEnd,
+    entryF,
+    deepF,
+    remF,
+    minF,
+    maxF,
+    endTempF,
+    arcPts,
+    nodes,
+  };
 }
 
 export function scheduleTempAtNightMin(pts: CurveNode[], nightMin: number): number {

@@ -234,7 +234,7 @@ export function ScheduleView({ state, onApi, onToast }: ScheduleViewProps) {
           ? `In bed ${hhmm} · ${rt.adaptive_reason}`
           : `In bed ${hhmm} · auto-detecting deep & REM cycles live`;
       }
-      return "Auto-detects sleep onset, deep & REM cycles live · drag handles to tune temps";
+      return "Smooth circadian curve + ±1.5° live stage nudges · drag handles to tune";
     }
     return "Drag any point to adjust time or temperature";
   };
