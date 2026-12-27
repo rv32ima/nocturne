@@ -33,7 +33,7 @@ export function Header({
   return (
     <header class="topbar">
       <div class="brand">
-        <span class="moon-glyph" aria-hidden="true" />
+        <img class="brand-icon" src="/icon.png" alt="" width="28" height="28" />
         <span class="brand-name">Nocturne</span>
         {state.mock_mode && (
           <span id="mock-pill" class="badge badge-warn">

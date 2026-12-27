@@ -103,13 +103,13 @@ body {
   gap: 10px;
 }
 
-.moon-glyph {
-  width: 17px;
-  height: 17px;
-  border-radius: 50%;
-  box-shadow: inset -5.5px -2px 0 0 #d5dde8;
-  display: inline-block;
-  opacity: 0.9;
+.brand-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: block;
+  object-fit: cover;
+  flex-shrink: 0;
 }
 
 .brand-name {
@@ -1448,6 +1448,7 @@ input[type="range"] {
     padding: 2px 2px 2px;
   }
   .brand { gap: 7px; }
+  .brand-icon { width: 24px; height: 24px; border-radius: 6px; }
   .brand-name { font-size: 16.5px; }
   #mock-pill, #pill-links { display: none; }
   .status-strip { gap: 6px; flex-wrap: nowrap; }
