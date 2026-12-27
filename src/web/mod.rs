@@ -4,7 +4,7 @@
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -64,13 +64,23 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn serve_index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn serve_index() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        INDEX_HTML,
+    )
+        .into_response()
 }
 
 async fn serve_css() -> Response {
     (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         STYLES_CSS,
     )
         .into_response()
@@ -78,10 +88,13 @@ async fn serve_css() -> Response {
 
 async fn serve_js() -> Response {
     (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         APP_JS,
     )
         .into_response()
@@ -89,10 +102,13 @@ async fn serve_js() -> Response {
 
 async fn serve_manifest() -> Response {
     (
-        [(
-            header::CONTENT_TYPE,
-            "application/manifest+json; charset=utf-8",
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/manifest+json; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         MANIFEST_JSON,
     )
         .into_response()
