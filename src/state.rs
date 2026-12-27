@@ -314,6 +314,9 @@ pub struct StateSnapshot {
 pub struct ThermalWakeTracker {
     pub active_key: Option<String>,
     pub dismissed_key: Option<String>,
+    /// Set when the bed stays empty for >=15m during pre-alarm `ramp` so heat pauses without
+    /// dismissing the upcoming alarm or ending the sleep session; clears if the sleeper returns.
+    pub paused_empty_key: Option<String>,
     pub start_temp_f: Option<f32>,
     pub active_alarm_key: Option<String>,
     pub dismissed_alarm_key: Option<String>,
@@ -864,7 +867,10 @@ impl AppState {
                 rt.thermal_wake_phase = None;
                 rt.wake_ended_gen = rt.wake_ended_gen.wrapping_add(1);
                 wk.dismissed_key = wk.active_key.take();
+                wk.paused_empty_key = None;
                 wk.start_temp_f = None;
+            } else {
+                wk.paused_empty_key = None;
             }
             tw
         };
@@ -899,13 +905,49 @@ impl AppState {
             || wk.dismissed_key.as_deref() == Some(alarm_key)
     }
 
-    pub async fn is_wake_dismissed(&self, side: Side, alarm_key: &str) -> bool {
-        let g = self.inner.read().await;
+    /// Returns true if thermal wake is dismissed for `alarm_key`, OR paused due to extended
+    /// pre-alarm empty bed while the sleeper is still out of bed (clears pause on return).
+    pub async fn is_wake_suppressed(&self, side: Side, alarm_key: &str, present: bool) -> bool {
+        let mut g = self.inner.write().await;
         let wk = match side {
-            Side::Left => &g.left_wake,
-            Side::Right => &g.right_wake,
+            Side::Left => &mut g.left_wake,
+            Side::Right => &mut g.right_wake,
         };
-        wk.dismissed_key.as_deref() == Some(alarm_key)
+        if wk.dismissed_key.as_deref() == Some(alarm_key) {
+            return true;
+        }
+        if wk.paused_empty_key.as_deref() == Some(alarm_key) {
+            if present {
+                wk.paused_empty_key = None;
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Pause pre-alarm thermal wake heat after an extended empty-bed interval without
+    /// dismissing the upcoming alarm or terminating the overnight adaptive session.
+    pub async fn pause_thermal_wake_ramp(&self, side: Side) {
+        let paused = {
+            let mut g = self.inner.write().await;
+            let inner = &mut *g;
+            let (rt, wk) = match side {
+                Side::Left => (&mut inner.left, &mut inner.left_wake),
+                Side::Right => (&mut inner.right, &mut inner.right_wake),
+            };
+            if rt.thermal_wake_active && rt.thermal_wake_phase.as_deref() == Some("ramp") {
+                rt.thermal_wake_active = false;
+                rt.thermal_wake_phase = None;
+                wk.paused_empty_key = wk.active_key.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if paused {
+            self.set_side_thermal(side, Some(false), None).await;
+        }
     }
 
     pub async fn wake_start_temp(&self, side: Side, alarm_key: &str, fallback_f: f32) -> f32 {
@@ -992,6 +1034,7 @@ impl AppState {
             } else {
                 wk.active_key = None;
             }
+            wk.paused_empty_key = None;
             wk.start_temp_f = None;
             active
         };
@@ -1644,5 +1687,50 @@ impl AppState {
             source: source.to_string(),
             line,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pause_thermal_wake_ramp_keeps_alarm_armed_and_resumes_on_return() {
+        let (hw_tx, _hw_rx) = mpsc::channel(16);
+        let (cal_tx, _cal_rx) = mpsc::channel(4);
+        let st = AppState::new(
+            Config::default(),
+            PathBuf::from("/tmp/nocturne-test-unused.toml"),
+            true,
+            PersistedState::default(),
+            hw_tx,
+            cal_tx,
+        );
+        let key = "2026-12-27 09:30";
+
+        // Ramp starts at 09:00
+        st.apply_thermal_wake_step(Side::Right, key, "ramp", Some(80.0))
+            .await;
+        assert!(!st.is_wake_suppressed(Side::Right, key, true).await);
+
+        // Extended empty bed pauses ramp heat WITHOUT dismissing alarm or ending session!
+        st.pause_thermal_wake_ramp(Side::Right).await;
+        let snap = st.snapshot().await;
+        assert!(!snap.right.is_on);
+        assert!(!snap.right.thermal_wake_active);
+        assert_eq!(snap.right.wake_ended_gen, 0);
+        assert!(!st.is_alarm_dismissed(Side::Right, key).await);
+        assert!(st.is_wake_suppressed(Side::Right, key, false).await);
+
+        // Climbing back into bed before 09:30 clears pause so ramp resumes and alarm still fires!
+        assert!(!st.is_wake_suppressed(Side::Right, key, true).await);
+        assert!(!st.is_alarm_dismissed(Side::Right, key).await);
+
+        // Post-alarm hold exit DOES dismiss alarm and end session cleanly.
+        st.apply_thermal_wake_step(Side::Right, key, "hold", Some(110.0))
+            .await;
+        st.end_thermal_wake(Side::Right, true, true).await;
+        assert!(st.is_alarm_dismissed(Side::Right, key).await);
+        assert!(st.is_wake_suppressed(Side::Right, key, true).await);
     }
 }

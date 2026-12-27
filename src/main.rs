@@ -244,6 +244,18 @@ impl RawDecimator {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeExitAction {
+    None,
+    /// Post-alarm hold/ringing + >=60s empty bed: user is up for the morning.
+    EndHold,
+    /// Pre-alarm ramp + >=15m empty bed: pause heat without dismissing the alarm.
+    PauseRamp,
+}
+
+const WAKE_HOLD_EXIT_DEBOUNCE: Duration = Duration::from_secs(60);
+const WAKE_RAMP_EMPTY_PAUSE: Duration = Duration::from_secs(15 * 60);
+
 struct SideBiometrics {
     hr: BcgTracker,
     br: BreathingTracker,
@@ -268,9 +280,18 @@ impl SideBiometrics {
         }
     }
 
-    /// Reconcile presence transition & 60s thermal-wake empty-bed debounce.
-    /// Returns `(presence_changed, should_cancel_wake)`.
-    fn reconcile_presence(&mut self, rt: &mut SideRuntime, present: bool) -> (bool, bool) {
+    /// Reconcile presence transition & phase-aware thermal-wake empty-bed debounce.
+    /// Returns `(presence_changed, wake_exit_action)`.
+    fn reconcile_presence(&mut self, rt: &mut SideRuntime, present: bool) -> (bool, WakeExitAction) {
+        self.reconcile_presence_at(rt, present, Instant::now())
+    }
+
+    fn reconcile_presence_at(
+        &mut self,
+        rt: &mut SideRuntime,
+        present: bool,
+        now: Instant,
+    ) -> (bool, WakeExitAction) {
         let mut changed = false;
         if rt.present != present {
             rt.present = present;
@@ -288,25 +309,34 @@ impl SideBiometrics {
                 rt.fresh_hr_bpm = None;
                 rt.fresh_br_rpm = None;
                 rt.fresh_br_r = None;
-                if rt.thermal_wake_active {
-                    self.wake_empty_since.get_or_insert_with(Instant::now);
-                }
             } else {
                 self.wake_empty_since = None;
             }
         }
-        // Debounce thermal-wake bed-exit auto-cancel by 60s so a brief roll-over
-        // presence blip during the pre-alarm ramp never aborts thermal wake.
-        let mut cancel_wake = false;
-        if !rt.thermal_wake_active || rt.present {
+
+        let watch_wake = rt.thermal_wake_active || rt.alarm_ringing;
+        if !watch_wake || rt.present {
             self.wake_empty_since = None;
-        } else if let Some(since) = self.wake_empty_since {
-            if since.elapsed() >= Duration::from_secs(60) {
-                self.wake_empty_since = None;
-                cancel_wake = true;
-            }
+            return (changed, WakeExitAction::None);
         }
-        (changed, cancel_wake)
+
+        let since = *self.wake_empty_since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(since);
+        let in_hold_or_ringing =
+            rt.alarm_ringing || rt.thermal_wake_phase.as_deref() == Some("hold");
+        if in_hold_or_ringing {
+            if elapsed >= WAKE_HOLD_EXIT_DEBOUNCE {
+                self.wake_empty_since = None;
+                return (changed, WakeExitAction::EndHold);
+            }
+        } else if rt.thermal_wake_phase.as_deref() == Some("ramp")
+            && elapsed >= WAKE_RAMP_EMPTY_PAUSE
+        {
+            self.wake_empty_since = None;
+            return (changed, WakeExitAction::PauseRamp);
+        }
+
+        (changed, WakeExitAction::None)
     }
 
     fn apply_hr(rt: &mut SideRuntime, m: HeartMetrics) {
@@ -598,13 +628,23 @@ impl EventProcessor {
             (can_l, can_r)
         };
 
-        for (side, cancel) in [(Side::Left, cancel_l), (Side::Right, cancel_r)] {
-            if cancel {
-                tracing::info!(
-                    side = side.as_str(),
-                    "Bed exit during thermal wake; ending heat hold"
-                );
-                self.state.end_thermal_wake(side, true, true).await;
+        for (side, action) in [(Side::Left, cancel_l), (Side::Right, cancel_r)] {
+            match action {
+                WakeExitAction::EndHold => {
+                    tracing::info!(
+                        side = side.as_str(),
+                        "Bed exit during thermal wake hold; ending wake & alarm"
+                    );
+                    self.state.end_thermal_wake(side, true, true).await;
+                }
+                WakeExitAction::PauseRamp => {
+                    tracing::info!(
+                        side = side.as_str(),
+                        "Extended bed exit (15m) during thermal wake ramp; pausing heat (alarm stays armed)"
+                    );
+                    self.state.pause_thermal_wake_ramp(side).await;
+                }
+                WakeExitAction::None => {}
             }
         }
         force_broadcast
@@ -713,4 +753,52 @@ impl EventProcessor {
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("Shutting down Nocturne gracefully");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_presence_distinguishes_ramp_pee_break_from_hold_exit() {
+        let mut bio = SideBiometrics::new();
+        let mut rt = SideRuntime {
+            present: true,
+            thermal_wake_active: true,
+            thermal_wake_phase: Some("ramp".into()),
+            ..SideRuntime::default()
+        };
+        let t0 = Instant::now();
+
+        // Exit bed during pre-alarm ramp -> 60s and even 10m bathroom trip must NOT cancel!
+        assert_eq!(bio.reconcile_presence_at(&mut rt, false, t0).1, WakeExitAction::None);
+        assert_eq!(
+            bio.reconcile_presence_at(&mut rt, false, t0 + Duration::from_secs(65)).1,
+            WakeExitAction::None
+        );
+        assert_eq!(
+            bio.reconcile_presence_at(&mut rt, false, t0 + Duration::from_secs(10 * 60)).1,
+            WakeExitAction::None
+        );
+
+        // After 15m continuous empty bed during ramp -> pause heat (do NOT dismiss alarm!)
+        assert_eq!(
+            bio.reconcile_presence_at(&mut rt, false, t0 + Duration::from_secs(15 * 60)).1,
+            WakeExitAction::PauseRamp
+        );
+
+        // During post-alarm hold -> 60s bed exit ends wake & alarm cleanly.
+        let t1 = t0 + Duration::from_secs(20 * 60);
+        rt.thermal_wake_active = true;
+        rt.thermal_wake_phase = Some("hold".into());
+        assert_eq!(bio.reconcile_presence_at(&mut rt, true, t1).1, WakeExitAction::None);
+        assert_eq!(
+            bio.reconcile_presence_at(&mut rt, false, t1 + Duration::from_secs(1)).1,
+            WakeExitAction::None
+        );
+        assert_eq!(
+            bio.reconcile_presence_at(&mut rt, false, t1 + Duration::from_secs(61)).1,
+            WakeExitAction::EndHold
+        );
+    }
 }

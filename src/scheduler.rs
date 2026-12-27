@@ -424,7 +424,7 @@ impl SchedulerRunner {
                     alarm_dt.day(),
                     effective_alarm_time
                 );
-                if !self.state.is_wake_dismissed(side, &alarm_key).await {
+                if !self.state.is_wake_suppressed(side, &alarm_key, present).await {
                     let wake_tick_key = format!("twake:{}:{minute_stamp}", side.as_str());
                     if self.fired_minute_keys.insert(wake_tick_key) {
                         let start_f = self
