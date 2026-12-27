@@ -25,10 +25,16 @@ const MAX_STORED_SESSIONS: usize = 90;
 pub struct SessionTracePoint {
     pub t: String,
     pub target_f: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub water_f: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hr_bpm: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub br_rpm: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +106,12 @@ struct ActiveSession {
     br_count: u32,
     motion_sum: f64,
     motion_count: u32,
+    trace_hr_sum: f64,
+    trace_hr_count: u32,
+    trace_br_sum: f64,
+    trace_br_count: u32,
+    trace_motion_sum: f64,
+    trace_motion_count: u32,
     last_trace_at: Option<DateTime<Utc>>,
     trace: Vec<SessionTracePoint>,
 }
@@ -131,6 +143,12 @@ impl SessionAccumulator {
                     br_count: 0,
                     motion_sum: 0.0,
                     motion_count: 0,
+                    trace_hr_sum: 0.0,
+                    trace_hr_count: 0,
+                    trace_br_sum: 0.0,
+                    trace_br_count: 0,
+                    trace_motion_sum: 0.0,
+                    trace_motion_count: 0,
                     last_trace_at: None,
                     trace: Vec::new(),
                 }
@@ -152,6 +170,8 @@ impl SessionAccumulator {
                     sess.hr_count += 1;
                     sess.hr_min = sess.hr_min.min(hr);
                     sess.hr_max = sess.hr_max.max(hr);
+                    sess.trace_hr_sum += f64::from(hr);
+                    sess.trace_hr_count += 1;
                 }
             }
             if let Some(hrv) = s.hrv_rmssd_ms {
@@ -164,11 +184,15 @@ impl SessionAccumulator {
                 if (6.0..=32.0).contains(&br) {
                     sess.br_sum += f64::from(br);
                     sess.br_count += 1;
+                    sess.trace_br_sum += f64::from(br);
+                    sess.trace_br_count += 1;
                 }
             }
             if let Some(mot) = s.motion_index {
                 sess.motion_sum += f64::from(mot);
                 sess.motion_count += 1;
+                sess.trace_motion_sum += f64::from(mot);
+                sess.trace_motion_count += 1;
             }
 
             let trace_due = sess
@@ -177,12 +201,28 @@ impl SessionAccumulator {
                 .unwrap_or(true);
             if trace_due && sess.trace.len() < MAX_TRACE_POINTS {
                 let local = s.now_utc.with_timezone(&s.local_tz);
+                let round1 = |v: f64| ((v * 10.0).round() / 10.0) as f32;
+                let hr_bpm = (sess.trace_hr_count > 0)
+                    .then(|| round1(sess.trace_hr_sum / f64::from(sess.trace_hr_count)));
+                let br_rpm = (sess.trace_br_count > 0)
+                    .then(|| round1(sess.trace_br_sum / f64::from(sess.trace_br_count)));
+                let motion = (sess.trace_motion_count > 0)
+                    .then(|| round1(sess.trace_motion_sum / f64::from(sess.trace_motion_count)));
                 sess.trace.push(SessionTracePoint {
                     t: local.format("%H:%M").to_string(),
                     target_f: (s.target_temp_f * 10.0).round() / 10.0,
                     water_f: s.water_temp_f.map(|w| (w * 10.0).round() / 10.0),
                     phase: s.adaptive_phase.map(|p| p.to_string()),
+                    hr_bpm,
+                    br_rpm,
+                    motion,
                 });
+                sess.trace_hr_sum = 0.0;
+                sess.trace_hr_count = 0;
+                sess.trace_br_sum = 0.0;
+                sess.trace_br_count = 0;
+                sess.trace_motion_sum = 0.0;
+                sess.trace_motion_count = 0;
                 sess.last_trace_at = Some(s.now_utc);
             }
             return None;
@@ -400,6 +440,20 @@ mod tests {
         assert_eq!(summary.hr_max_bpm, Some(76.0));
         assert!(summary.breathing_avg_rpm.unwrap() > 14.5 && summary.breathing_avg_rpm.unwrap() < 15.5);
         assert!(summary.trace.len() >= 3);
+        assert!(summary.trace.iter().all(|pt| pt.hr_bpm.is_some() && pt.br_rpm.is_some() && pt.motion.is_some()));
+        // Later trace bucket should reflect the 66 bpm / 14.5 rpm / 4.0 motion segment
+        let last_pt = summary.trace.last().unwrap();
+        assert_eq!(last_pt.hr_bpm, Some(66.0));
+        assert_eq!(last_pt.br_rpm, Some(14.5));
+        assert_eq!(last_pt.motion, Some(4.0));
+
+        // Legacy trace points without hr_bpm / br_rpm / motion still deserialize cleanly
+        let legacy: SessionTracePoint =
+            serde_json::from_str(r#"{"t":"03:15","target_f":66.0,"water_f":68.4,"phase":"deep"}"#)
+                .expect("legacy trace point deserializes");
+        assert_eq!(legacy.hr_bpm, None);
+        assert_eq!(legacy.br_rpm, None);
+        assert_eq!(legacy.motion, None);
 
         // Round-trip atomic JSON write & listing in temp directory
         let tmp_dir = std::env::temp_dir().join(format!("nocturne-sessions-test-{}", std::process::id()));

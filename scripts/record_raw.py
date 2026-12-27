@@ -28,12 +28,31 @@ def handle_sig(signum, _frame):
     STOP = True
 
 
+FLUSH_INTERVAL_SECS = 60.0
+FLUSH_RAW_BYTES = 262144
+
+
 class DailyGzipWriter:
-    def __init__(self, out_dir: str):
+    """Appends self-contained RFC 1952 gzip members to daily `.jsonl.gz` files.
+
+    Flushing complete gzip frames every ~60s (or 256 KiB raw) ensures files can be read
+    mid-night with `gzip -dc` / Python `gzip.open()` without `unexpected end of file`
+    errors and bounds data loss on sudden power loss to at most one buffered frame.
+    """
+
+    def __init__(
+        self,
+        out_dir: str,
+        flush_interval: float = FLUSH_INTERVAL_SECS,
+        flush_bytes: int = FLUSH_RAW_BYTES,
+    ):
         self.out_dir = out_dir
+        self.flush_interval = flush_interval
+        self.flush_bytes = flush_bytes
         os.makedirs(out_dir, exist_ok=True)
         self.cur_date = None
         self.fh = None
+        self.buf = bytearray()
         self.last_flush = time.monotonic()
 
     def write_line(self, line: str):
@@ -41,20 +60,29 @@ class DailyGzipWriter:
         if today != self.cur_date or self.fh is None:
             self.close()
             path = os.path.join(self.out_dir, f"nocturne-{today}.jsonl.gz")
-            self.fh = gzip.open(path, "at", encoding="utf-8", compresslevel=6)
+            self.fh = open(path, "ab")
             self.cur_date = today
+            self.last_flush = time.monotonic()
             print(f"[recorder] archiving to {path}", flush=True)
-        self.fh.write(line)
-        self.fh.write("\n")
+        self.buf.extend(line.encode("utf-8"))
+        self.buf.append(0x0A)
         now = time.monotonic()
-        if now - self.last_flush >= 5.0:
-            self.fh.flush()
-            self.last_flush = now
+        if len(self.buf) >= self.flush_bytes or (now - self.last_flush) >= self.flush_interval:
+            self.flush_member()
+
+    def flush_member(self):
+        if self.fh is None or not self.buf:
+            return
+        member = gzip.compress(bytes(self.buf), compresslevel=6)
+        self.fh.write(member)
+        self.fh.flush()
+        self.buf.clear()
+        self.last_flush = time.monotonic()
 
     def close(self):
         if self.fh is not None:
             try:
-                self.fh.flush()
+                self.flush_member()
                 self.fh.close()
             except Exception:
                 pass

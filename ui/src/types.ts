@@ -251,9 +251,13 @@ export interface StateSnapshot {
 }
 
 export interface SessionTracePoint {
-  t_min: number;
+  t: string;
   target_f: number;
   water_f?: number | null;
+  phase?: string | null;
+  hr_bpm?: number | null;
+  br_rpm?: number | null;
+  motion?: number | null;
 }
 
 export interface SleepSessionSummary {
@@ -262,10 +266,12 @@ export interface SleepSessionSummary {
   name: string;
   started_at?: string;
   ended_at?: string;
+  duration_minutes?: number;
   in_bed_minutes: number;
   schedule_mode: string;
   hr_avg_bpm?: number | null;
   hr_min_bpm?: number | null;
+  hr_max_bpm?: number | null;
   hrv_avg_ms?: number | null;
   breathing_avg_rpm?: number | null;
   motion_avg?: number | null;

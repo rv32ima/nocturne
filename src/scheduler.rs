@@ -31,6 +31,7 @@ struct SchedulerRunner {
     fired_minute_keys: HashSet<String>,
     fired_precool_keys: HashSet<String>,
     last_minute_stamp: String,
+    deferred_prime_until: Option<DateTime<Utc>>,
     adaptive_states: [AdaptiveSideState; 2],
     last_adaptive_cmd: [Option<(bool, Option<f32>)>; 2],
     session_acc: [SessionAccumulator; 2],
@@ -48,6 +49,7 @@ impl SchedulerRunner {
             fired_minute_keys: HashSet::new(),
             fired_precool_keys: HashSet::new(),
             last_minute_stamp: String::new(),
+            deferred_prime_until: None,
             adaptive_states: [
                 AdaptiveSideState::from_checkpoint(l_cp, boot_now),
                 AdaptiveSideState::from_checkpoint(r_cp, boot_now),
@@ -88,13 +90,57 @@ impl SchedulerRunner {
             return;
         }
 
-        // 1. Daily priming
-        if snap.config.prime.enabled && snap.config.prime.time == hhmm {
-            let key = format!("prime:{minute_stamp}");
-            if self.fired_minute_keys.insert(key) {
-                tracing::info!(time = %hhmm, "Triggering scheduled daily prime");
+        // 1. Daily priming (empty-bed + idle guard with 3h deferral window)
+        let prime_bed_busy = snap.left.present
+            || snap.right.present
+            || snap.left.is_on
+            || snap.right.is_on
+            || snap.hardware.priming;
+        let schedule_hit_unfired = snap.config.prime.enabled
+            && snap.config.prime.time == hhmm
+            && self.fired_minute_keys.insert(format!("prime:{minute_stamp}"));
+        let was_deferred = self.deferred_prime_until.is_some();
+        match evaluate_daily_prime(
+            snap.config.prime.enabled,
+            &snap.config.prime.time,
+            &hhmm,
+            schedule_hit_unfired,
+            prime_bed_busy,
+            now_utc,
+            &mut self.deferred_prime_until,
+        ) {
+            DailyPrimeAction::Trigger => {
+                if was_deferred && !schedule_hit_unfired {
+                    tracing::info!(
+                        time = %hhmm,
+                        scheduled = %snap.config.prime.time,
+                        "Triggering deferred daily prime (bed now empty & idle)"
+                    );
+                } else {
+                    tracing::info!(time = %hhmm, "Triggering scheduled daily prime");
+                }
                 self.state.trigger_prime().await;
             }
+            DailyPrimeAction::Deferred => {
+                tracing::info!(
+                    time = %hhmm,
+                    left_present = snap.left.present,
+                    right_present = snap.right.present,
+                    left_on = snap.left.is_on,
+                    right_on = snap.right.is_on,
+                    priming = snap.hardware.priming,
+                    defer_hours = PRIME_DEFER_WINDOW_HOURS,
+                    "Deferring scheduled daily prime (bed occupied or thermally active)"
+                );
+            }
+            DailyPrimeAction::Expired => {
+                tracing::info!(
+                    time = %hhmm,
+                    scheduled = %snap.config.prime.time,
+                    "Skipping deferred daily prime after 3h busy window"
+                );
+            }
+            DailyPrimeAction::None => {}
         }
 
         // 2. Per-side schedules & alarms (with dual-zone heatsink stagger + warm-room lead)
@@ -534,6 +580,56 @@ impl SchedulerRunner {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DailyPrimeAction {
+    None,
+    Trigger,
+    Deferred,
+    Expired,
+}
+
+const PRIME_DEFER_WINDOW_HOURS: i64 = 3;
+
+/// Guard scheduled daily prime so it never fires while someone is in bed, either side is
+/// thermally active, or a prime is already running. Defers up to 3 hours until the bed is
+/// empty and idle, then triggers once or expires cleanly.
+pub fn evaluate_daily_prime(
+    prime_enabled: bool,
+    scheduled_hhmm: &str,
+    now_hhmm: &str,
+    schedule_hit_unfired: bool,
+    bed_busy: bool,
+    now_utc: DateTime<Utc>,
+    deferred_until: &mut Option<DateTime<Utc>>,
+) -> DailyPrimeAction {
+    if !prime_enabled {
+        *deferred_until = None;
+        return DailyPrimeAction::None;
+    }
+
+    if scheduled_hhmm == now_hhmm && schedule_hit_unfired {
+        if !bed_busy {
+            *deferred_until = None;
+            return DailyPrimeAction::Trigger;
+        }
+        *deferred_until = Some(now_utc + chrono::Duration::hours(PRIME_DEFER_WINDOW_HOURS));
+        return DailyPrimeAction::Deferred;
+    }
+
+    if let Some(until) = *deferred_until {
+        if now_utc > until {
+            *deferred_until = None;
+            return DailyPrimeAction::Expired;
+        }
+        if !bed_busy {
+            *deferred_until = None;
+            return DailyPrimeAction::Trigger;
+        }
+    }
+
+    DailyPrimeAction::None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ThermalWakeAction {
     Ramp { temp_f: f32 },
@@ -960,5 +1056,119 @@ mod tests {
         assert_eq!(evaluate_precool_window("00:10", "23:39", 30), None);
         assert_eq!(evaluate_precool_window("00:10", "00:10", 30), Some(0));
         assert_eq!(evaluate_precool_window("00:10", "00:11", 30), None);
+    }
+
+    #[test]
+    fn daily_prime_defers_while_bed_busy_and_fires_when_empty() {
+        let t0 = Utc::now();
+        let mut deferred = None;
+
+        // 1. Empty & idle at 14:00 -> triggers immediately
+        assert_eq!(
+            evaluate_daily_prime(true, "14:00", "14:00", true, false, t0, &mut deferred),
+            DailyPrimeAction::Trigger
+        );
+        assert!(deferred.is_none());
+
+        // 2. Occupied (afternoon nap) at 14:00 -> defers for 3 hours
+        assert_eq!(
+            evaluate_daily_prime(true, "14:00", "14:00", true, true, t0, &mut deferred),
+            DailyPrimeAction::Deferred
+        );
+        assert!(deferred.is_some());
+
+        // Still napping 45m later -> silent wait (None)
+        assert_eq!(
+            evaluate_daily_prime(
+                true,
+                "14:00",
+                "14:45",
+                false,
+                true,
+                t0 + chrono::Duration::minutes(45),
+                &mut deferred,
+            ),
+            DailyPrimeAction::None
+        );
+        assert!(deferred.is_some());
+
+        // Nap ends at 15:10 -> triggers once and clears deferral
+        assert_eq!(
+            evaluate_daily_prime(
+                true,
+                "14:00",
+                "15:10",
+                false,
+                false,
+                t0 + chrono::Duration::minutes(70),
+                &mut deferred,
+            ),
+            DailyPrimeAction::Trigger
+        );
+        assert!(deferred.is_none());
+
+        // Next tick stays idle (does not double-fire)
+        assert_eq!(
+            evaluate_daily_prime(
+                true,
+                "14:00",
+                "15:11",
+                false,
+                false,
+                t0 + chrono::Duration::minutes(71),
+                &mut deferred,
+            ),
+            DailyPrimeAction::None
+        );
+
+        // 3. Busy for >3 hours -> expires cleanly and never fires late into evening
+        assert_eq!(
+            evaluate_daily_prime(true, "14:00", "14:00", true, true, t0, &mut deferred),
+            DailyPrimeAction::Deferred
+        );
+        assert_eq!(
+            evaluate_daily_prime(
+                true,
+                "14:00",
+                "17:01",
+                false,
+                true,
+                t0 + chrono::Duration::minutes(181),
+                &mut deferred,
+            ),
+            DailyPrimeAction::Expired
+        );
+        assert!(deferred.is_none());
+        assert_eq!(
+            evaluate_daily_prime(
+                true,
+                "14:00",
+                "17:05",
+                false,
+                false,
+                t0 + chrono::Duration::minutes(185),
+                &mut deferred,
+            ),
+            DailyPrimeAction::None
+        );
+
+        // 4. Disabling prime clears any pending deferral
+        assert_eq!(
+            evaluate_daily_prime(true, "14:00", "14:00", true, true, t0, &mut deferred),
+            DailyPrimeAction::Deferred
+        );
+        assert_eq!(
+            evaluate_daily_prime(
+                false,
+                "14:00",
+                "14:30",
+                false,
+                false,
+                t0 + chrono::Duration::minutes(30),
+                &mut deferred,
+            ),
+            DailyPrimeAction::None
+        );
+        assert!(deferred.is_none());
     }
 }
