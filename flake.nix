@@ -24,16 +24,36 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
+      cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
       forAllSystems =
         f:
         nixpkgs.lib.genAttrs systems (
           system:
-          f {
-            inherit system;
+          let
             pkgs = import nixpkgs {
               inherit system;
               overlays = [ (import rust-overlay) ];
             };
+            uiPkg = pkgs.buildNpmPackage {
+              pname = "nocturne-ui";
+              version = cargoToml.package.version;
+              src = pkgs.lib.cleanSourceWith {
+                src = ./ui;
+                filter =
+                  path: _type:
+                  builtins.match ".*/(node_modules|dist)(/.*)?$" path == null;
+              };
+              nodejs = pkgs.nodejs_22;
+              npmDepsHash = "sha256-Omf04exN5MktfcgvFRTPNZpfdZoZeCGAWl6yiE5ipYw=";
+              installPhase = ''
+                runHook preInstall
+                cp -r dist "$out"
+                runHook postInstall
+              '';
+            };
+          in
+          f {
+            inherit system pkgs uiPkg;
           }
         );
     in
@@ -63,6 +83,7 @@
             packages = [
               rustDev
               pkgs.pkg-config
+              pkgs.nodejs_22
             ];
             RUST_LOG = "nocturne=debug";
           };
@@ -75,18 +96,13 @@
       );
 
       checks = forAllSystems (
-        { pkgs, ... }:
+        { pkgs, uiPkg, ... }:
         let
-          cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
           rustClippy = pkgs.rust-bin.stable.latest.default.override {
             extensions = [ "clippy" ];
           };
           craneLib = (crane.mkLib pkgs).overrideToolchain rustClippy;
-          uiFilter = path: _type: builtins.match ".*/ui(/.*)?$" path != null;
-          src = pkgs.lib.cleanSourceWith {
-            src = ./.;
-            filter = path: type: (uiFilter path type) || (craneLib.filterCargoSources path type);
-          };
+          src = craneLib.cleanCargoSource ./.;
           common = {
             inherit src;
             strictDeps = true;
@@ -100,16 +116,17 @@
             common
             // {
               inherit cargoArtifacts;
+              NOCTURNE_UI_DIR = uiPkg;
               cargoClippyExtraArgs = "--all-targets -- --deny warnings";
             }
           );
+          ui = uiPkg;
         }
       );
 
       packages = forAllSystems (
-        { pkgs, ... }:
+        { pkgs, uiPkg, ... }:
         let
-          cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
           rustBin = pkgs.rust-bin.stable.latest.minimal.override {
             targets = [ "aarch64-unknown-linux-musl" ];
           };
@@ -122,13 +139,10 @@
             ]
           );
 
-          # Keep Cargo/Rust files plus embedded `ui/` assets (`include_str!`) while
-          # allowing `buildDepsOnly` to stay completely cached across src/ui edits.
-          uiFilter = path: _type: builtins.match ".*/ui(/.*)?$" path != null;
-          src = pkgs.lib.cleanSourceWith {
-            src = ./.;
-            filter = path: type: (uiFilter path type) || (craneLib.filterCargoSources path type);
-          };
+          # Pure Cargo sources only; UI bundle is built independently by `uiPkg`
+          # and injected via `NOCTURNE_UI_DIR`, so UI edits never invalidate
+          # `buildDepsOnly` and Rust edits never rebuild the Vite bundle.
+          src = craneLib.cleanCargoSource ./.;
 
           nativeCommon = {
             inherit src;
@@ -151,14 +165,17 @@
             nativeCommon
             // {
               cargoArtifacts = nativeArtifacts;
+              NOCTURNE_UI_DIR = uiPkg;
             }
           );
           pod4 = craneLib.buildPackage (
             pod4Common
             // {
               cargoArtifacts = pod4Artifacts;
+              NOCTURNE_UI_DIR = uiPkg;
             }
           );
+          ui = uiPkg;
           brain = pkgs.writeShellApplication {
             name = "nocturne-brain";
             runtimeInputs = [ mlPython ];

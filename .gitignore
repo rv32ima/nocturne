@@ -8,3 +8,5 @@ state.local.json
 __pycache__/
 *.pyc
 *.pt
+ui/node_modules/
+ui/dist/

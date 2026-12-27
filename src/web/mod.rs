@@ -16,10 +16,10 @@ use crate::config::{
 use crate::hardware::HardwareCmd;
 use crate::state::AppState;
 
-const INDEX_HTML: &str = include_str!("../../ui/index.html");
-const STYLES_CSS: &str = include_str!("../../ui/styles.css");
-const APP_JS: &str = include_str!("../../ui/app.js");
-const MANIFEST_JSON: &str = include_str!("../../ui/manifest.json");
+const INDEX_HTML: &str = include_str!(concat!(env!("NOCTURNE_UI_DIR"), "/index.html"));
+const STYLES_CSS: &str = include_str!(concat!(env!("NOCTURNE_UI_DIR"), "/styles.css"));
+const APP_JS: &str = include_str!(concat!(env!("NOCTURNE_UI_DIR"), "/app.js"));
+const MANIFEST_JSON: &str = include_str!(concat!(env!("NOCTURNE_UI_DIR"), "/manifest.json"));
 
 pub fn router(state: AppState) -> Router {
     Router::new()
