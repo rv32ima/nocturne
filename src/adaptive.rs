@@ -459,11 +459,16 @@ impl AdaptiveSideState {
             }
 
             // Morning auto-off: after minimum sleep duration + sustained empty bed, shut off cleanly.
+            // Only engage the 2h post-session lockout once outside the overnight entry window
+            // (>=06:00), so a 2-4am on-call page that keeps the sleeper out of bed for 30-60m
+            // turns the bed off while away and still auto-resumes when they crawl back into bed.
             if elapsed_min >= i64::from(cfg.min_sleep_minutes)
                 && empty_min >= i64::from(cfg.empty_off_minutes)
             {
                 self.reset();
-                self.last_session_ended_at = Some(now);
+                if !in_entry_window {
+                    self.last_session_ended_at = Some(now);
+                }
                 return AdaptiveDecision {
                     phase: None,
                     target_temp_f: None,
@@ -1431,5 +1436,40 @@ mod tests {
             (73.5..=75.0).contains(&final_t),
             "expected smooth late-morning climb near 75F, got {final_t}F"
         );
+    }
+
+    #[test]
+    fn oncall_page_at_3am_turns_off_while_away_and_resumes_on_return() {
+        let cfg = test_cfg(); // prep_time=22:00, min_sleep=180m, empty_off=20m
+        let mut st = AdaptiveSideState::default();
+        let t0 = Utc::now();
+
+        // Enter bed at 23:00 during active prep and sleep 3.5h until 02:30 AM
+        let _ = st.step(base_inputs(&cfg, t0 - Duration::minutes(60), "22:00"));
+        let mut i_in = base_inputs(&cfg, t0, "23:00");
+        i_in.present = true;
+        i_in.external_stage = Some(SleepStage::Deep);
+        assert!(st.step(i_in).power_on);
+
+        // 02:30 AM on-call page -> leave bed for 45 minutes
+        let t_page = t0 + Duration::minutes(210);
+        assert!(!st.step(base_inputs(&cfg, t_page, "02:30")).power_off);
+        // After 20m empty (02:50 AM), bed turns OFF to save power while away
+        let d_off = st.step(base_inputs(&cfg, t_page + Duration::minutes(20), "02:50"));
+        assert!(d_off.power_off);
+        assert!(!st.is_active());
+
+        // 03:15 AM incident mitigated -> crawl back into bed; after 3m dwell (03:18 AM)
+        // Adaptive MUST auto-resume instead of staying locked out for 2 hours!
+        let t_back = t_page + Duration::minutes(45);
+        let mut i_b0 = base_inputs(&cfg, t_back, "03:15");
+        i_b0.present = true;
+        assert!(!st.step(i_b0).power_on);
+        let mut i_b1 = base_inputs(&cfg, t_back + Duration::minutes(3), "03:18");
+        i_b1.present = true;
+        let d_resume = st.step(i_b1);
+        assert!(d_resume.power_on);
+        assert_eq!(d_resume.phase, Some("awake"));
+        assert_eq!(d_resume.target_temp_f, Some(70.0));
     }
 }
