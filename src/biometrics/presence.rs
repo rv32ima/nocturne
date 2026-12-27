@@ -16,7 +16,10 @@ const EXIT_HOLD: Duration = Duration::from_secs(6);
 
 /// Fallback capacitance-only threshold (used when 24-bit `0x35` piezo isn't available, e.g. mock mode).
 const DEFAULT_DELTA_THRESHOLD: f32 = 260.0;
-const CROSSTALK_RATIO: f32 = 0.18;
+/// Empirical empty-side capacitive bleed is ~6% median (~12% upper); cap subtraction so a
+/// high-capacitance partner (+3500 counts) cannot erase a quieter sleeper on the opposite side.
+const CROSSTALK_RATIO: f32 = 0.12;
+const MAX_CAP_CROSSTALK_SUB: f32 = 300.0;
 
 /// Fused Pod 4 thresholds (verified against live `eight-pod` empty vs occupied captures):
 /// - Empty side piezo 1s ptp: ~55k–125k; occupied side: ~270k–2.3M.
@@ -257,8 +260,10 @@ impl PresenceDetector {
             let r_sum: f32 = r_deltas.iter().sum();
             let l_second = second_largest(l_deltas);
             let r_second = second_largest(r_deltas);
-            let l_eff = (l_sum - CROSSTALK_RATIO * r_sum).max(0.0);
-            let r_eff = (r_sum - CROSSTALK_RATIO * l_sum).max(0.0);
+            let l_eff =
+                (l_sum - (CROSSTALK_RATIO * r_sum).min(MAX_CAP_CROSSTALK_SUB)).max(0.0);
+            let r_eff =
+                (r_sum - (CROSSTALK_RATIO * l_sum).min(MAX_CAP_CROSSTALK_SUB)).max(0.0);
 
             let (l, r) = if use_piezo {
                 let eval_side = |currently_present: bool,
@@ -577,5 +582,47 @@ mod tests {
         assert!(completed.is_some());
         assert!(!st.calibrating);
         assert!(!st.left && !st.right);
+    }
+
+    #[test]
+    fn holds_sleeper_under_high_partner_capacitance_while_detecting_real_exit() {
+        // Exact Night #2 capture (2026-12-27 09:15 PST): Haven at Lsum=+3690 / 5.5M piezo while
+        // Ellie is asleep on Right with two active zones (+330, +354) and 444k piezo.
+        let bl = PresenceBaseline {
+            zones: [1157.3, 1235.1, 1128.1, 1112.6, 1286.7, 1055.6],
+            delta_threshold: 260.0,
+        };
+        let mut det = PresenceDetector::new(Some(bl));
+        let mut t = Duration::from_secs(0);
+
+        // Both start clearly in bed
+        let both = [2100, 2900, 1500, 2600, 1700, 1150];
+        feed_piezo_ptp(&mut det, 2_500_000.0, 1_500_000.0);
+        let _ = det.update_at(both, t);
+        t += ENTRY_HOLD + Duration::from_secs(1);
+        let (st, _) = det.update_at(both, t);
+        assert!(st.left && st.right);
+
+        // Partner surges to Lsum=+3700 / 5.56M piezo while Right settles to two-zone Rsum=+766 / 444k
+        let high_partner = [2203, 3456, 1605, 1443, 1641, 1137];
+        feed_piezo_ptp(&mut det, 5_563_142.0, 444_273.0);
+        t += Duration::from_secs(1);
+        let _ = det.update_at(high_partner, t);
+        t += EXIT_HOLD + Duration::from_secs(5);
+        let (st, _) = det.update_at(high_partner, t);
+        assert!(
+            st.left && st.right,
+            "high partner capacitance must not erase a two-zone sleeper on the opposite side"
+        );
+
+        // Real bathroom exit on Right (02:58 AM capture: Rsum~100, R2=0, partner rattle 586k)
+        let real_exit = [2200, 2500, 1400, 1160, 1340, 1055];
+        feed_piezo_ptp(&mut det, 2_349_000.0, 586_000.0);
+        t += Duration::from_secs(1);
+        let _ = det.update_at(real_exit, t);
+        t += EXIT_HOLD + Duration::from_secs(1);
+        let (st, _) = det.update_at(real_exit, t);
+        assert!(st.left, "partner still in bed");
+        assert!(!st.right, "real bathroom exit must still clear right presence cleanly");
     }
 }

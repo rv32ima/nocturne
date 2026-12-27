@@ -61,6 +61,50 @@ if [[ -f "$DATA_DIR/live_0x34_stairs.jsonl" && -f "$DATA_DIR/watch_hr_stairs.jso
   ran=$((ran + 1))
 fi
 
+# Case 3: Night #2 full 0x34 500 Hz archive (verifies full-night 500 Hz BCG HR accuracy,
+# empty-bed + single-sleeper crosstalk rejection, and dual-occupancy high-partner hold).
+if [[ -f "$DATA_DIR/nocturne-2026-12-27.jsonl.gz" && -f "$DATA_DIR/watch_labels_night2.json" && -f "$DATA_DIR/watch_hr_night2.json" ]]; then
+  NIGHT2_BL="1157.33,1235.10,1128.10,1112.57,1286.71,1055.57"
+
+  echo ""
+  echo "=== Suite 3a: Night #2 empty-bed presence guardrail (16:00-19:50 PST) ==="
+  (gzip -dc "$DATA_DIR/nocturne-2026-12-27.jsonl.gz" 2>/dev/null || true) | "$REPLAY_BIN" - \
+    --side right \
+    --baseline "$NIGHT2_BL" \
+    --watch-labels "$DATA_DIR/watch_labels_night2.json" \
+    --start-ms 1798329600000 \
+    --end-ms 1798343400000 \
+    --max-empty-false-presence 0.5
+  ran=$((ran + 1))
+
+  echo ""
+  echo "=== Suite 3b: Night #2 solo-Right empty-Left crosstalk guardrail (22:30-23:50 PST) ==="
+  (gzip -dc "$DATA_DIR/nocturne-2026-12-27.jsonl.gz" 2>/dev/null || true) | "$REPLAY_BIN" - \
+    --side left \
+    --baseline "$NIGHT2_BL" \
+    --watch-labels "$DATA_DIR/watch_labels_night2.json" \
+    --start-ms 1798353000000 \
+    --end-ms 1798357800000 \
+    --max-empty-false-presence 0.5
+  ran=$((ran + 1))
+
+  echo ""
+  echo "=== Suite 3c: Night #2 full 0x34 500 Hz dual-occupancy replay (HR, breathing, presence) ==="
+  (gzip -dc "$DATA_DIR/nocturne-2026-12-27.jsonl.gz" 2>/dev/null || true) | "$REPLAY_BIN" - \
+    --side right \
+    --baseline "$NIGHT2_BL" \
+    --watch-hr "$DATA_DIR/watch_hr_night2.json" \
+    --watch-labels "$DATA_DIR/watch_labels_night2.json" \
+    --min-occupied-presence 94.0 \
+    --max-hr-mae 3.0 \
+    --min-hr-locks 5000 \
+    --min-br-coverage 85.0 \
+    --min-deep-vs-awake-br-r 0.20 \
+    --min-awake-vs-deep-motion 1.50 \
+    --require-sleep-stages
+  ran=$((ran + 1))
+fi
+
 # Additional nightly archives named night-YYYY-MM-DD.jsonl.gz (with matching watch_*.json)
 for gz in "$DATA_DIR"/night-*.jsonl.gz; do
   [[ -e "$gz" ]] || continue
