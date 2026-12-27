@@ -269,7 +269,7 @@ def health_get(access_token: str, path: str, params: Optional[Dict[str, str]] = 
 FILTER_FIELD = {
     "sleep": "sleep.interval.end_time",
     "heart-rate": "heart_rate.sample_time.physical_time",
-    "exercise": "exercise.interval.start_time",
+    "exercise": "exercise.interval.civil_start_time",
     "active-zone-minutes": "active_zone_minutes.interval.start_time",
     "steps": "steps.interval.start_time",
     "active-minutes": "active_minutes.interval.start_time",
@@ -288,7 +288,18 @@ def fetch_datapoints(
     suffix = "dataPoints:reconcile" if reconcile else "dataPoints"
     field = FILTER_FIELD.get(data_type)
     filt_parts: List[str] = []
-    if field:
+    if field and "civil_" in field:
+        # Session types like `exercise` filter on local civil date (no timezone suffix).
+        # Widen by -1d / +2d so UTC-vs-local offset never drops a workout; callers filter exact UTC.
+        st_dt = _parse_iso_dt(start_iso) or dt.datetime.now(dt.timezone.utc)
+        en_dt = _parse_iso_dt(end_iso) if end_iso else dt.datetime.now(dt.timezone.utc)
+        if en_dt is None:
+            en_dt = dt.datetime.now(dt.timezone.utc)
+        c_start = (st_dt.date() - dt.timedelta(days=1)).isoformat()
+        c_end = (en_dt.date() + dt.timedelta(days=2)).isoformat()
+        filt_parts.append(f'{field} >= "{c_start}"')
+        filt_parts.append(f'{field} < "{c_end}"')
+    elif field:
         filt_parts.append(f'{field} >= "{start_iso}"')
         if end_iso:
             filt_parts.append(f'{field} <= "{end_iso}"')
