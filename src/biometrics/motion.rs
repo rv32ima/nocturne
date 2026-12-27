@@ -211,7 +211,7 @@ impl MotionTracker {
         ((sum / take as f32) * 10.0).round() / 10.0
     }
 
-    /// Rolling 5-minute restlessness average (0–100) used by the Autopilot restlessness guard.
+    /// Rolling 5-minute restlessness average (0–100) used by the adaptive restlessness guard.
     pub fn restlessness_5m(&self) -> f32 {
         if self.buckets_5m.is_empty() {
             return 0.0;

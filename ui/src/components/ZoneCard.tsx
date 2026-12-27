@@ -87,7 +87,7 @@ export function ZoneCard({
         ? `Wake ${todaySched.alarm.time} · ${fmtTemp(todaySched.alarm.temp_f ?? 105, unit)}`
         : `Alarm ${todaySched.alarm.time}`;
 
-  const ext = rt.external_autopilot;
+  const ext = rt.external_nudge;
   const extRemMin = ext?.expires_at
     ? Math.ceil((Date.parse(ext.expires_at) - Date.now()) / 60000)
     : 0;
@@ -319,7 +319,7 @@ export function ZoneCard({
       <div class="mini-curve">
         <div class="mini-curve-head">
           {cfg.schedule_mode === "adaptive" ? (
-            <span class="autopilot-reason">
+            <span class="adaptive-reason">
               {rt.adaptive_reason || `Adaptive · prep ${cfg.adaptive?.prep_time || "22:00"}`}
             </span>
           ) : (
@@ -361,7 +361,7 @@ export function ZoneCard({
             <button
               class="brain-clear"
               onClick={() =>
-                onApi(`/api/side/${side}/autopilot`, "DELETE")
+                onApi(`/api/side/${side}/adaptive/nudge`, "DELETE")
                   .then(() => onToast(`Cleared brain nudge for ${cfg.name}`))
                   .catch(() => {})
               }

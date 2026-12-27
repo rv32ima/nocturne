@@ -110,7 +110,7 @@ export interface Config {
   right: SideConfig;
 }
 
-export interface ExternalAutopilot {
+export interface ExternalNudge {
   offset_f: number;
   stage?: string | null;
   confidence?: number | null;
@@ -139,7 +139,7 @@ export interface SideRuntime {
   adaptive_phase?: string | null;
   adaptive_reason?: string | null;
   bed_entry_at?: string | null;
-  external_autopilot?: ExternalAutopilot | null;
+  external_nudge?: ExternalNudge | null;
 }
 
 export interface CapWaterSnapshot {

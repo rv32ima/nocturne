@@ -7,7 +7,7 @@ Runs off-device (e.g. on peer2peer via NixOS) with zero third-party dependencies
     with pessimistic uncertainty shrinkage and seasonal forgetting (from cover taps, UI
     adjustments, and calm/restless sleep windows)
   - Learns separate weekday vs weekend bedtime distributions (EWMA) from bed_entry_at
-  - Pushes TTL-bounded nudges to POST /api/side/{side}/autopilot (Pod stays authoritative)
+  - Pushes TTL-bounded nudges to POST /api/side/{side}/adaptive/nudge (Pod stays authoritative)
   - Persists human-readable learned weights & bedtime stats to JSON
 
 SPDX-License-Identifier: GPL-3.0-only
@@ -1095,7 +1095,7 @@ def run_loop(
                                 ):
                                     reason = f"observing · night #{brains[s].thermal.n_nights + 1}"
                                 http_json(
-                                    f"{base_url.rstrip('/')}/api/side/{s}/autopilot",
+                                    f"{base_url.rstrip('/')}/api/side/{s}/adaptive/nudge",
                                     method="POST",
                                     body={
                                         "offset_f": offset_f,
@@ -1124,7 +1124,7 @@ def main():
     parser = argparse.ArgumentParser(description="Nocturne self-refining companion ML brain")
     parser.add_argument("--url", default="http://eight-pod:3000", help="Nocturne Pod HTTP base URL")
     parser.add_argument("--data-dir", default="./nocturne-brain", help="Persistent model state directory")
-    parser.add_argument("--push-interval", type=float, default=300.0, help="Seconds between autopilot nudge refreshes")
+    parser.add_argument("--push-interval", type=float, default=300.0, help="Seconds between adaptive nudge refreshes")
     parser.add_argument(
         "--google-health-token",
         type=Path,

@@ -535,7 +535,7 @@ body {
   margin-bottom: 6px;
 }
 
-.mini-curve-head .autopilot-reason {
+.mini-curve-head .adaptive-reason {
   color: var(--ink-soft);
   white-space: nowrap;
   overflow: hidden;

@@ -1,4 +1,4 @@
-//! Biometric cyclical Adaptive Schedules (Local Autopilot) with TTL-bounded ML nudge hook.
+//! Biometric cyclical Adaptive Schedules with TTL-bounded external ML nudge hook.
 //!
 //! Automatically detects sleep onset and cycles between `awake`, `light`, `deep` (slow-wave),
 //! and `rem` stages using fresh (non-held) BCG heart rate, breathing rate & autocorrelation
@@ -238,7 +238,7 @@ impl AdaptiveSideState {
         let now = inp.now_utc;
 
         // If Phase 1 Thermal Wake just finished or was dismissed (cover tap / UI / bed exit),
-        // end the overnight session cleanly so autopilot never resurrects power 5s later.
+        // end the overnight session cleanly so adaptive mode never resurrects power 5s later.
         if inp.wake_ended_gen != self.last_wake_ended_gen {
             self.last_wake_ended_gen = inp.wake_ended_gen;
             if self.is_active() {

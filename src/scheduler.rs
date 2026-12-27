@@ -9,7 +9,7 @@ use std::time::Duration;
 use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
 use tokio::time;
 
-use crate::autopilot::{AdaptiveInputs, AdaptiveSideState, SleepStage};
+use crate::adaptive::{AdaptiveInputs, AdaptiveSideState, SleepStage};
 use crate::config::{AlarmConfig, Config, DaySchedule, ScheduleMode, Side};
 use crate::sessions::{save_session_atomic, SessionAccumulator, SessionSample};
 use crate::state::{AppState, StateSnapshot};
@@ -285,11 +285,11 @@ impl SchedulerRunner {
                 }
                 ScheduleMode::Adaptive => {
                     let active_ext = side_rt
-                        .external_autopilot
+                        .external_nudge
                         .as_ref()
                         .filter(|e| e.expires_at > now_utc);
-                    if side_rt.external_autopilot.is_some() && active_ext.is_none() {
-                        self.state.clear_external_autopilot(side).await;
+                    if side_rt.external_nudge.is_some() && active_ext.is_none() {
+                        self.state.clear_external_nudge(side).await;
                     }
                     let manual_delta_f = self.state.take_manual_temp_delta(side).await;
                     let dec = self.adaptive_states[idx].step(AdaptiveInputs {

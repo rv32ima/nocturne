@@ -25,7 +25,7 @@ use chrono_tz::Tz;
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 
-use nocturne::autopilot::{AdaptiveInputs, AdaptiveSideState};
+use nocturne::adaptive::{AdaptiveInputs, AdaptiveSideState};
 use nocturne::biometrics::breathing::BreathingTracker;
 use nocturne::biometrics::heart_rate::BcgTracker;
 use nocturne::biometrics::motion::MotionTracker;
@@ -42,7 +42,7 @@ enum ReplaySide {
 #[command(
     name = "nocturne-replay",
     version,
-    about = "Replay recorded Pod 4 nights through Nocturne's production Rust biometrics & autopilot"
+    about = "Replay recorded Pod 4 nights through Nocturne's production Rust biometrics & adaptive scheduler"
 )]
 struct Cli {
     /// Input JSONL archive path, or '-' to read from stdin (e.g. `gzip -dc file.jsonl.gz | nocturne-replay -`)
@@ -64,7 +64,7 @@ struct Cli {
     #[arg(long)]
     baseline: Option<String>,
 
-    /// Local timezone for autopilot schedule evaluation
+    /// Local timezone for adaptive schedule evaluation
     #[arg(long, default_value = "America/Los_Angeles")]
     tz: String,
 
@@ -117,11 +117,11 @@ struct Cli {
     #[arg(long)]
     max_hr_locks: Option<usize>,
 
-    /// Minimum 4-class autopilot sleep stage accuracy % vs --watch-labels
+    /// Minimum 4-class adaptive sleep stage accuracy % vs --watch-labels
     #[arg(long)]
     min_stage_acc: Option<f64>,
 
-    /// Require autopilot to actually enter deep and/or rem sleep (not stuck in awake)
+    /// Require adaptive scheduler to actually enter deep and/or rem sleep (not stuck in awake)
     #[arg(long)]
     require_sleep_stages: bool,
 }
@@ -222,7 +222,7 @@ struct ReplayReport {
     heart_rate: HrReport,
     breathing: BrReport,
     motion: MotionReport,
-    autopilot: AutopilotReport,
+    adaptive: AdaptiveReport,
     per_watch_stage: BTreeMap<String, StageStats>,
     checks: Vec<CheckResult>,
     all_passed: bool,
@@ -278,7 +278,7 @@ struct MotionReport {
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
-struct AutopilotReport {
+struct AdaptiveReport {
     phase_minutes: BTreeMap<String, f64>,
     stage_acc_4class_pct: Option<f64>,
     sleep_vs_wake_acc_pct: Option<f64>,
@@ -605,7 +605,7 @@ fn run_replay(cli: &Cli) -> Result<ReplayReport, String> {
                     }
                 }
 
-                // 5-second autopilot + telemetry scorecard tick
+                // 5-second adaptive + telemetry scorecard tick
                 let should_tick = last_adaptive_ms.map(|prev| ts - prev >= 5_000).unwrap_or(true);
                 if should_tick {
                     last_adaptive_ms = Some(ts);
@@ -933,7 +933,7 @@ fn run_replay(cli: &Cli) -> Result<ReplayReport, String> {
         .into_iter()
         .map(|(k, ticks)| (k, (ticks as f64) * 5.0 / 60.0))
         .collect();
-    let autopilot_rep = AutopilotReport {
+    let adaptive_rep = AdaptiveReport {
         phase_minutes,
         stage_acc_4class_pct: (stage_evals > 0)
             .then_some(100.0 * (stage_4class_ok as f64) / (stage_evals as f64)),
@@ -1006,7 +1006,7 @@ fn run_replay(cli: &Cli) -> Result<ReplayReport, String> {
         });
     }
     if let Some(min_acc) = cli.min_stage_acc {
-        let got = autopilot_rep.stage_acc_4class_pct.unwrap_or(0.0);
+        let got = adaptive_rep.stage_acc_4class_pct.unwrap_or(0.0);
         checks.push(CheckResult {
             name: "stage_acc_4class".into(),
             passed: got >= min_acc,
@@ -1014,9 +1014,9 @@ fn run_replay(cli: &Cli) -> Result<ReplayReport, String> {
         });
     }
     if cli.require_sleep_stages {
-        let deep_m = autopilot_rep.phase_minutes.get("deep").copied().unwrap_or(0.0);
-        let light_m = autopilot_rep.phase_minutes.get("light").copied().unwrap_or(0.0);
-        let rem_m = autopilot_rep.phase_minutes.get("rem").copied().unwrap_or(0.0);
+        let deep_m = adaptive_rep.phase_minutes.get("deep").copied().unwrap_or(0.0);
+        let light_m = adaptive_rep.phase_minutes.get("light").copied().unwrap_or(0.0);
+        let rem_m = adaptive_rep.phase_minutes.get("rem").copied().unwrap_or(0.0);
         let asleep_m = deep_m + light_m + rem_m;
         checks.push(CheckResult {
             name: "require_sleep_stages".into(),
@@ -1039,7 +1039,7 @@ fn run_replay(cli: &Cli) -> Result<ReplayReport, String> {
         heart_rate: hr_rep,
         breathing: br_rep,
         motion: motion_rep,
-        autopilot: autopilot_rep,
+        adaptive: adaptive_rep,
         per_watch_stage,
         checks,
         all_passed,
@@ -1137,19 +1137,19 @@ fn print_human(rep: &ReplayReport) {
             .unwrap_or_else(|| "-".into()),
     );
     let phases: Vec<String> = rep
-        .autopilot
+        .adaptive
         .phase_minutes
         .iter()
         .map(|(k, m)| format!("{k}={m:.0}m"))
         .collect();
     println!(
-        "  Autopilot: {} | 4-class={} sleep/wake={}",
+        "  Adaptive : {} | 4-class={} sleep/wake={}",
         phases.join(" "),
-        rep.autopilot
+        rep.adaptive
             .stage_acc_4class_pct
             .map(|v| format!("{v:.1}%"))
             .unwrap_or_else(|| "-".into()),
-        rep.autopilot
+        rep.adaptive
             .sleep_vs_wake_acc_pct
             .map(|v| format!("{v:.1}%"))
             .unwrap_or_else(|| "-".into()),

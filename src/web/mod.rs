@@ -40,8 +40,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/side/{side}/schedule/copy", post(copy_schedule))
         .route("/api/side/{side}/adaptive", put(update_adaptive))
         .route(
+            "/api/side/{side}/adaptive/nudge",
+            post(set_external_nudge).delete(clear_external_nudge),
+        )
+        // Legacy route alias so existing companion brain builds keep working seamlessly.
+        .route(
             "/api/side/{side}/autopilot",
-            post(set_external_autopilot).delete(clear_external_autopilot),
+            post(set_external_nudge).delete(clear_external_nudge),
         )
         .route("/api/side/{side}/taps", put(update_taps))
         .route("/api/unit", post(set_unit))
@@ -353,12 +358,12 @@ async fn update_adaptive(
 }
 
 #[derive(Deserialize)]
-struct ExternalAutopilotReq {
+struct ExternalNudgeReq {
     #[serde(default)]
     offset_f: f32,
     #[serde(default)]
     stage: Option<String>,
-    #[serde(default = "default_autopilot_ttl")]
+    #[serde(default = "default_nudge_ttl")]
     ttl_secs: u32,
     #[serde(default)]
     confidence: Option<f32>,
@@ -366,18 +371,18 @@ struct ExternalAutopilotReq {
     reason: Option<String>,
 }
 
-fn default_autopilot_ttl() -> u32 {
+fn default_nudge_ttl() -> u32 {
     900
 }
 
-async fn set_external_autopilot(
+async fn set_external_nudge(
     State(state): State<AppState>,
     Path(side): Path<String>,
-    Json(req): Json<ExternalAutopilotReq>,
+    Json(req): Json<ExternalNudgeReq>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let side = parse_side(&side)?;
     state
-        .set_external_autopilot(
+        .set_external_nudge(
             side,
             req.offset_f,
             req.stage,
@@ -389,12 +394,12 @@ async fn set_external_autopilot(
     Ok(Json(state.snapshot().await))
 }
 
-async fn clear_external_autopilot(
+async fn clear_external_nudge(
     State(state): State<AppState>,
     Path(side): Path<String>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let side = parse_side(&side)?;
-    state.clear_external_autopilot(side).await;
+    state.clear_external_nudge(side).await;
     Ok(Json(state.snapshot().await))
 }
 

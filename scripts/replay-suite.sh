@@ -18,7 +18,7 @@ fi
 ran=0
 
 # Case 1: Night #1 full archive (legacy 50 Hz lps-only stream -> verifies presence,
-# breathing coherence separation, coupling-invariant motion, autopilot staging, and
+# breathing coherence separation, coupling-invariant motion, adaptive staging, and
 # noise-gated HR rejection).
 if [[ -f "$DATA_DIR/nocturne-2026-12-26.jsonl.gz" && -f "$DATA_DIR/watch_labels.json" && -f "$DATA_DIR/watch_hr.json" ]]; then
   echo "=== Suite 1a: Night #1 empty-bed presence guardrail (16:00-20:30 PST) ==="

@@ -426,7 +426,7 @@ export function ScheduleView({ state, onApi, onToast }: ScheduleViewProps) {
                         persistAdaptive(side, m, adaptiveDraft, true);
                         onToast(
                           m === "adaptive"
-                            ? "Adaptive Autopilot enabled"
+                            ? "Adaptive schedule enabled"
                             : "Fixed wall-clock schedule enabled",
                         );
                       }}

@@ -95,7 +95,7 @@ export function HardwareView({ state, onApi, onToast }: HardwareViewProps) {
 
   const sides: Side[] = ["left", "right"];
   const anyBrainActive = sides.some((s) => {
-    const e = state[s].external_autopilot;
+    const e = state[s].external_nudge;
     return e && Date.parse(e.expires_at) > Date.now();
   });
 
@@ -312,7 +312,7 @@ export function HardwareView({ state, onApi, onToast }: HardwareViewProps) {
           </div>
           <div class="metrics-grid">
             {sides.map((s) => {
-              const e = state[s].external_autopilot;
+              const e = state[s].external_nudge;
               const rem = e?.expires_at
                 ? Math.ceil((Date.parse(e.expires_at) - Date.now()) / 60000)
                 : 0;
@@ -321,7 +321,7 @@ export function HardwareView({ state, onApi, onToast }: HardwareViewProps) {
                   <div class="metric-box" key={s}>
                     <div class="metric-label">{state.config[s].name}</div>
                     <div style={{ fontSize: "13px", marginTop: "6px", color: "var(--ink-dim)" }}>
-                      Local autopilot · no active brain nudge
+                      Local adaptive · no active brain nudge
                     </div>
                   </div>
                 );
@@ -341,7 +341,7 @@ export function HardwareView({ state, onApi, onToast }: HardwareViewProps) {
                     <button
                       class="brain-clear"
                       onClick={() =>
-                        onApi(`/api/side/${s}/autopilot`, "DELETE")
+                        onApi(`/api/side/${s}/adaptive/nudge`, "DELETE")
                           .then(() => onToast(`Cleared brain nudge for ${state.config[s].name}`))
                           .catch(() => {})
                       }

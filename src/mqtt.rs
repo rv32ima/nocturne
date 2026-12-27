@@ -547,18 +547,18 @@ async fn publish_discovery(client: &AsyncClient, cfg: &MqttConfig, snap: &StateS
             )
             .await;
 
-        // Autopilot reason sensor
+        // Adaptive thermal reason sensor
         let reason_s = json!({
-            "name": format!("{side_name} Autopilot"),
-            "unique_id": format!("{id}_autopilot_{side_key}"),
+            "name": format!("{side_name} Adaptive"),
+            "unique_id": format!("{id}_adaptive_{side_key}"),
             "device": dev,
             "availability_topic": avail,
             "icon": "mdi:bed-clock",
-            "state_topic": format!("{tp}/{side_key}/autopilot_reason"),
+            "state_topic": format!("{tp}/{side_key}/adaptive_reason"),
         });
         let _ = client
             .publish(
-                format!("{dp}/sensor/{id}/autopilot_{side_key}/config"),
+                format!("{dp}/sensor/{id}/adaptive_{side_key}/config"),
                 QoS::AtLeastOnce,
                 true,
                 reason_s.to_string(),
@@ -814,7 +814,7 @@ async fn publish_states(
         publish_if_changed(
             client,
             cache,
-            format!("{tp}/{key}/autopilot_reason"),
+            format!("{tp}/{key}/adaptive_reason"),
             ap_reason,
             force,
         )

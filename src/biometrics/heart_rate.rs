@@ -29,7 +29,7 @@ const HOLD_SECS: f64 = 30.0;
 pub struct HeartMetrics {
     pub bpm: Option<f32>,
     pub rmssd_ms: Option<f32>,
-    /// Unsmoothed, non-held per-window BPM for downstream autopilot variance/stage analysis.
+    /// Unsmoothed, non-held per-window BPM for downstream adaptive variance/stage analysis.
     pub fresh_bpm: Option<f32>,
     /// Normalized autocorrelation quality (0..1) of the most recent evaluation window.
     #[allow(dead_code)]
@@ -201,7 +201,7 @@ impl BcgTracker {
 
     pub fn metrics(&self) -> HeartMetrics {
         // Hold the last coherent reading for up to 30s across brief rolls/shifts for calm UI/HA,
-        // while keeping `fresh_bpm`/`fresh_r`/`fresh_seq` strictly unheld for autopilot stats.
+        // while keeping `fresh_bpm`/`fresh_r`/`fresh_seq` strictly unheld for adaptive stats.
         let bpm = self.last_valid.and_then(|(v, idx)| {
             let age_s = (self.decim_idx.saturating_sub(idx) as f64) / self.eff_fs;
             (age_s <= HOLD_SECS).then_some(v)

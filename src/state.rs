@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, RwLock};
 
-use crate::autopilot::{AdaptiveCheckpoint, AdaptiveDecision};
+use crate::adaptive::{AdaptiveCheckpoint, AdaptiveDecision};
 use crate::benchmark::{
     BenchmarkAccumulator, BenchmarkReading, BenchmarkResult, BenchmarkStatus, COOL_TARGET_F,
     DEFAULT_COOL_SECS, DEFAULT_HEAT_SECS, HEAT_TARGET_F, MAX_SAFE_HEATSINK_C,
@@ -70,7 +70,7 @@ impl PersistedState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExternalAutopilot {
+pub struct ExternalNudge {
     pub offset_f: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
@@ -133,8 +133,8 @@ pub struct SideRuntime {
     pub adaptive_reason: Option<String>,
     #[serde(default)]
     pub bed_entry_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_autopilot: Option<ExternalAutopilot>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "external_autopilot")]
+    pub external_nudge: Option<ExternalNudge>,
     pub last_tap_count: Option<u8>,
     pub last_tap_at: Option<DateTime<Utc>>,
 }
@@ -171,7 +171,7 @@ impl Default for SideRuntime {
             adaptive_phase: None,
             adaptive_reason: None,
             bed_entry_at: None,
-            external_autopilot: None,
+            external_nudge: None,
             last_tap_count: None,
             last_tap_at: None,
         }
@@ -1262,7 +1262,7 @@ impl AppState {
         });
     }
 
-    pub async fn set_external_autopilot(
+    pub async fn set_external_nudge(
         &self,
         side: Side,
         offset_f: f32,
@@ -1277,7 +1277,7 @@ impl AppState {
             "awake" | "light" | "deep" | "rem" => Some(s.to_ascii_lowercase()),
             _ => None,
         });
-        let entry = ExternalAutopilot {
+        let entry = ExternalNudge {
             offset_f: clamped_off,
             stage: clean_stage,
             confidence: confidence.map(|c| c.clamp(0.0, 1.0)),
@@ -1290,19 +1290,19 @@ impl AppState {
                 Side::Left => &mut g.left,
                 Side::Right => &mut g.right,
             };
-            rt.external_autopilot = Some(entry);
+            rt.external_nudge = Some(entry);
         }
         self.broadcast().await;
     }
 
-    pub async fn clear_external_autopilot(&self, side: Side) {
+    pub async fn clear_external_nudge(&self, side: Side) {
         let changed = {
             let mut g = self.inner.write().await;
             let rt = match side {
                 Side::Left => &mut g.left,
                 Side::Right => &mut g.right,
             };
-            rt.external_autopilot.take().is_some()
+            rt.external_nudge.take().is_some()
         };
         if changed {
             self.broadcast().await;
