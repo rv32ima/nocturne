@@ -6,7 +6,7 @@
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 
-use crate::emu::devices::Ds18b20Sensor;
+use crate::emu::devices::{Ds18b20Sensor, ThermalPlant};
 
 const CYCLES_PER_US: u64 = 48; // 48 MHz STM32F0 HCLK
 
@@ -68,7 +68,7 @@ impl BitBangOneWire {
 
     /// Update electrical state when master changes GPIO mode or output level on the 1-Wire pin.
     /// `master_drives_low` is true when GPIO pin is configured as output (`MODER == 1`) AND `ODR == 0`.
-    pub fn on_pin_change(&mut self, master_drives_low: bool, now_cycle: u64) {
+    pub fn on_pin_change(&mut self, plant: &ThermalPlant, master_drives_low: bool, now_cycle: u64) {
         if master_drives_low == self.master_low {
             return;
         }
@@ -129,7 +129,7 @@ impl BitBangOneWire {
                     let b = self.cur_byte;
                     self.cur_byte = 0;
                     self.bit_pos = 0;
-                    self.on_byte(b);
+                    self.on_byte(plant, b);
                 }
             }
         }
@@ -150,7 +150,7 @@ impl BitBangOneWire {
         true
     }
 
-    fn on_byte(&mut self, byte: u8) {
+    fn on_byte(&mut self, plant: &ThermalPlant, byte: u8) {
         match self.proto {
             OwProto::WaitRomCmd => match byte {
                 0x55 => self.proto = OwProto::MatchRom(0), // MATCH ROM
@@ -175,10 +175,10 @@ impl BitBangOneWire {
             OwProto::WaitFnCmd => match byte {
                 0x44 => {
                     match self.selected {
-                        Some(i) => self.sensors[i].convert_t(),
+                        Some(i) => self.sensors[i].convert_t(plant),
                         None => {
                             for s in &mut self.sensors {
-                                s.convert_t();
+                                s.convert_t(plant);
                             }
                         }
                     }
@@ -205,30 +205,28 @@ impl BitBangOneWire {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use super::*;
     use crate::emu::devices::{crc8_maxim, ds18b20_rom_id, TempChannel, ThermalPlant};
 
     #[test]
     fn bitbang_onewire_reads_ds18b20_scratchpad_with_valid_crc() {
-        let plant = Arc::new(Mutex::new(ThermalPlant {
+        let plant = ThermalPlant {
             heatsink_c: 37.25,
             ..ThermalPlant::default()
-        }));
+        };
         let rom = ds18b20_rom_id(0x03);
         let mut ow = BitBangOneWire::new();
-        ow.attach(Ds18b20Sensor::new("hs", rom, TempChannel::Heatsink, plant));
+        ow.attach(Ds18b20Sensor::new("hs", rom, TempChannel::Heatsink, &plant));
 
-        fn write_byte(ow: &mut BitBangOneWire, cyc: &mut u64, b: u8) {
+        fn write_byte(ow: &mut BitBangOneWire, plant: &ThermalPlant, cyc: &mut u64, b: u8) {
             for bit in 0..8 {
-                ow.on_pin_change(true, *cyc);
+                ow.on_pin_change(plant, true, *cyc);
                 *cyc += if ((b >> bit) & 1) != 0 {
                     5 * CYCLES_PER_US
                 } else {
                     60 * CYCLES_PER_US
                 };
-                ow.on_pin_change(false, *cyc);
+                ow.on_pin_change(plant, false, *cyc);
                 *cyc += 10 * CYCLES_PER_US;
             }
         }
@@ -236,28 +234,28 @@ mod tests {
         let mut cyc = 1000u64;
 
         // Reset + verify presence pulse
-        ow.on_pin_change(true, cyc);
+        ow.on_pin_change(&plant, true, cyc);
         cyc += 480 * CYCLES_PER_US;
-        ow.on_pin_change(false, cyc);
+        ow.on_pin_change(&plant, false, cyc);
         cyc += 60 * CYCLES_PER_US;
         assert!(!ow.sample_line_high(cyc), "expected presence pulse LOW");
         cyc += 200 * CYCLES_PER_US;
         assert!(ow.sample_line_high(cyc), "expected bus released HIGH");
 
         // MATCH ROM + READ SCRATCHPAD
-        write_byte(&mut ow, &mut cyc, 0x55);
+        write_byte(&mut ow, &plant, &mut cyc, 0x55);
         for b in rom {
-            write_byte(&mut ow, &mut cyc, b);
+            write_byte(&mut ow, &plant, &mut cyc, b);
         }
-        write_byte(&mut ow, &mut cyc, 0xBE);
+        write_byte(&mut ow, &plant, &mut cyc, 0xBE);
 
         let mut sp = [0u8; 9];
         for byte in &mut sp {
             let mut v = 0u8;
             for bit in 0..8 {
-                ow.on_pin_change(true, cyc);
+                ow.on_pin_change(&plant, true, cyc);
                 cyc += 3 * CYCLES_PER_US;
-                ow.on_pin_change(false, cyc);
+                ow.on_pin_change(&plant, false, cyc);
                 cyc += 10 * CYCLES_PER_US;
                 if ow.sample_line_high(cyc) {
                     v |= 1 << bit;

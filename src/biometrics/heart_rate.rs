@@ -9,7 +9,8 @@
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::VecDeque;
-use std::f64::consts::PI;
+
+use super::dsp::{repair_adc_stalls_inplace, Biquad, BUTTERWORTH_4TH_Q1, BUTTERWORTH_4TH_Q2};
 
 const TARGET_DECIM_FS: f64 = 50.0;
 const WINDOW_SECS: f64 = 12.0;
@@ -23,58 +24,6 @@ const MAX_BPM: f64 = 130.0;
 const MIN_AUTOCORR: f64 = 0.40;
 const MIN_SECOND_BEAT_AUTOCORR: f64 = 0.25;
 const HOLD_SECS: f64 = 30.0;
-
-#[derive(Debug, Clone, Copy)]
-struct Biquad {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-    z1: f64,
-    z2: f64,
-}
-
-impl Biquad {
-    fn highpass(fs: f64, fc: f64, q: f64) -> Self {
-        let w0 = 2.0 * PI * (fc / fs).clamp(0.0005, 0.45);
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
-        let a0 = 1.0 + alpha;
-        Self {
-            b0: ((1.0 + cos_w0) / 2.0) / a0,
-            b1: (-(1.0 + cos_w0)) / a0,
-            b2: ((1.0 + cos_w0) / 2.0) / a0,
-            a1: (-2.0 * cos_w0) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn lowpass(fs: f64, fc: f64, q: f64) -> Self {
-        let w0 = 2.0 * PI * (fc / fs).clamp(0.0005, 0.45);
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
-        let a0 = 1.0 + alpha;
-        Self {
-            b0: ((1.0 - cos_w0) / 2.0) / a0,
-            b1: (1.0 - cos_w0) / a0,
-            b2: ((1.0 - cos_w0) / 2.0) / a0,
-            a1: (-2.0 * cos_w0) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn process(&mut self, x: f64) -> f64 {
-        let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
-        y
-    }
-}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HeartMetrics {
@@ -276,39 +225,9 @@ impl BcgTracker {
 /// repair, the sudden step jump when the ADC unfreezes injects a strong 1.00 Hz (60.0 bpm) impulse
 /// train into the 5–15 Hz bandpass filter.
 fn repair_frozen_stalls(samples: &VecDeque<f64>) -> (Vec<f64>, f64) {
-    let n = samples.len();
     let mut out: Vec<f64> = samples.iter().copied().collect();
-    if n < 3 {
-        return (out, 0.0);
-    }
-    let mut frozen = 0usize;
-    let mut i = 1usize;
-    while i < n {
-        if (out[i] - out[i - 1]).abs() <= 1e-6 {
-            let start_val = out[i - 1];
-            let mut j = i;
-            while j < n && (out[j] - start_val).abs() <= 1e-6 {
-                j += 1;
-            }
-            // Only treat finite step-jump freezes (40..400ms where the signal moved while frozen)
-            // as Sensor MCU ADC stalls; pure flatlines are handled by the p90 amplitude gate.
-            let run_len = j - i;
-            if j < n && run_len <= 20 {
-                let end_val = out[j];
-                if (end_val - start_val).abs() > 1.0 {
-                    frozen += run_len;
-                    let span = (j - (i - 1)) as f64;
-                    for k in i..j {
-                        out[k] = start_val + (end_val - start_val) * ((k - (i - 1)) as f64) / span;
-                    }
-                }
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-    (out, (frozen as f64) / (n as f64))
+    let frac = repair_adc_stalls_inplace(&mut out);
+    (out, frac)
 }
 
 /// Core 5–15 Hz J-wave energy-envelope autocorrelation estimator + guided IBI RMSSD.
@@ -325,9 +244,9 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Option<f
 
     // 4th-order Butterworth highpass @ 5.0 Hz (crushes breathing + <1.5 Hz harmonics by >90 dB)
     // followed by 2nd-order Butterworth lowpass @ 15.0 Hz.
-    let mut hp1 = Biquad::highpass(fs, 5.0, 0.5412);
-    let mut hp2 = Biquad::highpass(fs, 5.0, 1.3066);
-    let mut lp = Biquad::lowpass(fs, 15.0, 0.7071);
+    let mut hp1 = Biquad::highpass(fs, 5.0, BUTTERWORTH_4TH_Q1);
+    let mut hp2 = Biquad::highpass(fs, 5.0, BUTTERWORTH_4TH_Q2);
+    let mut lp = Biquad::butterworth_lp(fs, 15.0);
 
     let trim = (0.6 * fs).round() as usize;
     if n <= trim * 2 + 80 {
@@ -355,8 +274,8 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Option<f
 
     // Rectified J-wave energy envelope: LP @ 2.5 Hz (one smooth hump per beat) + HP @ 0.50 Hz
     // (strips 0.15-0.35 Hz respiratory modulation while keeping 42-55 bpm deep sleep unattenuated).
-    let mut env_lp = Biquad::lowpass(fs, 2.5, 0.7071);
-    let mut env_hp = Biquad::highpass(fs, 0.50, 0.7071);
+    let mut env_lp = Biquad::butterworth_lp(fs, 2.5);
+    let mut env_hp = Biquad::butterworth_hp(fs, 0.50);
     let mut env = Vec::with_capacity(bp.len().saturating_sub(trim));
     for (i, &v) in bp.iter().enumerate() {
         let clipped = v.clamp(-clip, clip).abs();
@@ -526,6 +445,7 @@ fn estimate_jwave_hr(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Option<f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
 
     /// Synthesize a realistic cardiac I-J-K mechanical impulse (~9 Hz Gaussian-windowed burst)
     /// repeating at `phase` radians (one heartbeat per 2π).

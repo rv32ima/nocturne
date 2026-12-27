@@ -5,6 +5,7 @@
 pub mod autopilot;
 pub mod benchmark;
 pub mod biometrics;
+pub mod cascade;
 pub mod config;
 pub mod emu;
 pub mod hardware;

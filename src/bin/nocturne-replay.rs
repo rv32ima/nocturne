@@ -830,9 +830,10 @@ fn run_replay(cli: &Cli) -> Result<ReplayReport, String> {
     let presence_rep = PresenceReport {
         left_pct: 100.0 * (cap_left_present as f64) / cap_n,
         right_pct: 100.0 * (cap_right_present as f64) / cap_n,
-        occupied_pct: (occ_total > 0).then(|| 100.0 * (occ_present as f64) / (occ_total as f64)),
+        occupied_pct: (occ_total > 0)
+            .then_some(100.0 * (occ_present as f64) / (occ_total as f64)),
         empty_false_pct: (empty_total > 0)
-            .then(|| 100.0 * (empty_present as f64) / (empty_total as f64)),
+            .then_some(100.0 * (empty_present as f64) / (empty_total as f64)),
     };
 
     let hr_mean = (!locked_bpms.is_empty())
@@ -882,10 +883,10 @@ fn run_replay(cli: &Cli) -> Result<ReplayReport, String> {
                 k,
                 StageStats {
                     samples: a.samples,
-                    br_r_mean: (a.br_r_n > 0).then(|| a.br_r_sum / (a.br_r_n as f64)),
+                    br_r_mean: (a.br_r_n > 0).then_some(a.br_r_sum / (a.br_r_n as f64)),
                     motion_mean: a.motion_sum / n,
                     restlessness_mean: a.rest_sum / n,
-                    hr_mean: (a.hr_n > 0).then(|| a.hr_sum / (a.hr_n as f64)),
+                    hr_mean: (a.hr_n > 0).then_some(a.hr_sum / (a.hr_n as f64)),
                 },
             )
         })
@@ -935,9 +936,9 @@ fn run_replay(cli: &Cli) -> Result<ReplayReport, String> {
     let autopilot_rep = AutopilotReport {
         phase_minutes,
         stage_acc_4class_pct: (stage_evals > 0)
-            .then(|| 100.0 * (stage_4class_ok as f64) / (stage_evals as f64)),
+            .then_some(100.0 * (stage_4class_ok as f64) / (stage_evals as f64)),
         sleep_vs_wake_acc_pct: (stage_evals > 0)
-            .then(|| 100.0 * (stage_sleepwake_ok as f64) / (stage_evals as f64)),
+            .then_some(100.0 * (stage_sleepwake_ok as f64) / (stage_evals as f64)),
         evaluated_ticks: stage_evals,
     };
 

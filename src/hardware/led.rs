@@ -1,6 +1,7 @@
 //! Pod 3/4 I2C bus (`/dev/i2c-1`) drivers:
 //! - IS31FL3194 3-channel RGB LED at `0x53` (BRG channel wiring).
 //! - PCAL6416A 16-bit GPIO expander at `0x20` (`Port 1 Pin 1` = `SensorPower` rail).
+//!
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use std::path::Path;

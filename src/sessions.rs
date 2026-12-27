@@ -258,8 +258,7 @@ pub fn save_session_atomic(dir: &Path, summary: &SleepSessionSummary) -> std::io
             }
         }
     }
-    let body = serde_json::to_string_pretty(summary)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let body = serde_json::to_string_pretty(summary).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, body)?;
     std::fs::rename(&tmp, &path)?;
@@ -297,7 +296,7 @@ pub fn list_recent_sessions(dir: &Path, limit: usize) -> Vec<SleepSessionSummary
         .filter_map(|p| std::fs::read_to_string(&p).ok())
         .filter_map(|s| serde_json::from_str::<SleepSessionSummary>(&s).ok())
         .collect();
-    out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    out.sort_by_key(|a| std::cmp::Reverse(a.started_at));
     out.truncate(limit);
     out
 }

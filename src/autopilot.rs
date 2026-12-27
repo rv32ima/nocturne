@@ -73,7 +73,7 @@ impl SleepStage {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "awake" => Some(SleepStage::Awake),
             "light" => Some(SleepStage::Light),
@@ -303,15 +303,16 @@ impl AdaptiveSideState {
 
         // Anchor `bed_entry_at` when sleeper enters bed during prep OR evening/night window
         // (19:00..05:59) as long as today's schedule is enabled and no session just ended within 2h.
-        if inp.day_enabled && self.bed_entry_at.is_none() && inp.present {
-            if self.prep_started_at.is_some()
-                || (!recently_ended && in_night_entry_window(inp.local_hhmm))
-            {
-                self.reset();
-                self.bed_entry_at = Some(now);
-                self.stage = SleepStage::Awake;
-                self.stage_entered_at = Some(now);
-            }
+        if inp.day_enabled
+            && self.bed_entry_at.is_none()
+            && inp.present
+            && (self.prep_started_at.is_some()
+                || (!recently_ended && in_night_entry_window(inp.local_hhmm)))
+        {
+            self.reset();
+            self.bed_entry_at = Some(now);
+            self.stage = SleepStage::Awake;
+            self.stage_entered_at = Some(now);
         }
 
         let amb_offset = if cfg.ambient_comp {
@@ -790,7 +791,7 @@ fn classify_biometric_stage(
         }
         // Graceful circadian fallback if sensors temporarily lose lock in a quiet posture.
         if hr_stats.is_none() && br_stats.is_none() && br_r_mean.is_none() && mot5 < 5.0 {
-            if asleep_min >= 20 && asleep_min < 180 {
+            if (20..180).contains(&asleep_min) {
                 return SleepStage::Deep;
             }
             if asleep_min >= 300 {
@@ -843,7 +844,7 @@ fn in_night_entry_window(hhmm: &str) -> bool {
     let Ok(hour) = h.parse::<u32>() else {
         return false;
     };
-    hour >= 19 || hour < 6
+    !(6..19).contains(&hour)
 }
 
 fn parse_hhmm_mins(s: &str) -> Option<i32> {

@@ -6,16 +6,13 @@
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
-
 /// Trait implemented by any virtual I2C slave device attached to an [`crate::emu::i2c::StmI2c`] bus.
 pub trait I2cDevice: Send {
     fn name(&self) -> &'static str;
     /// Handle an I2C write transaction (master -> slave). Returns `true` for ACK, `false` for NACK.
-    fn write(&mut self, data: &[u8]) -> bool;
+    fn write(&mut self, plant: &mut ThermalPlant, data: &[u8]) -> bool;
     /// Handle an I2C read transaction (slave -> master). Fills `buf` and returns `true` for ACK.
-    fn read(&mut self, buf: &mut [u8]) -> bool;
+    fn read(&mut self, plant: &ThermalPlant, buf: &mut [u8]) -> bool;
 }
 
 /// Shared physical state of the Pod 4 hub, TECs, heatsink, fans, and dual mattress water loops.
@@ -36,6 +33,8 @@ pub struct ThermalPlant {
     pub right_tec_drive: f32,
     pub left_pump_duty: f32,
     pub right_pump_duty: f32,
+    pub left_pump_wiper: u8,
+    pub right_pump_wiper: u8,
     pub top_fan_duty: f32,
     pub bottom_fan_duty: f32,
 }
@@ -57,6 +56,8 @@ impl Default for ThermalPlant {
             right_tec_drive: 0.0,
             left_pump_duty: 0.0,
             right_pump_duty: 0.0,
+            left_pump_wiper: 0x40,
+            right_pump_wiper: 0x40,
             top_fan_duty: 0.25,
             bottom_fan_duty: 0.0,
         }
@@ -109,33 +110,30 @@ pub enum TempChannel {
 pub struct TmpSensor {
     label: &'static str,
     channel: TempChannel,
-    plant: Arc<Mutex<ThermalPlant>>,
     reg_ptr: u8,
     config: u16,
     device_id: u16,
 }
 
 impl TmpSensor {
-    pub fn new(label: &'static str, channel: TempChannel, plant: Arc<Mutex<ThermalPlant>>) -> Self {
+    pub fn new(label: &'static str, channel: TempChannel) -> Self {
         Self {
             label,
             channel,
-            plant,
             reg_ptr: 0x00,
             config: 0x0220,
             device_id: 0x0117, // TMP117 default ID
         }
     }
 
-    fn current_temp_c(&self) -> f32 {
-        let p = self.plant.lock().unwrap();
+    fn current_temp_c(&self, plant: &ThermalPlant) -> f32 {
         match self.channel {
-            TempChannel::LeftSupply => p.left_supply_c,
-            TempChannel::RightSupply => p.right_supply_c,
-            TempChannel::Heatsink => p.heatsink_c,
-            TempChannel::HubAmbient => p.hub_ambient_c,
-            TempChannel::LeftReturn => p.left_return_c,
-            TempChannel::RightReturn => p.right_return_c,
+            TempChannel::LeftSupply => plant.left_supply_c,
+            TempChannel::RightSupply => plant.right_supply_c,
+            TempChannel::Heatsink => plant.heatsink_c,
+            TempChannel::HubAmbient => plant.hub_ambient_c,
+            TempChannel::LeftReturn => plant.left_return_c,
+            TempChannel::RightReturn => plant.right_return_c,
         }
     }
 }
@@ -145,7 +143,7 @@ impl I2cDevice for TmpSensor {
         self.label
     }
 
-    fn write(&mut self, data: &[u8]) -> bool {
+    fn write(&mut self, _plant: &mut ThermalPlant, data: &[u8]) -> bool {
         if let Some(&reg) = data.first() {
             self.reg_ptr = reg;
             if reg == 0x01 && data.len() >= 3 {
@@ -155,11 +153,13 @@ impl I2cDevice for TmpSensor {
         true
     }
 
-    fn read(&mut self, buf: &mut [u8]) -> bool {
+    fn read(&mut self, plant: &ThermalPlant, buf: &mut [u8]) -> bool {
         let word: u16 = match self.reg_ptr {
             0x00 => {
                 // 12-bit left-aligned 0.0625 °C/LSB (TMP102/LM75/PCT2075 standard encoding)
-                let counts = (self.current_temp_c() * 16.0).round().clamp(-2048.0, 2047.0) as i16;
+                let counts = (self.current_temp_c(plant) * 16.0)
+                    .round()
+                    .clamp(-2048.0, 2047.0) as i16;
                 (counts << 4) as u16
             }
             0x01 => self.config,
@@ -175,17 +175,14 @@ impl I2cDevice for TmpSensor {
 }
 
 /// Independent Sensirion SHT3x/SHT4x humidity & hub-condensation sensor with real CRC-8 (`0x31`).
+#[derive(Default)]
 pub struct ShtSensor {
-    plant: Arc<Mutex<ThermalPlant>>,
     last_cmd: u16,
 }
 
 impl ShtSensor {
-    pub fn new(plant: Arc<Mutex<ThermalPlant>>) -> Self {
-        Self {
-            plant,
-            last_cmd: 0,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -194,7 +191,7 @@ impl I2cDevice for ShtSensor {
         "sht3x-condensation"
     }
 
-    fn write(&mut self, data: &[u8]) -> bool {
+    fn write(&mut self, _plant: &mut ThermalPlant, data: &[u8]) -> bool {
         if data.len() >= 2 {
             self.last_cmd = u16::from_be_bytes([data[0], data[1]]);
         } else if data.len() == 1 {
@@ -203,11 +200,9 @@ impl I2cDevice for ShtSensor {
         true
     }
 
-    fn read(&mut self, buf: &mut [u8]) -> bool {
-        let (temp_c, rh) = {
-            let p = self.plant.lock().unwrap();
-            (p.hub_ambient_c, p.hub_humidity_pct)
-        };
+    fn read(&mut self, plant: &ThermalPlant, buf: &mut [u8]) -> bool {
+        let temp_c = plant.hub_ambient_c;
+        let rh = plant.hub_humidity_pct;
         // SHT3x encoding: T = -45 + 175 * raw / 65535; RH = 100 * raw / 65535
         let t_raw = (((temp_c + 45.0) / 175.0).clamp(0.0, 1.0) * 65535.0).round() as u16;
         let rh_raw = ((rh / 100.0).clamp(0.0, 1.0) * 65535.0).round() as u16;
@@ -228,31 +223,44 @@ impl I2cDevice for ShtSensor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PumpRail {
+    Left,
+    Right,
+}
+
 /// Independent AD5121 / AD5258 I2C digital potentiometer (controls TEC/pump voltage rail trims).
 pub struct DigipotDevice {
     label: &'static str,
-    wiper: Arc<AtomicU8>,
+    rail: Option<PumpRail>,
+    wiper: u8,
     eeprom: u8,
     last_cmd: u8,
 }
 
 impl DigipotDevice {
     pub fn new(label: &'static str, initial_wiper: u8) -> Self {
-        Self::with_shared(label, Arc::new(AtomicU8::new(initial_wiper)))
-    }
-
-    pub fn with_shared(label: &'static str, wiper: Arc<AtomicU8>) -> Self {
-        let init = wiper.load(Ordering::Relaxed);
         Self {
             label,
-            wiper,
-            eeprom: init,
+            rail: None,
+            wiper: initial_wiper,
+            eeprom: initial_wiper,
+            last_cmd: 0,
+        }
+    }
+
+    pub fn for_pump_rail(label: &'static str, rail: PumpRail, initial_wiper: u8) -> Self {
+        Self {
+            label,
+            rail: Some(rail),
+            wiper: initial_wiper,
+            eeprom: initial_wiper,
             last_cmd: 0,
         }
     }
 
     pub fn wiper(&self) -> u8 {
-        self.wiper.load(Ordering::Relaxed)
+        self.wiper
     }
 }
 
@@ -261,14 +269,21 @@ impl I2cDevice for DigipotDevice {
         self.label
     }
 
-    fn write(&mut self, data: &[u8]) -> bool {
+    fn write(&mut self, plant: &mut ThermalPlant, data: &[u8]) -> bool {
         if let Some(&cmd) = data.first() {
             self.last_cmd = cmd;
             // AD5121: cmd 0x10 = write RDAC wiper, 0x70 = store to EEPROM
             // AD5258: cmd 0x00 = RDAC, 0x20 = EEPROM
             if data.len() >= 2 {
                 match cmd & 0xF0 {
-                    0x00 | 0x10 => self.wiper.store(data[1], Ordering::Relaxed),
+                    0x00 | 0x10 => {
+                        self.wiper = data[1];
+                        match self.rail {
+                            Some(PumpRail::Left) => plant.left_pump_wiper = data[1],
+                            Some(PumpRail::Right) => plant.right_pump_wiper = data[1],
+                            None => {}
+                        }
+                    }
                     0x20 | 0x70 => self.eeprom = data[1],
                     _ => {}
                 }
@@ -277,11 +292,11 @@ impl I2cDevice for DigipotDevice {
         true
     }
 
-    fn read(&mut self, buf: &mut [u8]) -> bool {
+    fn read(&mut self, _plant: &ThermalPlant, buf: &mut [u8]) -> bool {
         let val = if (self.last_cmd & 0xF0) == 0x20 || (self.last_cmd & 0xF0) == 0x70 {
             self.eeprom
         } else {
-            self.wiper.load(Ordering::Relaxed)
+            self.wiper
         };
         for slot in buf.iter_mut() {
             *slot = val;
@@ -292,20 +307,21 @@ impl I2cDevice for DigipotDevice {
 
 /// Independent TI FDC1004 4-channel capacitive water-level sensor (`I2C1:0x50`).
 pub struct Fdc1004Device {
-    plant: Arc<Mutex<ThermalPlant>>,
     reg_ptr: u8,
     regs: [u16; 16],
 }
 
+impl Default for Fdc1004Device {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Fdc1004Device {
-    pub fn new(plant: Arc<Mutex<ThermalPlant>>) -> Self {
+    pub fn new() -> Self {
         let mut regs = [0u16; 16];
         regs[0x0C] = 0x000F; // FDC_CONF: all 4 measurement channels done
-        Self {
-            plant,
-            reg_ptr: 0,
-            regs,
-        }
+        Self { reg_ptr: 0, regs }
     }
 }
 
@@ -314,7 +330,7 @@ impl I2cDevice for Fdc1004Device {
         "fdc1004-capwater"
     }
 
-    fn write(&mut self, data: &[u8]) -> bool {
+    fn write(&mut self, _plant: &mut ThermalPlant, data: &[u8]) -> bool {
         if let Some(&reg) = data.first() {
             self.reg_ptr = reg;
             if data.len() >= 3 && (reg as usize) < self.regs.len() {
@@ -330,14 +346,13 @@ impl I2cDevice for Fdc1004Device {
         true
     }
 
-    fn read(&mut self, buf: &mut [u8]) -> bool {
+    fn read(&mut self, plant: &ThermalPlant, buf: &mut [u8]) -> bool {
         let word: u16 = match self.reg_ptr {
             0xFE => 0x5449, // TI manufacturer ID ("TI")
             0xFF => 0x1004, // FDC1004 device ID
             0x00 | 0x02 | 0x04 | 0x06 => {
                 // 24-bit signed capacitance MSB derived from ThermalPlant::capwater_raw
-                let raw = self.plant.lock().unwrap().capwater_raw;
-                ((raw * 8192.0).round() as i16) as u16
+                ((plant.capwater_raw * 8192.0).round() as i16) as u16
             }
             r if (r as usize) < self.regs.len() => self.regs[r as usize],
             _ => 0x0000,
@@ -394,7 +409,6 @@ pub struct Ds18b20Sensor {
     pub label: &'static str,
     pub rom_id: [u8; 8],
     pub channel: TempChannel,
-    plant: Arc<Mutex<ThermalPlant>>,
     latched_temp_c: f32,
 }
 
@@ -403,18 +417,13 @@ impl Ds18b20Sensor {
         label: &'static str,
         rom_id: [u8; 8],
         channel: TempChannel,
-        plant: Arc<Mutex<ThermalPlant>>,
+        plant: &ThermalPlant,
     ) -> Self {
-        let init_c = {
-            let p = plant.lock().unwrap();
-            Self::read_channel(&p, channel)
-        };
         Self {
             label,
             rom_id,
             channel,
-            plant,
-            latched_temp_c: init_c,
+            latched_temp_c: Self::read_channel(plant, channel),
         }
     }
 
@@ -429,9 +438,8 @@ impl Ds18b20Sensor {
         }
     }
 
-    pub fn convert_t(&mut self) {
-        let p = self.plant.lock().unwrap();
-        self.latched_temp_c = Self::read_channel(&p, self.channel);
+    pub fn convert_t(&mut self, plant: &ThermalPlant) {
+        self.latched_temp_c = Self::read_channel(plant, self.channel);
     }
 
     pub fn scratchpad(&self) -> [u8; 9] {
@@ -487,7 +495,12 @@ impl OneWireBus {
 
     /// Process one byte written to the 1-Wire UART (`is_reset_baud` true around 9600 baud)
     /// and return the byte echoed back into `USART->RDR`.
-    pub fn transfer_uart_byte(&mut self, tx: u8, is_reset_baud: bool) -> u8 {
+    pub fn transfer_uart_byte(
+        &mut self,
+        plant: &ThermalPlant,
+        tx: u8,
+        is_reset_baud: bool,
+    ) -> u8 {
         if is_reset_baud {
             self.state = OwState::WaitRomCmd;
             self.bit_pos = 0;
@@ -530,12 +543,12 @@ impl OneWireBus {
             let byte = self.cur_byte;
             self.cur_byte = 0;
             self.bit_pos = 0;
-            self.on_byte_written(byte);
+            self.on_byte_written(plant, byte);
         }
         tx
     }
 
-    fn on_byte_written(&mut self, byte: u8) {
+    fn on_byte_written(&mut self, plant: &ThermalPlant, byte: u8) {
         match self.state {
             OwState::WaitRomCmd => match byte {
                 0x55 => self.state = OwState::MatchRomBytes(0), // MATCH ROM
@@ -562,10 +575,10 @@ impl OneWireBus {
                 0x44 => {
                     // CONVERT T
                     match self.selected {
-                        Some(i) => self.sensors[i].convert_t(),
+                        Some(i) => self.sensors[i].convert_t(plant),
                         None => {
                             for s in &mut self.sensors {
-                                s.convert_t();
+                                s.convert_t(plant);
                             }
                         }
                     }
@@ -637,37 +650,38 @@ mod tests {
 
     #[test]
     fn tmp_sht_and_digipot_devices_behave_independently() {
-        let plant = Arc::new(Mutex::new(ThermalPlant {
+        let mut plant = ThermalPlant {
             heatsink_c: 34.5,
             hub_ambient_c: 28.0,
             hub_humidity_pct: 40.0,
             ..ThermalPlant::default()
-        }));
+        };
 
         // TMP sensor encodes 34.5°C in 12-bit left-aligned 0.0625°C/LSB format
-        let mut tmp = TmpSensor::new("tmp-hs", TempChannel::Heatsink, plant.clone());
-        assert!(tmp.write(&[0x00]));
+        let mut tmp = TmpSensor::new("tmp-hs", TempChannel::Heatsink);
+        assert!(tmp.write(&mut plant, &[0x00]));
         let mut buf = [0u8; 2];
-        assert!(tmp.read(&mut buf));
+        assert!(tmp.read(&plant, &mut buf));
         let raw = (i16::from_be_bytes(buf) >> 4) as f32 * 0.0625;
         assert!((raw - 34.5).abs() < 0.1, "got {raw}");
 
         // SHT3x returns valid Sensirion CRC-8 and matches temp/humidity
-        let mut sht = ShtSensor::new(plant.clone());
-        assert!(sht.write(&[0x24, 0x00]));
+        let mut sht = ShtSensor::new();
+        assert!(sht.write(&mut plant, &[0x24, 0x00]));
         let mut sbuf = [0u8; 6];
-        assert!(sht.read(&mut sbuf));
+        assert!(sht.read(&plant, &mut sbuf));
         assert_eq!(crc8_sensirion(&sbuf[0..2]), sbuf[2]);
         assert_eq!(crc8_sensirion(&sbuf[3..5]), sbuf[5]);
         let t_dec = -45.0 + 175.0 * (u16::from_be_bytes([sbuf[0], sbuf[1]]) as f32) / 65535.0;
         assert!((t_dec - 28.0).abs() < 0.05);
 
-        // Digipot remembers wiper writes independently
-        let mut pot = DigipotDevice::new("ad5121", 0x40);
-        assert!(pot.write(&[0x10, 0x6A]));
+        // Digipot remembers wiper writes independently and updates pump rail on ThermalPlant
+        let mut pot = DigipotDevice::for_pump_rail("ad5121", PumpRail::Left, 0x40);
+        assert!(pot.write(&mut plant, &[0x10, 0x6A]));
         let mut pbuf = [0u8; 1];
-        assert!(pot.read(&mut pbuf));
+        assert!(pot.read(&plant, &mut pbuf));
         assert_eq!(pbuf[0], 0x6A);
         assert_eq!(pot.wiper(), 0x6A);
+        assert_eq!(plant.left_pump_wiper, 0x6A);
     }
 }

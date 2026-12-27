@@ -46,44 +46,29 @@ impl Side {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PodModel {
     Pod3,
+    #[default]
     Pod4,
     Pod5,
 }
 
-impl Default for PodModel {
-    fn default() -> Self {
-        Self::Pod4
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TempUnit {
+    #[default]
     Fahrenheit,
     Celsius,
 }
 
-impl Default for TempUnit {
-    fn default() -> Self {
-        Self::Fahrenheit
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AlarmPattern {
     Single,
+    #[default]
     Double,
-}
-
-impl Default for AlarmPattern {
-    fn default() -> Self {
-        Self::Double
-    }
 }
 
 impl AlarmPattern {
@@ -95,19 +80,14 @@ impl AlarmPattern {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LedMode {
+    #[default]
     Off,
     Manual,
     Status,
     Startup,
-}
-
-impl Default for LedMode {
-    fn default() -> Self {
-        Self::Off
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

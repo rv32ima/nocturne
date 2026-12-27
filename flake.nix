@@ -74,6 +74,38 @@
         }
       );
 
+      checks = forAllSystems (
+        { pkgs, ... }:
+        let
+          cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+          rustClippy = pkgs.rust-bin.stable.latest.default.override {
+            extensions = [ "clippy" ];
+          };
+          craneLib = (crane.mkLib pkgs).overrideToolchain rustClippy;
+          uiFilter = path: _type: builtins.match ".*/ui(/.*)?$" path != null;
+          src = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type: (uiFilter path type) || (craneLib.filterCargoSources path type);
+          };
+          common = {
+            inherit src;
+            strictDeps = true;
+            pname = cargoToml.package.name;
+            version = cargoToml.package.version;
+          };
+          cargoArtifacts = craneLib.buildDepsOnly common;
+        in
+        {
+          clippy = craneLib.cargoClippy (
+            common
+            // {
+              inherit cargoArtifacts;
+              cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+            }
+          );
+        }
+      );
+
       packages = forAllSystems (
         { pkgs, ... }:
         let

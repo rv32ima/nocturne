@@ -8,8 +8,6 @@ pub mod i2c;
 pub mod onewire;
 pub mod periph;
 
-use std::sync::{Arc, Mutex};
-
 use crate::emu::cpu::{CortexM0, StepError};
 use crate::emu::devices::ThermalPlant;
 use crate::emu::periph::{Stm32F0Bus, BBIN_VECTOR_ADDR};
@@ -27,10 +25,10 @@ pub struct FrozenEmulator {
 
 impl FrozenEmulator {
     pub fn from_bbin(bbin: &[u8]) -> Self {
-        Self::from_bbin_with_plant(bbin, Arc::new(Mutex::new(ThermalPlant::default())))
+        Self::from_bbin_with_plant(bbin, ThermalPlant::default())
     }
 
-    pub fn from_bbin_with_plant(bbin: &[u8], plant: Arc<Mutex<ThermalPlant>>) -> Self {
+    pub fn from_bbin_with_plant(bbin: &[u8], plant: ThermalPlant) -> Self {
         let mut bus = Stm32F0Bus::new(plant);
         bus.load_bbin(bbin);
         let mut cpu = CortexM0::new();

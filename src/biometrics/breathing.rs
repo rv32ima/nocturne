@@ -7,7 +7,8 @@
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::VecDeque;
-use std::f64::consts::PI;
+
+use super::dsp::Biquad;
 
 const TARGET_DECIM_FS: f64 = 10.0;
 const WINDOW_SECS: f64 = 26.0;
@@ -16,58 +17,6 @@ const MIN_RPM: f64 = 8.0;
 const MAX_RPM: f64 = 28.0;
 const MIN_AUTOCORR: f64 = 0.28;
 const HOLD_SECS: f64 = 45.0;
-
-#[derive(Debug, Clone, Copy)]
-struct Biquad {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-    z1: f64,
-    z2: f64,
-}
-
-impl Biquad {
-    fn highpass(fs: f64, fc: f64, q: f64) -> Self {
-        let w0 = 2.0 * PI * (fc / fs).clamp(0.0005, 0.45);
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
-        let a0 = 1.0 + alpha;
-        Self {
-            b0: ((1.0 + cos_w0) / 2.0) / a0,
-            b1: (-(1.0 + cos_w0)) / a0,
-            b2: ((1.0 + cos_w0) / 2.0) / a0,
-            a1: (-2.0 * cos_w0) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn lowpass(fs: f64, fc: f64, q: f64) -> Self {
-        let w0 = 2.0 * PI * (fc / fs).clamp(0.0005, 0.45);
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
-        let a0 = 1.0 + alpha;
-        Self {
-            b0: ((1.0 - cos_w0) / 2.0) / a0,
-            b1: (1.0 - cos_w0) / a0,
-            b2: ((1.0 - cos_w0) / 2.0) / a0,
-            a1: (-2.0 * cos_w0) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn process(&mut self, x: f64) -> f64 {
-        let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
-        y
-    }
-}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BreathingMetrics {
@@ -216,8 +165,8 @@ fn estimate_breathing_rpm(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Opt
     }
 
     let mean = samples.iter().sum::<f64>() / (n as f64);
-    let mut hp = Biquad::highpass(fs, 0.12, 0.7071);
-    let mut lp = Biquad::lowpass(fs, 0.50, 0.7071);
+    let mut hp = Biquad::butterworth_hp(fs, 0.12);
+    let mut lp = Biquad::butterworth_lp(fs, 0.50);
     let trim = (2.5 * fs).round() as usize;
     if n <= trim + 90 {
         return (None, None);
@@ -292,9 +241,9 @@ fn estimate_breathing_rpm(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Opt
         let hi = (half + 2).min(lag_max);
         let mut sub_lag = 0usize;
         let mut sub_r = f64::NEG_INFINITY;
-        for l in lo..=hi {
-            if corr[l] > sub_r {
-                sub_r = corr[l];
+        for (l, &val) in corr.iter().enumerate().take(hi + 1).skip(lo) {
+            if val > sub_r {
+                sub_r = val;
                 sub_lag = l;
             }
         }
@@ -326,6 +275,7 @@ fn estimate_breathing_rpm(samples: &VecDeque<f64>, fs: f64) -> (Option<f64>, Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
 
     #[test]
     fn detects_16rpm_breathing_under_87bpm_bcg_and_dc_offset() {

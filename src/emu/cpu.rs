@@ -277,7 +277,7 @@ impl CortexM0 {
         let pc = self.r[15];
         let hw1 = bus.read16(pc);
         let top5 = hw1 >> 11;
-        let cyc = if matches!(top5, 0x1D | 0x1E | 0x1F) {
+        let cyc = if matches!(top5, 0x1D..=0x1F) {
             let hw2 = bus.read16(pc.wrapping_add(2));
             self.r[15] = pc.wrapping_add(4);
             self.exec32(bus, pc, hw1, hw2)?
@@ -341,12 +341,10 @@ impl CortexM0 {
                     }
                 }
                 16 => self.primask = (val & 1) != 0,
-                20 => {
-                    if self.ipsr == 0 {
-                        self.sync_sp_to_bank();
-                        self.control = val & 2;
-                        self.load_sp_from_bank();
-                    }
+                20 if self.ipsr == 0 => {
+                    self.sync_sp_to_bank();
+                    self.control = val & 2;
+                    self.load_sp_from_bank();
                 }
                 _ => {}
             }
@@ -824,9 +822,9 @@ impl CortexM0 {
                     let count = regs.count_ones() + u32::from(push_lr);
                     let mut addr = self.r[13].wrapping_sub(count * 4);
                     self.r[13] = addr;
-                    for i in 0..8 {
+                    for &reg_val in &self.r[..8] {
                         if (regs & 1) != 0 {
-                            bus.write32(addr, self.r[i]);
+                            bus.write32(addr, reg_val);
                             addr = addr.wrapping_add(4);
                         }
                         regs >>= 1;
@@ -857,9 +855,9 @@ impl CortexM0 {
                     let pop_pc = (hw >> 8) & 1 != 0;
                     let count = regs.count_ones() + u32::from(pop_pc);
                     let mut addr = self.r[13];
-                    for i in 0..8 {
+                    for reg_slot in &mut self.r[..8] {
                         if (regs & 1) != 0 {
-                            self.r[i] = bus.read32(addr);
+                            *reg_slot = bus.read32(addr);
                             addr = addr.wrapping_add(4);
                         }
                         regs >>= 1;
@@ -901,9 +899,9 @@ impl CortexM0 {
                 let mut regs = hw & 0xFF;
                 let count = regs.count_ones();
                 let mut addr = self.r[rn];
-                for i in 0..8 {
+                for &reg_val in &self.r[..8] {
                     if (regs & 1) != 0 {
-                        bus.write32(addr, self.r[i]);
+                        bus.write32(addr, reg_val);
                         addr = addr.wrapping_add(4);
                     }
                     regs >>= 1;
@@ -918,9 +916,9 @@ impl CortexM0 {
                 let writeback = (regs & (1 << rn)) == 0;
                 let count = regs.count_ones();
                 let mut addr = self.r[rn];
-                for i in 0..8 {
+                for reg_slot in &mut self.r[..8] {
                     if (regs & 1) != 0 {
-                        self.r[i] = bus.read32(addr);
+                        *reg_slot = bus.read32(addr);
                         addr = addr.wrapping_add(4);
                     }
                     regs >>= 1;

@@ -146,8 +146,7 @@ fn main() {
     println!("  r0..r7={:08X?}", &emu.cpu.r[0..8]);
     let mut pins = Vec::new();
     for (pi, pname) in ["PA", "PB", "PC"].iter().enumerate() {
-        for pin in 0..16 {
-            let n = emu.bus.gpio_pin_toggles[pi][pin];
+        for (pin, &n) in emu.bus.gpio_pin_toggles[pi].iter().enumerate() {
             if n > 0 {
                 pins.push(format!("{pname}{pin}:{n}"));
             }
@@ -173,15 +172,14 @@ fn main() {
             println!("  TIM@0x{b:08X}: arr={} ccr={:?}", t.arr, t.ccr);
         }
     }
-    if let Ok(p) = emu.bus.plant.lock() {
-        println!(
-            "  plant: L={:.2}°C (ret {:.2}°C) R={:.2}°C (ret {:.2}°C) HS={:.2}°C amb={:.2}°C | tec=({:+.2},{:+.2}) fan=({:.2},{:.2})",
-            p.left_supply_c, p.left_return_c, p.right_supply_c, p.right_return_c,
-            p.heatsink_c, p.hub_ambient_c,
-            p.left_tec_drive, p.right_tec_drive,
-            p.top_fan_duty, p.bottom_fan_duty,
-        );
-    }
+    let p = &emu.bus.plant;
+    println!(
+        "  plant: L={:.2}°C (ret {:.2}°C) R={:.2}°C (ret {:.2}°C) HS={:.2}°C amb={:.2}°C | tec=({:+.2},{:+.2}) fan=({:.2},{:.2})",
+        p.left_supply_c, p.left_return_c, p.right_supply_c, p.right_return_c,
+        p.heatsink_c, p.hub_ambient_c,
+        p.left_tec_drive, p.right_tec_drive,
+        p.top_fan_duty, p.bottom_fan_duty,
+    );
     if !emu.bus.i2c1.seen_addrs.is_empty() || !emu.bus.i2c2.seen_addrs.is_empty() {
         let mut addrs: Vec<String> = emu
             .bus

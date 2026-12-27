@@ -108,6 +108,17 @@ fn round2(v: f32) -> f32 {
     (v * 100.0).round() / 100.0
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct BenchmarkReading {
+    pub t_s: u64,
+    pub phase: &'static str,
+    pub left_f: Option<f32>,
+    pub right_f: Option<f32>,
+    pub heatsink_c: Option<f32>,
+    pub fan_rpm: Option<u16>,
+    pub ambient_f: Option<f32>,
+}
+
 impl BenchmarkAccumulator {
     pub fn new(started_at: DateTime<Utc>, heat_secs: u64, cool_secs: u64) -> Self {
         let clamped_heat = if heat_secs == 0 {
@@ -142,16 +153,16 @@ impl BenchmarkAccumulator {
         }
     }
 
-    pub fn record_sample(
-        &mut self,
-        t_s: u64,
-        phase: &'static str,
-        l_f: Option<f32>,
-        r_f: Option<f32>,
-        hs_c: Option<f32>,
-        fan_rpm: Option<u16>,
-        ambient_f: Option<f32>,
-    ) {
+    pub fn record_sample(&mut self, r: BenchmarkReading) {
+        let BenchmarkReading {
+            t_s,
+            phase,
+            left_f: l_f,
+            right_f: r_f,
+            heatsink_c: hs_c,
+            fan_rpm,
+            ambient_f,
+        } = r;
         self.phase = phase;
         self.elapsed_secs = t_s;
         self.phase_elapsed_secs = if phase == "cooling" {
@@ -442,11 +453,31 @@ mod tests {
     fn scores_healthy_and_degraded_thermal_benchmarks() {
         let t0 = Utc::now();
         let mut acc = BenchmarkAccumulator::new(t0, 360, 720);
+        let rec = |acc: &mut BenchmarkAccumulator,
+                   t_s,
+                   phase,
+                   left_f,
+                   right_f,
+                   heatsink_c,
+                   fan_rpm,
+                   ambient_f| {
+            acc.record_sample(BenchmarkReading {
+                t_s,
+                phase,
+                left_f,
+                right_f,
+                heatsink_c,
+                fan_rpm,
+                ambient_f,
+            });
+        };
+
         // Heating phase: 72 -> 105°F over 6 min, heatsink drops 25 -> 19°C
         for step in (0..=360).step_by(30) {
             let frac = (step as f32) / 360.0;
             let tf = 72.0 + 33.0 * frac;
-            acc.record_sample(
+            rec(
+                &mut acc,
                 step,
                 "heating",
                 Some(tf),
@@ -460,7 +491,8 @@ mod tests {
         for step in (375..=1080).step_by(30) {
             let frac = ((step - 360) as f32) / 720.0;
             let tf = 105.0 - 46.0 * frac.powf(0.75);
-            acc.record_sample(
+            rec(
+                &mut acc,
                 step,
                 "cooling",
                 Some(tf),
@@ -479,11 +511,11 @@ mod tests {
 
         // Clogged vents + airlock: hot 57°C heatsink, 6.0°F L/R gap, weak cooling -> degraded
         let mut bad = BenchmarkAccumulator::new(t0, 900, 1800);
-        bad.record_sample(0, "heating", Some(75.0), Some(75.0), Some(26.0), Some(1200), Some(75.0));
-        bad.record_sample(900, "heating", Some(102.0), Some(102.0), Some(14.0), Some(1400), Some(75.0));
-        bad.record_sample(1020, "cooling", Some(101.0), Some(101.0), Some(42.0), Some(1380), Some(75.0));
-        bad.record_sample(1500, "cooling", Some(99.0), Some(98.5), Some(57.2), Some(1380), Some(75.0));
-        bad.record_sample(2700, "cooling", Some(73.0), Some(67.0), Some(57.2), Some(1380), Some(75.0));
+        rec(&mut bad, 0, "heating", Some(75.0), Some(75.0), Some(26.0), Some(1200), Some(75.0));
+        rec(&mut bad, 900, "heating", Some(102.0), Some(102.0), Some(14.0), Some(1400), Some(75.0));
+        rec(&mut bad, 1020, "cooling", Some(101.0), Some(101.0), Some(42.0), Some(1380), Some(75.0));
+        rec(&mut bad, 1500, "cooling", Some(99.0), Some(98.5), Some(57.2), Some(1380), Some(75.0));
+        rec(&mut bad, 2700, "cooling", Some(73.0), Some(67.0), Some(57.2), Some(1380), Some(75.0));
         let bad_res = bad.finalize(t0 + Duration::seconds(2700), "completed");
         assert_eq!(bad_res.grade, "degraded");
         assert!(bad_res.notes.len() >= 3);
@@ -491,11 +523,11 @@ mod tests {
         // Cool-only 30m preset calibrated to real healthy Pod 4 dual-zone physics:
         // brief 54.8°C fan-ramp overshoot settling to 49.8°C steady-state, ~0.41°F/min, -5.6°F below room -> healthy
         let mut cool_only = BenchmarkAccumulator::new(t0, 0, 1800);
-        cool_only.record_sample(0, "cooling", Some(77.6), Some(77.8), Some(30.6), Some(402), Some(74.2));
-        cool_only.record_sample(15, "cooling", Some(77.7), Some(77.8), Some(30.6), Some(402), Some(74.2));
-        cool_only.record_sample(210, "cooling", Some(76.9), Some(77.2), Some(54.8), Some(1236), Some(74.2));
-        cool_only.record_sample(495, "cooling", Some(74.3), Some(74.5), Some(50.6), Some(1380), Some(74.2));
-        cool_only.record_sample(1800, "cooling", Some(67.9), Some(68.6), Some(49.8), Some(1374), Some(74.2));
+        rec(&mut cool_only, 0, "cooling", Some(77.6), Some(77.8), Some(30.6), Some(402), Some(74.2));
+        rec(&mut cool_only, 15, "cooling", Some(77.7), Some(77.8), Some(30.6), Some(402), Some(74.2));
+        rec(&mut cool_only, 210, "cooling", Some(76.9), Some(77.2), Some(54.8), Some(1236), Some(74.2));
+        rec(&mut cool_only, 495, "cooling", Some(74.3), Some(74.5), Some(50.6), Some(1380), Some(74.2));
+        rec(&mut cool_only, 1800, "cooling", Some(67.9), Some(68.6), Some(49.8), Some(1374), Some(74.2));
         let co_res = cool_only.finalize(t0 + Duration::seconds(1800), "completed");
         assert_eq!(co_res.grade, "healthy", "notes: {:?}", co_res.notes);
         assert!(co_res.heat_rate_left_f_per_min.is_none());

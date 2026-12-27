@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::emu::devices::I2cDevice;
+use crate::emu::devices::{I2cDevice, ThermalPlant};
 
 pub struct StmI2c {
     pub bus_num: u8,
@@ -76,7 +76,7 @@ impl StmI2c {
         }
     }
 
-    pub fn write(&mut self, off: u32, val: u32) {
+    pub fn write(&mut self, plant: &mut ThermalPlant, off: u32, val: u32) {
         match off {
             0x00 => {
                 self.cr1 = val;
@@ -111,7 +111,7 @@ impl StmI2c {
                         let ack = self
                             .devices
                             .get_mut(&self.active_addr)
-                            .map(|d| d.write(&[]))
+                            .map(|d| d.write(plant, &[]))
                             .unwrap_or(false);
                         self.seen_addrs.insert((self.bus_num, self.active_addr, ack));
                         if !ack {
@@ -126,7 +126,7 @@ impl StmI2c {
                         let ack = self
                             .devices
                             .get_mut(&self.active_addr)
-                            .map(|d| d.read(&mut buf))
+                            .map(|d| d.read(plant, &mut buf))
                             .unwrap_or(false);
                         self.seen_addrs.insert((self.bus_num, self.active_addr, ack));
                         if ack {
@@ -161,7 +161,7 @@ impl StmI2c {
                     let ack = self
                         .devices
                         .get_mut(&self.active_addr)
-                        .map(|d| d.write(&self.cur_tx_buf))
+                        .map(|d| d.write(plant, &self.cur_tx_buf))
                         .unwrap_or(false);
                     self.isr &= !(1 << 1); // clear TXIS
                     if !ack {
@@ -238,7 +238,7 @@ impl BitBangI2c {
     }
 
     /// Update electrical `(master_scl_high, master_sda_high)` levels on GPIO changes.
-    pub fn on_pins(&mut self, scl_hi: bool, sda_hi: bool) {
+    pub fn on_pins(&mut self, plant: &mut ThermalPlant, scl_hi: bool, sda_hi: bool) {
         let scl_rise = !self.prev_scl && scl_hi;
         let scl_fall = self.prev_scl && !scl_hi;
         let sda_fall = self.prev_sda && !sda_hi;
@@ -246,7 +246,7 @@ impl BitBangI2c {
 
         // START / repeated START: SDA falls while SCL is HIGH
         if scl_hi && self.prev_scl && sda_fall {
-            self.flush_pending_write();
+            self.flush_pending_write(plant);
             self.state = BbState::Addr;
             self.bit_idx = 0;
             self.shift = 0;
@@ -254,7 +254,7 @@ impl BitBangI2c {
             self.slave_sda_low = false;
         } else if scl_hi && self.prev_scl && sda_rise {
             // STOP: SDA rises while SCL is HIGH
-            self.flush_pending_write();
+            self.flush_pending_write(plant);
             self.state = BbState::Idle;
             self.slave_sda_low = false;
         } else if scl_rise {
@@ -272,7 +272,7 @@ impl BitBangI2c {
                             // Read transaction
                             let mut buf = [0u8; 16];
                             if let Some(dev) = self.devices.get_mut(&self.active_addr) {
-                                dev.read(&mut buf);
+                                dev.read(plant, &mut buf);
                             }
                             self.rx_buf = buf.into_iter().collect();
                             self.cur_rx_byte = self.rx_buf.pop_front().unwrap_or(0xFF);
@@ -345,11 +345,11 @@ impl BitBangI2c {
         self.prev_sda = sda_hi;
     }
 
-    fn flush_pending_write(&mut self) {
+    fn flush_pending_write(&mut self, plant: &mut ThermalPlant) {
         if self.state == BbState::WriteData && !self.tx_buf.is_empty() {
             let bytes = std::mem::take(&mut self.tx_buf);
             if let Some(dev) = self.devices.get_mut(&self.active_addr) {
-                let _ = dev.write(&bytes);
+                let _ = dev.write(plant, &bytes);
             }
         }
     }
@@ -358,84 +358,83 @@ impl BitBangI2c {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
     use crate::emu::devices::{Fdc1004Device, ThermalPlant};
 
-    fn bb_start(bus: &mut BitBangI2c) {
-        bus.on_pins(true, true);
-        bus.on_pins(true, false);
-        bus.on_pins(false, false);
+    fn bb_start(bus: &mut BitBangI2c, plant: &mut ThermalPlant) {
+        bus.on_pins(plant, true, true);
+        bus.on_pins(plant, true, false);
+        bus.on_pins(plant, false, false);
     }
 
-    fn bb_stop(bus: &mut BitBangI2c) {
-        bus.on_pins(false, false);
-        bus.on_pins(true, false);
-        bus.on_pins(true, true);
+    fn bb_stop(bus: &mut BitBangI2c, plant: &mut ThermalPlant) {
+        bus.on_pins(plant, false, false);
+        bus.on_pins(plant, true, false);
+        bus.on_pins(plant, true, true);
     }
 
-    fn bb_write_byte(bus: &mut BitBangI2c, byte: u8) -> bool {
+    fn bb_write_byte(bus: &mut BitBangI2c, plant: &mut ThermalPlant, byte: u8) -> bool {
         for bit in (0..8).rev() {
             let sda = ((byte >> bit) & 1) != 0;
-            bus.on_pins(false, sda);
-            bus.on_pins(true, sda);
-            bus.on_pins(false, sda);
+            bus.on_pins(plant, false, sda);
+            bus.on_pins(plant, true, sda);
+            bus.on_pins(plant, false, sda);
         }
         // Release SDA for ACK bit and sample slave_sda_high on SCL high
-        bus.on_pins(false, true);
-        bus.on_pins(true, true);
+        bus.on_pins(plant, false, true);
+        bus.on_pins(plant, true, true);
         let ack = !bus.slave_sda_high();
-        bus.on_pins(false, true);
+        bus.on_pins(plant, false, true);
         ack
     }
 
-    fn bb_read_byte(bus: &mut BitBangI2c, send_ack: bool) -> u8 {
+    fn bb_read_byte(bus: &mut BitBangI2c, plant: &mut ThermalPlant, send_ack: bool) -> u8 {
         let mut out = 0u8;
         for _ in 0..8 {
-            bus.on_pins(false, true);
-            bus.on_pins(true, true);
+            bus.on_pins(plant, false, true);
+            bus.on_pins(plant, true, true);
             out = (out << 1) | u8::from(bus.slave_sda_high());
-            bus.on_pins(false, true);
+            bus.on_pins(plant, false, true);
         }
         // Master ACK (SDA low) or NACK (SDA high)
-        bus.on_pins(false, !send_ack);
-        bus.on_pins(true, !send_ack);
-        bus.on_pins(false, true);
+        bus.on_pins(plant, false, !send_ack);
+        bus.on_pins(plant, true, !send_ack);
+        bus.on_pins(plant, false, true);
         out
     }
 
     #[test]
     fn bitbang_i2c_reads_fdc1004_device_id_and_self_clears_reset() {
-        let plant = Arc::new(Mutex::new(ThermalPlant::default()));
+        let mut plant = ThermalPlant::default();
         let mut bus = BitBangI2c::new(0);
-        bus.attach(0x50, Box::new(Fdc1004Device::new(plant)));
+        bus.attach(0x50, Box::new(Fdc1004Device::new()));
 
         // Write reg 0xFF (device ID pointer), repeated START, read 2 bytes -> 0x1004
-        bb_start(&mut bus);
-        assert!(bb_write_byte(&mut bus, 0x50 << 1));
-        assert!(bb_write_byte(&mut bus, 0xFF));
-        bb_start(&mut bus);
-        assert!(bb_write_byte(&mut bus, (0x50 << 1) | 1));
-        let hi = bb_read_byte(&mut bus, true);
-        let lo = bb_read_byte(&mut bus, false);
-        bb_stop(&mut bus);
+        bb_start(&mut bus, &mut plant);
+        assert!(bb_write_byte(&mut bus, &mut plant, 0x50 << 1));
+        assert!(bb_write_byte(&mut bus, &mut plant, 0xFF));
+        bb_start(&mut bus, &mut plant);
+        assert!(bb_write_byte(&mut bus, &mut plant, (0x50 << 1) | 1));
+        let hi = bb_read_byte(&mut bus, &mut plant, true);
+        let lo = bb_read_byte(&mut bus, &mut plant, false);
+        bb_stop(&mut bus, &mut plant);
         assert_eq!(u16::from_be_bytes([hi, lo]), 0x1004);
 
         // Write FDC_CONF (0x0C) with RST=1 (0x8000) and verify RST self-clears on readback
-        bb_start(&mut bus);
-        assert!(bb_write_byte(&mut bus, 0x50 << 1));
-        assert!(bb_write_byte(&mut bus, 0x0C));
-        assert!(bb_write_byte(&mut bus, 0x80));
-        assert!(bb_write_byte(&mut bus, 0x00));
-        bb_stop(&mut bus);
+        bb_start(&mut bus, &mut plant);
+        assert!(bb_write_byte(&mut bus, &mut plant, 0x50 << 1));
+        assert!(bb_write_byte(&mut bus, &mut plant, 0x0C));
+        assert!(bb_write_byte(&mut bus, &mut plant, 0x80));
+        assert!(bb_write_byte(&mut bus, &mut plant, 0x00));
+        bb_stop(&mut bus, &mut plant);
 
-        bb_start(&mut bus);
-        assert!(bb_write_byte(&mut bus, 0x50 << 1));
-        assert!(bb_write_byte(&mut bus, 0x0C));
-        bb_start(&mut bus);
-        assert!(bb_write_byte(&mut bus, (0x50 << 1) | 1));
-        let rhi = bb_read_byte(&mut bus, true);
-        let rlo = bb_read_byte(&mut bus, false);
-        bb_stop(&mut bus);
+        bb_start(&mut bus, &mut plant);
+        assert!(bb_write_byte(&mut bus, &mut plant, 0x50 << 1));
+        assert!(bb_write_byte(&mut bus, &mut plant, 0x0C));
+        bb_start(&mut bus, &mut plant);
+        assert!(bb_write_byte(&mut bus, &mut plant, (0x50 << 1) | 1));
+        let rhi = bb_read_byte(&mut bus, &mut plant, true);
+        let rlo = bb_read_byte(&mut bus, &mut plant, false);
+        bb_stop(&mut bus, &mut plant);
         let conf = u16::from_be_bytes([rhi, rlo]);
         assert_eq!(conf & 0x8000, 0);
         assert_eq!(conf & 0x000F, 0x000F);

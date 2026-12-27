@@ -4,13 +4,11 @@
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
 
 use crate::emu::cpu::Bus;
 use crate::emu::devices::{
     ds18b20_rom_id, encode_pod4_cal_info_cbor, DigipotDevice, Ds18b20Sensor, Fdc1004Device,
-    OneWireBus, ShtSensor, TempChannel, ThermalPlant, TmpSensor,
+    OneWireBus, PumpRail, ShtSensor, TempChannel, ThermalPlant, TmpSensor,
 };
 use crate::emu::i2c::{BitBangI2c, StmI2c};
 use crate::emu::onewire::BitBangOneWire;
@@ -514,7 +512,7 @@ impl StmExti {
 pub struct Stm32F0Bus {
     pub flash: Vec<u8>,
     pub sram: Vec<u8>,
-    pub plant: Arc<Mutex<ThermalPlant>>,
+    pub plant: ThermalPlant,
 
     // PPB (SysTick / NVIC / SCB)
     pub syst_csr: u32,
@@ -559,21 +557,19 @@ pub struct Stm32F0Bus {
     pub usart2_tx_count: u64,
     pub i2c1_writes: u64,
 
-    // Closed-loop actuator handles & tach phase accumulators
-    pub pump_wiper_left: Arc<AtomicU8>,
-    pub pump_wiper_right: Arc<AtomicU8>,
+    // Closed-loop fan tach phase accumulators
     pub top_fan_tach_phase: f32,
     pub bot_fan_tach_phase: f32,
 }
 
 impl Default for Stm32F0Bus {
     fn default() -> Self {
-        Self::new(Arc::new(Mutex::new(ThermalPlant::default())))
+        Self::new(ThermalPlant::default())
     }
 }
 
 impl Stm32F0Bus {
-    pub fn new(plant: Arc<Mutex<ThermalPlant>>) -> Self {
+    pub fn new(plant: ThermalPlant) -> Self {
         let mut rcc = HashMap::new();
         rcc.insert(0x00, 0x0000_0083); // HSION | HSIRDY
         rcc.insert(0x34, 0x0000_0003); // HSI14ON | HSI14RDY
@@ -628,8 +624,6 @@ impl Stm32F0Bus {
             exti_writes: Vec::new(),
             usart2_tx_count: 0,
             i2c1_writes: 0,
-            pump_wiper_left: Arc::new(AtomicU8::new(0x40)),
-            pump_wiper_right: Arc::new(AtomicU8::new(0x40)),
             top_fan_tach_phase: 0.0,
             bot_fan_tach_phase: 0.0,
         };
@@ -639,39 +633,46 @@ impl Stm32F0Bus {
 
     /// Wire independent Pod 4 PCB I2C & 1-Wire devices and seed the CBOR `cal_info` flash page.
     pub fn attach_default_pod4_devices(&mut self) {
-        let p = self.plant.clone();
         // 4 independent DS18B20 1-Wire sensors on PB15 (bit-banged 1-Wire bus)
         let rom_l = ds18b20_rom_id(0x01);
         let rom_r = ds18b20_rom_id(0x02);
         let rom_hs = ds18b20_rom_id(0x03);
         let rom_amb = ds18b20_rom_id(0x04);
-        self.bb_onewire.attach(Ds18b20Sensor::new("tempLeft", rom_l, TempChannel::LeftSupply, p.clone()));
-        self.bb_onewire.attach(Ds18b20Sensor::new("tempRight", rom_r, TempChannel::RightSupply, p.clone()));
-        self.bb_onewire.attach(Ds18b20Sensor::new("tempHeatsink", rom_hs, TempChannel::Heatsink, p.clone()));
-        self.bb_onewire.attach(Ds18b20Sensor::new("tempAmbient", rom_amb, TempChannel::HubAmbient, p.clone()));
+        self.bb_onewire.attach(Ds18b20Sensor::new("tempLeft", rom_l, TempChannel::LeftSupply, &self.plant));
+        self.bb_onewire.attach(Ds18b20Sensor::new("tempRight", rom_r, TempChannel::RightSupply, &self.plant));
+        self.bb_onewire.attach(Ds18b20Sensor::new("tempHeatsink", rom_hs, TempChannel::Heatsink, &self.plant));
+        self.bb_onewire.attach(Ds18b20Sensor::new("tempAmbient", rom_amb, TempChannel::HubAmbient, &self.plant));
 
         // Seed STM32 Flash calibration page at 0x0803_F000 with CBOR map
         let cal_cbor = encode_pod4_cal_info_cbor(rom_l, rom_r, rom_hs, rom_amb, 0.84, 0.81);
         let cal_off = (CAL_FLASH_ADDR - FLASH_BASE) as usize;
         self.flash[cal_off..cal_off + cal_cbor.len()].copy_from_slice(&cal_cbor);
 
-        // Bit-banged I2C bus 0 (PB10 SCL / PB11 SDA): FDC1004 capwater, SHT3x condensation, flowrate
-        self.bb_i2c.attach(0x50, Box::new(Fdc1004Device::new(p.clone())));
-        self.bb_i2c.attach(0x44, Box::new(ShtSensor::new(p.clone())));
-        self.bb_i2c.attach(0x48, Box::new(TmpSensor::new("tmp-flow-l", TempChannel::LeftReturn, p.clone())));
-        self.bb_i2c.attach(0x49, Box::new(TmpSensor::new("tmp-flow-r", TempChannel::RightReturn, p.clone())));
+        // Bit-banged I2C bus 0 (PB10 SDA / PB11 SCL): FDC1004 capwater, SHT3x condensation, flowrate
+        self.bb_i2c.attach(0x50, Box::new(Fdc1004Device::new()));
+        self.bb_i2c.attach(0x44, Box::new(ShtSensor::new()));
+        self.bb_i2c.attach(0x48, Box::new(TmpSensor::new("tmp-flow-l", TempChannel::LeftReturn)));
+        self.bb_i2c.attach(0x49, Box::new(TmpSensor::new("tmp-flow-r", TempChannel::RightReturn)));
 
         // Hardware I2C1 / I2C2 devices
-        self.i2c1.attach(0x44, Box::new(ShtSensor::new(p.clone())));
-        self.i2c1.attach(0x50, Box::new(Fdc1004Device::new(p.clone())));
-        self.i2c2.attach(0x44, Box::new(ShtSensor::new(p)));
+        self.i2c1.attach(0x44, Box::new(ShtSensor::new()));
+        self.i2c1.attach(0x50, Box::new(Fdc1004Device::new()));
+        self.i2c2.attach(0x44, Box::new(ShtSensor::new()));
         self.i2c2.attach(
             0x2C,
-            Box::new(DigipotDevice::with_shared("ad5121-l", self.pump_wiper_left.clone())),
+            Box::new(DigipotDevice::for_pump_rail(
+                "ad5121-l",
+                PumpRail::Left,
+                self.plant.left_pump_wiper,
+            )),
         );
         self.i2c2.attach(
             0x2F,
-            Box::new(DigipotDevice::with_shared("ad5121-r", self.pump_wiper_right.clone())),
+            Box::new(DigipotDevice::for_pump_rail(
+                "ad5121-r",
+                PumpRail::Right,
+                self.plant.right_pump_wiper,
+            )),
         );
     }
 
@@ -715,20 +716,18 @@ impl Stm32F0Bus {
         let top_fan = tim_duty(0x4001_2C00, 3).max(tim_duty(0x4000_2000, 0));
 
         // Pumps: PB6 (left) / PB7 (right) + AD5121 digipots
-        let wl = self.pump_wiper_left.load(Ordering::Relaxed);
-        let wr = self.pump_wiper_right.load(Ordering::Relaxed);
+        let wl = self.plant.left_pump_wiper;
+        let wr = self.plant.right_pump_wiper;
         let left_pump = if gpiob_bit(6) || left_drive.abs() > 0.01 || wl != 0x40 { 0.6 } else { 0.0 };
         let right_pump = if gpiob_bit(7) || right_drive.abs() > 0.01 || wr != 0x40 { 0.6 } else { 0.0 };
 
-        if let Ok(mut p) = self.plant.try_lock() {
-            p.left_tec_drive = left_drive;
-            p.right_tec_drive = right_drive;
-            p.left_pump_duty = left_pump;
-            p.right_pump_duty = right_pump;
-            p.top_fan_duty = top_fan;
-            p.bottom_fan_duty = bot_fan;
-            p.step(0.001);
-        }
+        self.plant.left_tec_drive = left_drive;
+        self.plant.right_tec_drive = right_drive;
+        self.plant.left_pump_duty = left_pump;
+        self.plant.right_pump_duty = right_pump;
+        self.plant.top_fan_duty = top_fan;
+        self.plant.bottom_fan_duty = bot_fan;
+        self.plant.step(0.001);
 
         // Exact Pod 4 ADC1 channel map (CHSELR = 0x303FF -> 0..9, 16, 17):
         // CH0=solenoid I, CH3=float valve I, CH4=TEC Left I, CH5=TEC Right I,
@@ -774,7 +773,8 @@ impl Stm32F0Bus {
         // PB15: 1-Wire open-drain (driven low when output mode == 1 and ODR bit == 0)
         let pb15_mode = (moder >> 30) & 3;
         let pb15_low = pb15_mode == 1 && ((odr >> 15) & 1) == 0;
-        self.bb_onewire.on_pin_change(pb15_low, self.total_cycles);
+        self.bb_onewire
+            .on_pin_change(&self.plant, pb15_low, self.total_cycles);
 
         // PB11 (SCL) / PB10 (SDA): Pod 4 bit-banged I2C bus 0 toggles MODER bit 0 (|= 1 low, &= ~1 high)
         // with ODR=0 even after AF init leaves bit 1 set.
@@ -788,7 +788,7 @@ impl Stm32F0Bus {
                 self.pb10_11_trace.push(entry);
             }
         }
-        self.bb_i2c.on_pins(scl_hi, sda_hi);
+        self.bb_i2c.on_pins(&mut self.plant, scl_hi, sda_hi);
     }
 
     pub fn load_bbin(&mut self, bbin: &[u8]) {
@@ -1103,7 +1103,11 @@ impl Stm32F0Bus {
                     // Half-duplex 1-Wire over USART2: BRR >= 1000 is ~9600 baud reset pulse,
                     // BRR < 1000 is ~115200 baud bit slot.
                     let is_reset = self.usart2.brr >= 1000;
-                    let rx = self.onewire.transfer_uart_byte((val & 0xFF) as u8, is_reset);
+                    let rx = self.onewire.transfer_uart_byte(
+                        &self.plant,
+                        (val & 0xFF) as u8,
+                        is_reset,
+                    );
                     self.usart2.push_rx(&[rx]);
                     self.usart2.tx_out.clear();
                 }
@@ -1111,9 +1115,9 @@ impl Stm32F0Bus {
             0x4000_4800 => self.usart3.write(off, val),
             0x4000_5400 => {
                 self.i2c1_writes += 1;
-                self.i2c1.write(off, val);
+                self.i2c1.write(&mut self.plant, off, val);
             }
-            0x4000_5800 => self.i2c2.write(off, val),
+            0x4000_5800 => self.i2c2.write(&mut self.plant, off, val),
             0x4001_2400 => {
                 if self.adc1.write(off, val) {
                     self.service_adc_dma();
@@ -1131,9 +1135,9 @@ impl Stm32F0Bus {
                     0x18 => {
                         if port_idx < 3 {
                             let mask = ((val & 0xFFFF) | ((val >> 16) & 0xFFFF)) as u16;
-                            for pin in 0..16 {
+                            for (pin, count) in self.gpio_pin_toggles[port_idx].iter_mut().enumerate() {
                                 if (mask & (1 << pin)) != 0 {
-                                    self.gpio_pin_toggles[port_idx][pin] += 1;
+                                    *count += 1;
                                 }
                             }
                         }
@@ -1143,9 +1147,9 @@ impl Stm32F0Bus {
                     0x28 => {
                         if port_idx < 3 {
                             let mask = (val & 0xFFFF) as u16;
-                            for pin in 0..16 {
+                            for (pin, count) in self.gpio_pin_toggles[port_idx].iter_mut().enumerate() {
                                 if (mask & (1 << pin)) != 0 {
-                                    self.gpio_pin_toggles[port_idx][pin] += 1;
+                                    *count += 1;
                                 }
                             }
                         }

@@ -14,7 +14,8 @@
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::VecDeque;
-use std::f64::consts::PI;
+
+use super::dsp::{repair_adc_stalls_inplace, Biquad, BUTTERWORTH_4TH_Q1, BUTTERWORTH_4TH_Q2};
 
 const TARGET_FS_HZ: f64 = 50.0;
 const MOTION_HP_HZ: f64 = 5.0;
@@ -31,53 +32,17 @@ const WINDOW_15S_BUCKETS: usize = 4; // 16 seconds
 const MATURE_5M_MIN_BUCKETS: usize = 45; // >= 3 minutes before restlessness guard acts
 
 #[derive(Debug, Clone, Copy)]
-struct BiquadHp {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-    z1: f64,
-    z2: f64,
-}
-
-impl BiquadHp {
-    fn new(fs: f64, fc: f64, q: f64) -> Self {
-        let w0 = 2.0 * PI * (fc / fs).clamp(0.0005, 0.45);
-        let c = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
-        let a0 = 1.0 + alpha;
-        Self {
-            b0: ((1.0 + c) / 2.0) / a0,
-            b1: (-(1.0 + c)) / a0,
-            b2: ((1.0 + c) / 2.0) / a0,
-            a1: (-2.0 * c) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn process(&mut self, x: f64) -> f64 {
-        let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
-        y
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
 struct Hp4 {
-    s1: BiquadHp,
-    s2: BiquadHp,
+    s1: Biquad,
+    s2: Biquad,
     dc_anchor: Option<f64>,
 }
 
 impl Hp4 {
     fn new(fs: f64, fc: f64) -> Self {
         Self {
-            s1: BiquadHp::new(fs, fc, 0.5412),
-            s2: BiquadHp::new(fs, fc, 1.3066),
+            s1: Biquad::highpass(fs, fc, BUTTERWORTH_4TH_Q1),
+            s2: Biquad::highpass(fs, fc, BUTTERWORTH_4TH_Q2),
             dc_anchor: None,
         }
     }
@@ -88,36 +53,8 @@ impl Hp4 {
     }
 }
 
-/// Linearly interpolate across finite step-jump ADC freezes (`40..400 ms` at 50 Hz) so Pod 4's
-/// 1.00 Hz `lps` Sensor MCU stalls don't ring the 5 Hz high-pass filter.
 fn repair_stalls_inplace(buf: &mut [f64]) {
-    let n = buf.len();
-    if n < 3 {
-        return;
-    }
-    let mut i = 1usize;
-    while i < n {
-        if (buf[i] - buf[i - 1]).abs() <= 1e-6 {
-            let start_val = buf[i - 1];
-            let mut j = i;
-            while j < n && (buf[j] - start_val).abs() <= 1e-6 {
-                j += 1;
-            }
-            let run_len = j - i;
-            if j < n && run_len <= 20 {
-                let end_val = buf[j];
-                if (end_val - start_val).abs() > 1.0 {
-                    let span = (j - (i - 1)) as f64;
-                    for k in i..j {
-                        buf[k] = start_val + (end_val - start_val) * ((k - (i - 1)) as f64) / span;
-                    }
-                }
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
+    let _ = repair_adc_stalls_inplace(buf);
 }
 
 pub struct MotionTracker {
@@ -287,6 +224,7 @@ impl MotionTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
 
     #[test]
     fn distinguishes_calm_breathing_from_tossing_and_rejects_partner_roll() {
@@ -330,11 +268,12 @@ mod tests {
         );
 
         // Own active tossing (800k amp @ 6 Hz) scores high!
-        let mut own_toss = vec![0.0; 200];
-        for i in 0..200 {
-            let t = i as f64 / 200.0;
-            own_toss[i] = 800_000.0 * (2.0 * PI * 6.0 * t).sin();
-        }
+        let own_toss: Vec<f64> = (0..200)
+            .map(|i| {
+                let t = i as f64 / 200.0;
+                800_000.0 * (2.0 * std::f64::consts::PI * 6.0 * t).sin()
+            })
+            .collect();
         for _ in 0..20 {
             tr.push_with_partner(&own_toss, &empty, 200);
         }

@@ -3,476 +3,535 @@
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
 use tokio::time;
 
-use crate::autopilot::{AdaptiveInputs, AdaptiveSideState};
+use crate::autopilot::{AdaptiveInputs, AdaptiveSideState, SleepStage};
 use crate::config::{AlarmConfig, Config, DaySchedule, ScheduleMode, Side};
 use crate::sessions::{save_session_atomic, SessionAccumulator, SessionSample};
-use crate::state::AppState;
+use crate::state::{AppState, StateSnapshot};
 
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
-        let mut fired_minute_keys: HashSet<String> = HashSet::new();
-        let mut fired_precool_keys: HashSet<String> = HashSet::new();
-        let mut last_minute_stamp = String::new();
-        let (l_cp, r_cp) = state.initial_adaptive_checkpoints().await;
-        let boot_now = Utc::now();
-        let mut adaptive_states = [
-            AdaptiveSideState::from_checkpoint(l_cp, boot_now),
-            AdaptiveSideState::from_checkpoint(r_cp, boot_now),
-        ];
-        let mut last_adaptive_cmd: [Option<(bool, Option<f32>)>; 2] = [None, None];
-        let mut session_acc = [SessionAccumulator::default(), SessionAccumulator::default()];
-        let sessions_dir = state.sessions_dir().await;
-        let mut tick_count: u64 = 0;
+        let mut runner = SchedulerRunner::new(state).await;
         let mut tick = time::interval(Duration::from_secs(5));
-
         loop {
             tick.tick().await;
-            tick_count = tick_count.wrapping_add(1);
-            let snap = state.snapshot().await;
-            let tz = snap.config.tz();
-            let now_utc = Utc::now();
-            let local = now_utc.with_timezone(&tz);
-            let hhmm = format!("{:02}:{:02}", local.hour(), local.minute());
-            let minute_stamp = format!("{}-{:02}-{:02} {}", local.year(), local.month(), local.day(), hhmm);
+            runner.tick().await;
+        }
+    });
+}
 
-            if minute_stamp != last_minute_stamp {
-                fired_minute_keys.clear();
-                last_minute_stamp = minute_stamp.clone();
+struct SchedulerRunner {
+    state: AppState,
+    sessions_dir: PathBuf,
+    fired_minute_keys: HashSet<String>,
+    fired_precool_keys: HashSet<String>,
+    last_minute_stamp: String,
+    adaptive_states: [AdaptiveSideState; 2],
+    last_adaptive_cmd: [Option<(bool, Option<f32>)>; 2],
+    session_acc: [SessionAccumulator; 2],
+    tick_count: u64,
+}
+
+impl SchedulerRunner {
+    async fn new(state: AppState) -> Self {
+        let (l_cp, r_cp) = state.initial_adaptive_checkpoints().await;
+        let boot_now = Utc::now();
+        let sessions_dir = state.sessions_dir().await;
+        Self {
+            state,
+            sessions_dir,
+            fired_minute_keys: HashSet::new(),
+            fired_precool_keys: HashSet::new(),
+            last_minute_stamp: String::new(),
+            adaptive_states: [
+                AdaptiveSideState::from_checkpoint(l_cp, boot_now),
+                AdaptiveSideState::from_checkpoint(r_cp, boot_now),
+            ],
+            last_adaptive_cmd: [None, None],
+            session_acc: [SessionAccumulator::default(), SessionAccumulator::default()],
+            tick_count: 0,
+        }
+    }
+
+    async fn tick(&mut self) {
+        self.tick_count = self.tick_count.wrapping_add(1);
+        let snap = self.state.snapshot().await;
+        let tz = snap.config.tz();
+        let now_utc = Utc::now();
+        let local = now_utc.with_timezone(&tz);
+        let hhmm = format!("{:02}:{:02}", local.hour(), local.minute());
+        let minute_stamp = format!(
+            "{}-{:02}-{:02} {}",
+            local.year(),
+            local.month(),
+            local.day(),
+            hhmm
+        );
+
+        if minute_stamp != self.last_minute_stamp {
+            self.fired_minute_keys.clear();
+            self.last_minute_stamp = minute_stamp.clone();
+        }
+
+        // 0. Low-wear in-RAM nightly sleep session accumulator (sampled every 30s, flushed ONCE on exit)
+        if self.tick_count.is_multiple_of(6) {
+            self.step_sessions(&snap, now_utc, tz);
+        }
+
+        // Pause scheduled priming & thermal transitions while a thermal benchmark owns the loop.
+        if self.state.is_benchmark_active().await {
+            return;
+        }
+
+        // 1. Daily priming
+        if snap.config.prime.enabled && snap.config.prime.time == hhmm {
+            let key = format!("prime:{minute_stamp}");
+            if self.fired_minute_keys.insert(key) {
+                tracing::info!(time = %hhmm, "Triggering scheduled daily prime");
+                self.state.trigger_prime().await;
             }
+        }
 
-            // 0. Low-wear in-RAM nightly sleep session accumulator (sampled every 30s, flushed ONCE on exit)
-            if tick_count % 6 == 0 {
-                for (idx, side) in [Side::Left, Side::Right].into_iter().enumerate() {
-                    let side_cfg = snap.config.side(side);
-                    let side_rt = match side {
-                        Side::Left => &snap.left,
-                        Side::Right => &snap.right,
-                    };
-                    let mode_str = match side_cfg.schedule_mode {
-                        ScheduleMode::Fixed => "fixed",
-                        ScheduleMode::Adaptive => "adaptive",
-                    };
-                    if let Some(summary) = session_acc[idx].update(SessionSample {
+        // 2. Per-side schedules & alarms (with dual-zone heatsink stagger + warm-room lead)
+        let ambient_f = snap.hardware.ambient.as_ref().map(|a| a.temp_f);
+        let precool_plans =
+            compute_precool_plans(&snap.config, local.weekday(), now_utc, ambient_f);
+        if self.fired_precool_keys.len() > 16 {
+            self.fired_precool_keys.clear();
+        }
+
+        for (idx, side) in [Side::Left, Side::Right].into_iter().enumerate() {
+            self.step_side(
+                idx,
+                side,
+                &snap,
+                now_utc,
+                local,
+                &hhmm,
+                &minute_stamp,
+                ambient_f,
+                &precool_plans[idx],
+            )
+            .await;
+        }
+    }
+
+    fn step_sessions(&mut self, snap: &StateSnapshot, now_utc: DateTime<Utc>, tz: chrono_tz::Tz) {
+        for (idx, side) in [Side::Left, Side::Right].into_iter().enumerate() {
+            let side_cfg = snap.config.side(side);
+            let side_rt = match side {
+                Side::Left => &snap.left,
+                Side::Right => &snap.right,
+            };
+            let mode_str = match side_cfg.schedule_mode {
+                ScheduleMode::Fixed => "fixed",
+                ScheduleMode::Adaptive => "adaptive",
+            };
+            if let Some(summary) = self.session_acc[idx].update(SessionSample {
+                now_utc,
+                local_tz: tz,
+                side,
+                name: &side_cfg.name,
+                present: side_rt.present,
+                heart_rate_bpm: side_rt.heart_rate_bpm,
+                hrv_rmssd_ms: side_rt.hrv_rmssd_ms,
+                breathing_rate_rpm: side_rt.breathing_rate_rpm,
+                motion_index: side_rt.motion_index,
+                target_temp_f: side_rt.target_temp_f,
+                water_temp_f: side_rt.current_temp_f,
+                adaptive_phase: side_rt.adaptive_phase.as_deref(),
+                schedule_mode: mode_str,
+            }) {
+                match save_session_atomic(&self.sessions_dir, &summary) {
+                    Ok(path) => tracing::info!(
+                        side = side.as_str(),
+                        mins = summary.in_bed_minutes,
+                        hr = ?summary.hr_avg_bpm,
+                        br = ?summary.breathing_avg_rpm,
+                        path = %path.display(),
+                        "Saved nightly sleep session summary"
+                    ),
+                    Err(e) => tracing::warn!(
+                        side = side.as_str(),
+                        error = %e,
+                        "Failed to save nightly sleep session summary"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn step_side(
+        &mut self,
+        idx: usize,
+        side: Side,
+        snap: &StateSnapshot,
+        now_utc: DateTime<Utc>,
+        local: DateTime<chrono_tz::Tz>,
+        hhmm: &str,
+        minute_stamp: &str,
+        ambient_f: Option<f32>,
+        precool: &PreCoolPlan,
+    ) {
+        let side_cfg = snap.config.side(side);
+        let side_rt = match side {
+            Side::Left => &snap.left,
+            Side::Right => &snap.right,
+        };
+        if side_cfg.away {
+            self.adaptive_states[idx].reset();
+            self.last_adaptive_cmd[idx] = None;
+            self.state.clear_adaptive_meta(side).await;
+            self.state.save_adaptive_checkpoint(side, None).await;
+            return;
+        }
+        let Some(day_sched) = side_cfg.schedule_for(local.weekday()) else {
+            return;
+        };
+        if !day_sched.enabled
+            && !(side_cfg.schedule_mode == ScheduleMode::Adaptive
+                && self.adaptive_states[idx].is_active())
+        {
+            self.adaptive_states[idx].reset();
+            self.last_adaptive_cmd[idx] = None;
+            self.state.clear_adaptive_meta(side).await;
+            return;
+        }
+
+        let skip_sched = side_cfg
+            .overrides
+            .skip_schedule_until
+            .map(|until| now_utc < until)
+            .unwrap_or(false);
+
+        let mut sched_set_temp = false;
+        if skip_sched {
+            self.adaptive_states[idx].reset();
+            self.last_adaptive_cmd[idx] = None;
+            self.state.clear_adaptive_meta(side).await;
+        } else {
+            match side_cfg.schedule_mode {
+                ScheduleMode::Fixed => {
+                    self.adaptive_states[idx].reset();
+                    self.last_adaptive_cmd[idx] = None;
+                    self.state.save_adaptive_checkpoint(side, None).await;
+                    if day_sched.enabled {
+                        if let Some(rel_min) = evaluate_precool_window(
+                            &day_sched.power_on,
+                            hhmm,
+                            precool.total_lead_mins,
+                        ) {
+                            let nominal_dt =
+                                local - chrono::Duration::minutes(i64::from(rel_min));
+                            let pkey = format!(
+                                "precool:{}:{}-{:02}-{:02} {}",
+                                side.as_str(),
+                                nominal_dt.year(),
+                                nominal_dt.month(),
+                                nominal_dt.day(),
+                                day_sched.power_on
+                            );
+                            let manual_off_recently = side_rt
+                                .manual_off_at
+                                .map(|t| {
+                                    now_utc - t
+                                        < chrono::Duration::minutes(
+                                            i64::from(precool.total_lead_mins) + 5,
+                                        )
+                                })
+                                .unwrap_or(false);
+                            let skip_early =
+                                rel_min < 0 && (side_rt.is_on || manual_off_recently);
+                            if !skip_early && self.fired_precool_keys.insert(pkey) {
+                                tracing::info!(
+                                    side = side.as_str(),
+                                    target_f = day_sched.on_temp_f,
+                                    time = %hhmm,
+                                    nominal = %day_sched.power_on,
+                                    lead_mins = precool.total_lead_mins,
+                                    reason = ?precool.reason,
+                                    "Applying scheduled bedtime power-on"
+                                );
+                                self.state
+                                    .set_side_thermal(side, Some(true), Some(day_sched.on_temp_f))
+                                    .await;
+                                sched_set_temp = true;
+                            }
+                        }
+                        if let Some((on, temp_f)) = evaluate_schedule_points_or_off(day_sched, hhmm)
+                        {
+                            let key = format!("sched:{}:{minute_stamp}", side.as_str());
+                            if self.fired_minute_keys.insert(key) {
+                                tracing::info!(
+                                    side = side.as_str(),
+                                    enabled = on,
+                                    ?temp_f,
+                                    time = %hhmm,
+                                    "Applying scheduled thermal step"
+                                );
+                                self.state.set_side_thermal(side, Some(on), temp_f).await;
+                                if temp_f.is_some() {
+                                    sched_set_temp = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                ScheduleMode::Adaptive => {
+                    let active_ext = side_rt
+                        .external_autopilot
+                        .as_ref()
+                        .filter(|e| e.expires_at > now_utc);
+                    if side_rt.external_autopilot.is_some() && active_ext.is_none() {
+                        self.state.clear_external_autopilot(side).await;
+                    }
+                    let manual_delta_f = self.state.take_manual_temp_delta(side).await;
+                    let dec = self.adaptive_states[idx].step(AdaptiveInputs {
+                        cfg: &side_cfg.adaptive,
                         now_utc,
-                        local_tz: tz,
-                        side,
-                        name: &side_cfg.name,
+                        local_hhmm: hhmm,
+                        power_off_hhmm: &day_sched.power_off,
+                        day_enabled: day_sched.enabled,
                         present: side_rt.present,
-                        heart_rate_bpm: side_rt.heart_rate_bpm,
-                        hrv_rmssd_ms: side_rt.hrv_rmssd_ms,
-                        breathing_rate_rpm: side_rt.breathing_rate_rpm,
-                        motion_index: side_rt.motion_index,
-                        target_temp_f: side_rt.target_temp_f,
-                        water_temp_f: side_rt.current_temp_f,
-                        adaptive_phase: side_rt.adaptive_phase.as_deref(),
-                        schedule_mode: mode_str,
-                    }) {
-                        match save_session_atomic(&sessions_dir, &summary) {
-                            Ok(path) => tracing::info!(
+                        restlessness_5m: side_rt.restlessness_5m.unwrap_or(0.0),
+                        motion_mature_5m: side_rt.motion_mature_5m,
+                        fresh_hr_bpm: side_rt.fresh_hr_bpm,
+                        fresh_hr_seq: side_rt.fresh_hr_seq,
+                        fresh_br_rpm: side_rt.fresh_br_rpm,
+                        fresh_br_r: side_rt.fresh_br_r,
+                        fresh_br_seq: side_rt.fresh_br_seq,
+                        ambient_f,
+                        ambient_humidity_pct: snap
+                            .hardware
+                            .ambient
+                            .as_ref()
+                            .map(|a| a.humidity_pct),
+                        thermal_wake_active: side_rt.thermal_wake_active,
+                        wake_ended_gen: side_rt.wake_ended_gen,
+                        manual_off_at: side_rt.manual_off_at,
+                        manual_delta_f,
+                        external_offset_f: active_ext.map(|e| e.offset_f).unwrap_or(0.0),
+                        external_stage: active_ext
+                            .and_then(|e| e.stage.as_deref())
+                            .and_then(SleepStage::parse),
+                        external_reason: active_ext.and_then(|e| e.reason.as_deref()),
+                        prep_lead_mins: precool.total_lead_mins,
+                        prep_lead_reason: precool.reason.as_deref(),
+                    });
+                    self.state.update_adaptive_meta(side, &dec).await;
+                    self.state
+                        .save_adaptive_checkpoint(side, self.adaptive_states[idx].checkpoint())
+                        .await;
+                    if dec.power_off {
+                        let cmd = Some((false, None));
+                        if self.last_adaptive_cmd[idx] != cmd {
+                            self.last_adaptive_cmd[idx] = cmd;
+                            tracing::info!(
                                 side = side.as_str(),
-                                mins = summary.in_bed_minutes,
-                                hr = ?summary.hr_avg_bpm,
-                                br = ?summary.breathing_avg_rpm,
-                                path = %path.display(),
-                                "Saved nightly sleep session summary"
-                            ),
-                            Err(e) => tracing::warn!(
+                                reason = ?dec.reason,
+                                "Adaptive schedule turning side off"
+                            );
+                            self.state.set_side_thermal(side, Some(false), None).await;
+                        }
+                    } else if dec.power_on {
+                        let cmd = Some((true, dec.target_temp_f));
+                        if self.last_adaptive_cmd[idx] != cmd {
+                            self.last_adaptive_cmd[idx] = cmd;
+                            tracing::info!(
                                 side = side.as_str(),
-                                error = %e,
-                                "Failed to save nightly sleep session summary"
-                            ),
-                        }
-                    }
-                }
-            }
-
-            // Pause scheduled priming & thermal transitions while a thermal benchmark owns the loop.
-            if state.is_benchmark_active().await {
-                continue;
-            }
-
-            // 1. Daily priming
-            if snap.config.prime.enabled && snap.config.prime.time == hhmm {
-                let key = format!("prime:{minute_stamp}");
-                if fired_minute_keys.insert(key) {
-                    tracing::info!(time = %hhmm, "Triggering scheduled daily prime");
-                    state.trigger_prime().await;
-                }
-            }
-
-            // 2. Per-side schedules & alarms (with dual-zone heatsink stagger + warm-room lead)
-            let ambient_f = snap.hardware.ambient.as_ref().map(|a| a.temp_f);
-            let precool_plans =
-                compute_precool_plans(&snap.config, local.weekday(), now_utc, ambient_f);
-            if fired_precool_keys.len() > 16 {
-                fired_precool_keys.clear();
-            }
-
-            for (idx, side) in [Side::Left, Side::Right].into_iter().enumerate() {
-                let side_cfg = snap.config.side(side);
-                let side_rt = match side {
-                    Side::Left => &snap.left,
-                    Side::Right => &snap.right,
-                };
-                let precool = &precool_plans[idx];
-                if side_cfg.away {
-                    adaptive_states[idx].reset();
-                    last_adaptive_cmd[idx] = None;
-                    state.clear_adaptive_meta(side).await;
-                    state.save_adaptive_checkpoint(side, None).await;
-                    continue;
-                }
-                let Some(day_sched) = side_cfg.schedule_for(local.weekday()) else {
-                    continue;
-                };
-                if !day_sched.enabled
-                    && !(side_cfg.schedule_mode == ScheduleMode::Adaptive
-                        && adaptive_states[idx].is_active())
-                {
-                    adaptive_states[idx].reset();
-                    last_adaptive_cmd[idx] = None;
-                    state.clear_adaptive_meta(side).await;
-                    continue;
-                }
-
-                let skip_sched = side_cfg
-                    .overrides
-                    .skip_schedule_until
-                    .map(|until| now_utc < until)
-                    .unwrap_or(false);
-
-                let mut sched_set_temp = false;
-                if skip_sched {
-                    adaptive_states[idx].reset();
-                    last_adaptive_cmd[idx] = None;
-                    state.clear_adaptive_meta(side).await;
-                } else {
-                    match side_cfg.schedule_mode {
-                        ScheduleMode::Fixed => {
-                            adaptive_states[idx].reset();
-                            last_adaptive_cmd[idx] = None;
-                            state.save_adaptive_checkpoint(side, None).await;
-                            if day_sched.enabled {
-                                // First check shifted/staggered bedtime power-on window (latched once
-                                // per nominal start so ambient jitter never double-fires or misses).
-                                if let Some(rel_min) = evaluate_precool_window(
-                                    &day_sched.power_on,
-                                    &hhmm,
-                                    precool.total_lead_mins,
-                                ) {
-                                    let nominal_dt =
-                                        local - chrono::Duration::minutes(i64::from(rel_min));
-                                    let pkey = format!(
-                                        "precool:{}:{}-{:02}-{:02} {}",
-                                        side.as_str(),
-                                        nominal_dt.year(),
-                                        nominal_dt.month(),
-                                        nominal_dt.day(),
-                                        day_sched.power_on
-                                    );
-                                    let manual_off_recently = side_rt
-                                        .manual_off_at
-                                        .map(|t| {
-                                            now_utc - t
-                                                < chrono::Duration::minutes(
-                                                    i64::from(precool.total_lead_mins) + 5,
-                                                )
-                                        })
-                                        .unwrap_or(false);
-                                    let skip_early =
-                                        rel_min < 0 && (side_rt.is_on || manual_off_recently);
-                                    if !skip_early && fired_precool_keys.insert(pkey) {
-                                        tracing::info!(
-                                            side = side.as_str(),
-                                            target_f = day_sched.on_temp_f,
-                                            time = %hhmm,
-                                            nominal = %day_sched.power_on,
-                                            lead_mins = precool.total_lead_mins,
-                                            reason = ?precool.reason,
-                                            "Applying scheduled bedtime power-on"
-                                        );
-                                        state
-                                            .set_side_thermal(
-                                                side,
-                                                Some(true),
-                                                Some(day_sched.on_temp_f),
-                                            )
-                                            .await;
-                                        sched_set_temp = true;
-                                    }
-                                }
-                                // Exact-minute power-off & intermediate schedule points.
-                                if let Some((on, temp_f)) =
-                                    evaluate_schedule_points_or_off(day_sched, &hhmm)
-                                {
-                                    let key = format!("sched:{}:{minute_stamp}", side.as_str());
-                                    if fired_minute_keys.insert(key) {
-                                        tracing::info!(
-                                            side = side.as_str(),
-                                            enabled = on,
-                                            ?temp_f,
-                                            time = %hhmm,
-                                            "Applying scheduled thermal step"
-                                        );
-                                        state.set_side_thermal(side, Some(on), temp_f).await;
-                                        if temp_f.is_some() {
-                                            sched_set_temp = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        ScheduleMode::Adaptive => {
-                            let active_ext = side_rt
-                                .external_autopilot
-                                .as_ref()
-                                .filter(|e| e.expires_at > now_utc);
-                            if side_rt.external_autopilot.is_some() && active_ext.is_none() {
-                                state.clear_external_autopilot(side).await;
-                            }
-                            let manual_delta_f = state.take_manual_temp_delta(side).await;
-                            let dec = adaptive_states[idx].step(AdaptiveInputs {
-                                cfg: &side_cfg.adaptive,
-                                now_utc,
-                                local_hhmm: &hhmm,
-                                power_off_hhmm: &day_sched.power_off,
-                                day_enabled: day_sched.enabled,
-                                present: side_rt.present,
-                                restlessness_5m: side_rt.restlessness_5m.unwrap_or(0.0),
-                                motion_mature_5m: side_rt.motion_mature_5m,
-                                fresh_hr_bpm: side_rt.fresh_hr_bpm,
-                                fresh_hr_seq: side_rt.fresh_hr_seq,
-                                fresh_br_rpm: side_rt.fresh_br_rpm,
-                                fresh_br_r: side_rt.fresh_br_r,
-                                fresh_br_seq: side_rt.fresh_br_seq,
-                                ambient_f,
-                                ambient_humidity_pct: snap
-                                    .hardware
-                                    .ambient
-                                    .as_ref()
-                                    .map(|a| a.humidity_pct),
-                                thermal_wake_active: side_rt.thermal_wake_active,
-                                wake_ended_gen: side_rt.wake_ended_gen,
-                                manual_off_at: side_rt.manual_off_at,
-                                manual_delta_f,
-                                external_offset_f: active_ext.map(|e| e.offset_f).unwrap_or(0.0),
-                                external_stage: active_ext
-                                    .and_then(|e| e.stage.as_deref())
-                                    .and_then(crate::autopilot::SleepStage::from_str),
-                                external_reason: active_ext.and_then(|e| e.reason.as_deref()),
-                                prep_lead_mins: precool.total_lead_mins,
-                                prep_lead_reason: precool.reason.as_deref(),
-                            });
-                            state.update_adaptive_meta(side, &dec).await;
-                            state
-                                .save_adaptive_checkpoint(side, adaptive_states[idx].checkpoint())
+                                phase = ?dec.phase,
+                                target = ?dec.target_temp_f,
+                                reason = ?dec.reason,
+                                "Applying adaptive thermal step"
+                            );
+                            self.state
+                                .set_side_thermal(side, Some(true), dec.target_temp_f)
                                 .await;
-                            if dec.power_off {
-                                let cmd = Some((false, None));
-                                if last_adaptive_cmd[idx] != cmd {
-                                    last_adaptive_cmd[idx] = cmd;
-                                    tracing::info!(
-                                        side = side.as_str(),
-                                        reason = ?dec.reason,
-                                        "Adaptive schedule turning side off"
-                                    );
-                                    state.set_side_thermal(side, Some(false), None).await;
-                                }
-                            } else if dec.power_on {
-                                let cmd = Some((true, dec.target_temp_f));
-                                if last_adaptive_cmd[idx] != cmd {
-                                    last_adaptive_cmd[idx] = cmd;
-                                    tracing::info!(
-                                        side = side.as_str(),
-                                        phase = ?dec.phase,
-                                        target = ?dec.target_temp_f,
-                                        reason = ?dec.reason,
-                                        "Applying adaptive thermal step"
-                                    );
-                                    state
-                                        .set_side_thermal(side, Some(true), dec.target_temp_f)
-                                        .await;
-                                    if dec.target_temp_f.is_some() {
-                                        sched_set_temp = true;
-                                    }
-                                }
-                            } else if !adaptive_states[idx].is_active() {
-                                last_adaptive_cmd[idx] = None;
+                            if dec.target_temp_f.is_some() {
+                                sched_set_temp = true;
                             }
                         }
+                    } else if !self.adaptive_states[idx].is_active() {
+                        self.last_adaptive_cmd[idx] = None;
                     }
                 }
+            }
+        }
 
-                let skip_alarm = side_cfg
-                    .overrides
-                    .skip_alarm_until
-                    .map(|until| now_utc < until)
-                    .unwrap_or(false);
-
-                if !skip_alarm && day_sched.alarm.enabled {
-                    let effective_alarm_time = side_cfg
+        let skip_alarm = side_cfg
+            .overrides
+            .skip_alarm_until
+            .map(|until| now_utc < until)
+            .unwrap_or(false);
+        if !skip_alarm && day_sched.alarm.enabled {
+            let effective_alarm_time = side_cfg
+                .overrides
+                .alarm_time_override
+                .as_deref()
+                .filter(|_| {
+                    side_cfg
                         .overrides
-                        .alarm_time_override
-                        .as_deref()
-                        .filter(|_| {
-                            side_cfg
-                                .overrides
-                                .alarm_override_expires
-                                .map(|exp| now_utc < exp)
-                                .unwrap_or(true)
-                        })
-                        .unwrap_or(day_sched.alarm.time.as_str());
+                        .alarm_override_expires
+                        .map(|exp| now_utc < exp)
+                        .unwrap_or(true)
+                })
+                .unwrap_or(day_sched.alarm.time.as_str());
+            self.step_alarm(
+                side,
+                day_sched,
+                effective_alarm_time,
+                side_rt.present,
+                sched_set_temp,
+                local,
+                hhmm,
+                minute_stamp,
+            )
+            .await;
+        }
+    }
 
-                    // 2a. Native Thermal Wake Alarm (smooth lead-in ramp + peak + post-wake hold)
-                    if day_sched.alarm.thermal_wake {
-                        if let Some((prelim_action, rel_min)) = evaluate_thermal_wake(
+    #[allow(clippy::too_many_arguments)]
+    async fn step_alarm(
+        &mut self,
+        side: Side,
+        day_sched: &DaySchedule,
+        effective_alarm_time: &str,
+        present: bool,
+        sched_set_temp: bool,
+        local: DateTime<chrono_tz::Tz>,
+        hhmm: &str,
+        minute_stamp: &str,
+    ) {
+        // 2a. Native Thermal Wake Alarm (smooth lead-in ramp + peak + post-wake hold)
+        if day_sched.alarm.thermal_wake {
+            if let Some((prelim_action, rel_min)) = evaluate_thermal_wake(
+                &day_sched.alarm,
+                effective_alarm_time,
+                hhmm,
+                day_sched.on_temp_f,
+            ) {
+                let alarm_dt = local - chrono::Duration::minutes(i64::from(rel_min));
+                let alarm_key = format!(
+                    "{}-{:02}-{:02} {}",
+                    alarm_dt.year(),
+                    alarm_dt.month(),
+                    alarm_dt.day(),
+                    effective_alarm_time
+                );
+                if !self.state.is_wake_dismissed(side, &alarm_key).await {
+                    let wake_tick_key = format!("twake:{}:{minute_stamp}", side.as_str());
+                    if self.fired_minute_keys.insert(wake_tick_key) {
+                        let start_f = self
+                            .state
+                            .wake_start_temp(side, &alarm_key, day_sched.on_temp_f)
+                            .await;
+                        let action = evaluate_thermal_wake(
                             &day_sched.alarm,
                             effective_alarm_time,
-                            &hhmm,
-                            day_sched.on_temp_f,
-                        ) {
-                            let alarm_dt = local - chrono::Duration::minutes(i64::from(rel_min));
-                            let alarm_key = format!(
-                                "{}-{:02}-{:02} {}",
-                                alarm_dt.year(),
-                                alarm_dt.month(),
-                                alarm_dt.day(),
-                                effective_alarm_time
-                            );
-                            if !state.is_wake_dismissed(side, &alarm_key).await {
-                                let wake_tick_key =
-                                    format!("twake:{}:{minute_stamp}", side.as_str());
-                                if fired_minute_keys.insert(wake_tick_key) {
-                                    let start_f = state
-                                        .wake_start_temp(side, &alarm_key, day_sched.on_temp_f)
-                                        .await;
-                                    let action = evaluate_thermal_wake(
-                                        &day_sched.alarm,
-                                        effective_alarm_time,
-                                        &hhmm,
-                                        start_f,
-                                    )
-                                    .map(|(a, _)| a)
-                                    .unwrap_or(prelim_action);
-                                    match action {
-                                        ThermalWakeAction::Ramp { temp_f } => {
-                                            tracing::info!(
-                                                side = side.as_str(),
-                                                time = %hhmm,
-                                                alarm = %effective_alarm_time,
-                                                temp_f,
-                                                "Thermal wake ramp step"
-                                            );
-                                            state
-                                                .apply_thermal_wake_step(
-                                                    side,
-                                                    &alarm_key,
-                                                    "ramp",
-                                                    Some(temp_f),
-                                                )
-                                                .await;
-                                        }
-                                        ThermalWakeAction::Peak { temp_f } => {
-                                            tracing::info!(
-                                                side = side.as_str(),
-                                                time = %hhmm,
-                                                temp_f,
-                                                "Thermal wake peak reached"
-                                            );
-                                            state
-                                                .apply_thermal_wake_step(
-                                                    side,
-                                                    &alarm_key,
-                                                    "hold",
-                                                    Some(temp_f),
-                                                )
-                                                .await;
-                                        }
-                                        ThermalWakeAction::Hold => {
-                                            state
-                                                .apply_thermal_wake_step(
-                                                    side,
-                                                    &alarm_key,
-                                                    "hold",
-                                                    None,
-                                                )
-                                                .await;
-                                        }
-                                        ThermalWakeAction::Finish => {
-                                            tracing::info!(
-                                                side = side.as_str(),
-                                                time = %hhmm,
-                                                "Thermal wake hold finished; turning side off"
-                                            );
-                                            state.end_thermal_wake(side, true, false).await;
-                                        }
-                                    }
-                                }
+                            hhmm,
+                            start_f,
+                        )
+                        .map(|(a, _)| a)
+                        .unwrap_or(prelim_action);
+                        match action {
+                            ThermalWakeAction::Ramp { temp_f } => {
+                                tracing::info!(
+                                    side = side.as_str(),
+                                    time = %hhmm,
+                                    alarm = %effective_alarm_time,
+                                    temp_f,
+                                    "Thermal wake ramp step"
+                                );
+                                self.state
+                                    .apply_thermal_wake_step(side, &alarm_key, "ramp", Some(temp_f))
+                                    .await;
                             }
-                        }
-                    }
-
-                    // 2b. Multi-wave vibration alarm (wave 1 at effective_alarm_time, follow-up
-                    // waves every repeat_interval_minutes until dismissed or bed exit).
-                    if let Some((wave, rel_min)) =
-                        evaluate_alarm_wave(&day_sched.alarm, effective_alarm_time, &hhmm)
-                    {
-                        let alarm_dt = local - chrono::Duration::minutes(i64::from(rel_min));
-                        let alarm_key = format!(
-                            "{}-{:02}-{:02} {}",
-                            alarm_dt.year(),
-                            alarm_dt.month(),
-                            alarm_dt.day(),
-                            effective_alarm_time
-                        );
-                        let dismissed = state.is_alarm_dismissed(side, &alarm_key).await;
-                        // Wave 1 always fires; follow-up waves stop automatically if dismissed or out of bed.
-                        let allow_wave = !dismissed && (wave == 1 || side_rt.present);
-                        if allow_wave {
-                            let key = format!("alarm:{}:{minute_stamp}", side.as_str());
-                            if fired_minute_keys.insert(key) {
-                                // Legacy non-thermal-wake mode: apply alarm.temp_f on wave 1 unless
-                                // a schedule point explicitly owns this exact minute.
-                                if wave == 1 && !day_sched.alarm.thermal_wake && !sched_set_temp {
-                                    if let Some(alarm_temp) = day_sched.alarm.temp_f {
-                                        state
-                                            .set_side_thermal(side, Some(true), Some(alarm_temp))
-                                            .await;
-                                    }
-                                }
-                                if day_sched.alarm.intensity > 0 {
-                                    let total_waves = day_sched.alarm.repeat_count.clamp(1, 8);
-                                    state.mark_alarm_wave_active(side, &alarm_key).await;
-                                    tracing::info!(
-                                        side = side.as_str(),
-                                        time = %hhmm,
-                                        wave,
-                                        total_waves,
-                                        intensity = day_sched.alarm.intensity,
-                                        "Triggering scheduled vibration alarm"
-                                    );
-                                    state
-                                        .trigger_vibrate(
-                                            side,
-                                            day_sched.alarm.intensity,
-                                            day_sched.alarm.pattern,
-                                            day_sched.alarm.duration_secs,
-                                            true,
-                                        )
-                                        .await;
-                                }
+                            ThermalWakeAction::Peak { temp_f } => {
+                                tracing::info!(
+                                    side = side.as_str(),
+                                    time = %hhmm,
+                                    temp_f,
+                                    "Thermal wake peak reached"
+                                );
+                                self.state
+                                    .apply_thermal_wake_step(side, &alarm_key, "hold", Some(temp_f))
+                                    .await;
+                            }
+                            ThermalWakeAction::Hold => {
+                                self.state
+                                    .apply_thermal_wake_step(side, &alarm_key, "hold", None)
+                                    .await;
+                            }
+                            ThermalWakeAction::Finish => {
+                                tracing::info!(
+                                    side = side.as_str(),
+                                    time = %hhmm,
+                                    "Thermal wake hold finished; turning side off"
+                                );
+                                self.state.end_thermal_wake(side, true, false).await;
                             }
                         }
                     }
                 }
             }
         }
-    });
+
+        // 2b. Multi-wave vibration alarm (wave 1 at effective_alarm_time, follow-up
+        // waves every repeat_interval_minutes until dismissed or bed exit).
+        if let Some((wave, rel_min)) =
+            evaluate_alarm_wave(&day_sched.alarm, effective_alarm_time, hhmm)
+        {
+            let alarm_dt = local - chrono::Duration::minutes(i64::from(rel_min));
+            let alarm_key = format!(
+                "{}-{:02}-{:02} {}",
+                alarm_dt.year(),
+                alarm_dt.month(),
+                alarm_dt.day(),
+                effective_alarm_time
+            );
+            let dismissed = self.state.is_alarm_dismissed(side, &alarm_key).await;
+            let allow_wave = !dismissed && (wave == 1 || present);
+            if allow_wave {
+                let key = format!("alarm:{}:{minute_stamp}", side.as_str());
+                if self.fired_minute_keys.insert(key) {
+                    if wave == 1 && !day_sched.alarm.thermal_wake && !sched_set_temp {
+                        if let Some(alarm_temp) = day_sched.alarm.temp_f {
+                            self.state
+                                .set_side_thermal(side, Some(true), Some(alarm_temp))
+                                .await;
+                        }
+                    }
+                    if day_sched.alarm.intensity > 0 {
+                        let total_waves = day_sched.alarm.repeat_count.clamp(1, 8);
+                        self.state.mark_alarm_wave_active(side, &alarm_key).await;
+                        tracing::info!(
+                            side = side.as_str(),
+                            time = %hhmm,
+                            wave,
+                            total_waves,
+                            intensity = day_sched.alarm.intensity,
+                            "Triggering scheduled vibration alarm"
+                        );
+                        self.state
+                            .trigger_vibrate(
+                                side,
+                                day_sched.alarm.intensity,
+                                day_sched.alarm.pattern,
+                                day_sched.alarm.duration_secs,
+                                true,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
