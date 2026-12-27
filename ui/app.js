@@ -2075,6 +2075,21 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  if (btn.id === "btn-copy-weekends" && schedDraft) {
+    resetInputUndoBurst();
+    const targets = ["saturday", "sunday"];
+    const snap = {};
+    for (const d of targets) snap[d] = state.config[schedSide].schedules[d];
+    pushScheduleUndo(schedSide, snap, "copy to weekends");
+    api(`/api/side/${schedSide}/schedule/${schedDay}`, "PUT", schedDraft)
+      .then(() => api(`/api/side/${schedSide}/schedule/copy`, "POST", {
+        source_day: schedDay,
+        target_days: targets,
+      }))
+      .then(() => toast("Copied to Sat–Sun"));
+    return;
+  }
+
   if (btn.id === "btn-copy-all" && schedDraft) {
     resetInputUndoBurst();
     const snap = {};
