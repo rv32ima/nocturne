@@ -403,6 +403,10 @@ body {
   margin-top: 10px;
 }
 
+.night-metrics-grid .bench-stat {
+  background: rgba(255, 255, 255, 0.025);
+}
+
 .night-scrubber-bar {
   display: flex;
   align-items: center;
@@ -1181,6 +1185,14 @@ input[type="range"] {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   gap: 18px;
+  align-items: start;
+}
+
+.hw-col {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
 }
 
 .panel-wide { grid-column: 1 / -1; }

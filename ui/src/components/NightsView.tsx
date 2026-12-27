@@ -765,7 +765,9 @@ function NightDetail({
           <div class="bench-stat-label">Bed Temp Range</div>
           <div class="bench-stat-val">
             {minTemp != null && maxTemp != null
-              ? `${fmtTemp(minTemp, unit, 0)} – ${fmtTemp(maxTemp, unit, 0)}`
+              ? fmtTemp(minTemp, unit, 0) === fmtTemp(maxTemp, unit, 0)
+                ? fmtTemp(minTemp, unit, 0)
+                : `${fmtTemp(minTemp, unit, 0)} – ${fmtTemp(maxTemp, unit, 0)}`
               : "—"}
           </div>
           <div class="bench-stat-sub">

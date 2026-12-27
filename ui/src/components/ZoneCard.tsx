@@ -334,7 +334,13 @@ export function ZoneCard({
         </div>
         <MiniCurve
           sched={todaySched}
-          accent={colors.stroke}
+          accent={
+            thermalColors(
+              cfg.schedule_mode === "adaptive"
+                ? (cfg.adaptive?.deep_temp_f ?? cfg.adaptive?.entry_temp_f ?? 68)
+                : (todaySched?.on_temp_f ?? effectiveTarget),
+            ).stroke
+          }
           mode={cfg.schedule_mode || "fixed"}
           adaptive={cfg.adaptive}
           bedEntryAt={rt.bed_entry_at}
