@@ -7,6 +7,8 @@ import type {
   TempUnit,
 } from "../types";
 import {
+  MAX_F,
+  MIN_F,
   buildAdaptiveBand,
   buildOvernightPoints,
   buildSmoothCurvePaths,
@@ -18,7 +20,6 @@ import {
   getCurveMetrics,
   hhmmToNightMin,
   scheduleTempAtNightMin,
-  thermalColors,
   type CurveNode,
 } from "../thermal";
 
@@ -159,15 +160,7 @@ export function ScheduleCurve({
     );
   }
 
-  const curveTemps = visibleNodes
-    .filter((p) => p.kind !== "off")
-    .map((p) => p.temp_f)
-    .filter((v) => Number.isFinite(v));
-  const gradLoF = curveTemps.length ? Math.min(...curveTemps) : 65;
-  const gradHiF = curveTemps.length ? Math.max(...curveTemps) : 78;
-  const isFlatCurve = gradHiF - gradLoF < 1;
-  const flatStroke = thermalColors(gradLoF).stroke;
-  const activeStroke = isFlatCurve ? flatStroke : "url(#curveGrad)";
+  const activeStroke = "url(#curveGrad)";
 
   const toSvgCoords = (e: PointerEvent) => {
     const svg = svgRef.current;
@@ -272,17 +265,23 @@ export function ScheduleCurve({
       onPointerCancel={finishDrag}
     >
       <defs>
+        {/* Fixed physical temperature gradient (55-110 F) with a tight room-temp pivot at ~77 F
+            so dragging one handle never shifts colors elsewhere on the curve. */}
         <linearGradient
           id="curveGrad"
           gradientUnits="userSpaceOnUse"
           x1="0"
-          y1={curveMapY(gradLoF, m).toFixed(1)}
+          y1={curveMapY(MIN_F, m).toFixed(1)}
           x2="0"
-          y2={curveMapY(gradHiF, m).toFixed(1)}
+          y2={curveMapY(MAX_F, m).toFixed(1)}
         >
-          <stop offset="0%" stop-color="#6eb5ff" />
-          <stop offset="48%" stop-color="#b7c2d0" />
-          <stop offset="100%" stop-color="#f2a65a" />
+          <stop offset="0%" stop-color="#4fa3ff" />
+          <stop offset="24%" stop-color="#6eb5ff" />
+          <stop offset="35%" stop-color="#8ec5f5" />
+          <stop offset="40%" stop-color="#c8d3e0" />
+          <stop offset="47%" stop-color="#f2b36d" />
+          <stop offset="64%" stop-color="#f29a52" />
+          <stop offset="91%" stop-color="#e87a64" />
         </linearGradient>
         <linearGradient id="curveFill" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="rgba(242,166,90,0.14)" />
