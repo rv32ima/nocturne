@@ -14,7 +14,7 @@ use nocturne::config::{c_to_f, Config, LedMode, Side};
 use nocturne::hardware::{HardwareCmd, HardwareEvent};
 use nocturne::protocol::sensor::{CapacitanceZones, PiezoBatch};
 use nocturne::state::{AppInner, AppState, PersistedState, RawSensorEvent, SideRuntime};
-use nocturne::{hardware, mqtt, scheduler, web};
+use nocturne::{hardware, mqtt, scheduler, spool, web};
 
 #[derive(Parser, Debug)]
 #[command(name = "nocturne", version, about = "Offline-first Rust daemon & OLED bedside UI for Eight Sleep Pod 4")]
@@ -83,6 +83,10 @@ async fn main() {
         hw_tx.clone(),
         cal_tx,
     );
+
+    // Keep the process-external tmpfs raw telemetry ring spool subscribed before
+    // hardware starts so zero frames are dropped during boot, Wi-Fi outages, or restarts.
+    spool::spawn_writer(state.raw_spool.clone(), state.raw_tx.subscribe());
 
     // Spawn hardware backend
     if cli.mock {

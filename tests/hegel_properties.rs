@@ -8,6 +8,7 @@
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Timelike, Utc};
@@ -25,6 +26,7 @@ use nocturne::scheduler::{
     evaluate_alarm_wave, evaluate_daily_prime, evaluate_thermal_wake, DailyPrimeAction,
     ThermalWakeAction,
 };
+use nocturne::spool::{read_segment_since, RawSpool};
 
 fn fmt_hhmm(mins: i32) -> String {
     let m = mins.rem_euclid(1440);
@@ -549,4 +551,77 @@ fn adaptive_state_machine_preserves_safety_and_slew_invariants(tc: TestCase) {
 
     let machine = AdaptiveMachine::new(cfg, start_hour);
     hegel::stateful::machine(machine).steps(30).run(tc);
+}
+
+static SPOOL_PBT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[hegel::test]
+fn raw_spool_preserves_exact_suffix_and_bounds_across_restarts(tc: TestCase) {
+    let id = SPOOL_PBT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("nocturne-hegel-spool-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let max_bytes = tc.draw(gs::integers::<u64>().min_value(1024).max_value(4096));
+    let seg_bytes = tc.draw(gs::integers::<u64>().min_value(128).max_value(1024));
+    let n_events = tc.draw(gs::integers::<usize>().min_value(1).max_value(50));
+
+    let mut spool = RawSpool::open(dir.clone(), max_bytes, seg_bytes);
+    let mut ts: i64 = 1_700_000_000_000;
+    let mut written: Vec<(i64, String)> = Vec::with_capacity(n_events);
+
+    for idx in 0..n_events {
+        let dt = tc.draw(gs::integers::<i64>().min_value(0).max_value(500));
+        ts += dt;
+        let restart_here = tc.draw(gs::integers::<u8>().min_value(0).max_value(7)) == 0;
+        if restart_here {
+            spool = RawSpool::open(dir.clone(), max_bytes, seg_bytes);
+        }
+        let line = format!(r#"{{"t":"tap","ts":{ts},"side":"left","count":{idx}}}"#);
+        spool.append_json(ts, &line).expect("append_json");
+        written.push((ts, line));
+    }
+
+    // Re-open one final time to guarantee replay works right after daemon restart.
+    let reopened = RawSpool::open(dir.clone(), max_bytes, seg_bytes);
+    let (_seg_count, total_bytes) = reopened.stats();
+    assert!(
+        total_bytes <= max_bytes + seg_bytes,
+        "spool exceeded ring budget: total={total_bytes} max={max_bytes} seg={seg_bytes}"
+    );
+
+    let mut retained = Vec::new();
+    for seg in reopened.segments_since(0) {
+        retained.extend(read_segment_since(&seg, 0));
+    }
+    assert!(!retained.is_empty(), "spool must retain at least the newest events");
+    let suffix_start = written.len() - retained.len();
+    assert_eq!(
+        retained,
+        written[suffix_start..],
+        "retained events must be an exact gap-free, duplicate-free suffix"
+    );
+
+    let (oldest, newest) = reopened.bounds();
+    assert_eq!(oldest, Some(retained[0].0));
+    assert_eq!(newest, Some(retained.last().unwrap().0));
+
+    // Draw an arbitrary cursor around the written window and verify exact `ts > since_ts` replay.
+    let cursor_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(written.len() - 1));
+    let cursor_offset = tc.draw(gs::integers::<i64>().min_value(-1).max_value(1));
+    let since_ts = written[cursor_idx].0 + cursor_offset;
+
+    let mut replayed = Vec::new();
+    for seg in reopened.segments_since(since_ts) {
+        replayed.extend(read_segment_since(&seg, since_ts));
+    }
+    let expected: Vec<(i64, String)> = retained
+        .into_iter()
+        .filter(|(t, _)| *t > since_ts)
+        .collect();
+    assert_eq!(
+        replayed, expected,
+        "replay since {since_ts} must match exact retained suffix"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

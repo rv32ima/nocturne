@@ -13,5 +13,6 @@ pub mod mqtt;
 pub mod protocol;
 pub mod scheduler;
 pub mod sessions;
+pub mod spool;
 pub mod state;
 pub mod web;

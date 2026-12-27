@@ -458,12 +458,27 @@ pub enum RawSensorEvent {
     },
 }
 
+impl RawSensorEvent {
+    pub fn ts(&self) -> i64 {
+        match self {
+            Self::Piezo { ts, .. }
+            | Self::Lps { ts, .. }
+            | Self::Cap { ts, .. }
+            | Self::Ambient { ts, .. }
+            | Self::Tap { ts, .. }
+            | Self::Thermal { ts, .. }
+            | Self::Feedback { ts, .. } => *ts,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub inner: Arc<RwLock<AppInner>>,
     pub hw_tx: mpsc::Sender<HardwareCmd>,
     pub events_tx: broadcast::Sender<StateSnapshot>,
     pub raw_tx: broadcast::Sender<RawSensorEvent>,
+    pub raw_spool: crate::spool::RawSpool,
     pub cal_tx: mpsc::Sender<()>,
 }
 
@@ -516,7 +531,8 @@ impl AppState {
         }
 
         let (events_tx, _) = broadcast::channel(64);
-        let (raw_tx, _) = broadcast::channel(256);
+        let (raw_tx, _) = broadcast::channel(4096);
+        let raw_spool = crate::spool::RawSpool::open_default();
         let inner = AppInner {
             config,
             config_path,
@@ -545,6 +561,7 @@ impl AppState {
             hw_tx,
             events_tx,
             raw_tx,
+            raw_spool,
             cal_tx,
         }
     }

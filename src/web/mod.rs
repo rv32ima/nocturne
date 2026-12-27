@@ -1,8 +1,10 @@
 //! Embedded OLED bedside UI + REST API + live WebSocket state stream (`axum`).
 //! SPDX-License-Identifier: GPL-3.0-only
 
+use std::collections::HashSet;
+
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -139,13 +141,57 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
 
-async fn ws_raw_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws_raw(socket, state))
+#[derive(Deserialize)]
+struct WsRawQuery {
+    since_ts: Option<i64>,
 }
 
-async fn handle_ws_raw(mut socket: WebSocket, state: AppState) {
+async fn ws_raw_handler(
+    ws: WebSocketUpgrade,
+    Query(q): Query<WsRawQuery>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_raw(socket, state, q.since_ts))
+}
+
+async fn replay_spool_since(
+    socket: &mut WebSocket,
+    spool: &crate::spool::RawSpool,
+    since_ts: i64,
+    last_replayed_ts: &mut i64,
+    sent_at_last_ts: &mut HashSet<String>,
+) -> Result<usize, ()> {
+    let segs = spool.segments_since(since_ts);
+    let mut sent = 0usize;
+    for seg in segs {
+        let items = tokio::task::spawn_blocking(move || crate::spool::read_segment_since(&seg, since_ts))
+            .await
+            .unwrap_or_default();
+        for (ts, line) in items {
+            if ts < *last_replayed_ts {
+                continue;
+            }
+            if ts == *last_replayed_ts && sent_at_last_ts.contains(&line) {
+                continue;
+            }
+            if socket.send(Message::Text(line.clone().into())).await.is_err() {
+                return Err(());
+            }
+            if ts > *last_replayed_ts {
+                *last_replayed_ts = ts;
+                sent_at_last_ts.clear();
+            }
+            sent_at_last_ts.insert(line);
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+
+async fn handle_ws_raw(mut socket: WebSocket, state: AppState, since_ts: Option<i64>) {
     // Emit initial thermal + baseline metadata frame so archived files are self-describing.
     let init = state.snapshot().await;
+    let (spool_oldest_ts, spool_newest_ts) = state.raw_spool.bounds();
     let hello = serde_json::json!({
         "t": "hello",
         "ts": chrono::Utc::now().timestamp_millis(),
@@ -153,25 +199,90 @@ async fn handle_ws_raw(mut socket: WebSocket, state: AppState) {
         "left_name": init.config.left.name,
         "right_name": init.config.right.name,
         "cap_baseline": init.hardware.cap_baseline,
+        "spool_oldest_ts": spool_oldest_ts,
+        "spool_newest_ts": spool_newest_ts,
+        "resuming_since_ts": since_ts,
     });
     if let Ok(txt) = serde_json::to_string(&hello) {
         if socket.send(Message::Text(txt.into())).await.is_err() {
             return;
         }
     }
+
+    // Subscribe BEFORE reading spool segments so no live frame can slip through
+    // the replay-to-live handoff window.
     let mut rx = state.raw_tx.subscribe();
+    let mut dedup_boundary_ts: i64 = since_ts.unwrap_or(0);
+    let mut sent_at_boundary: HashSet<String> = HashSet::new();
+    let mut last_sent_ts: i64 = since_ts.unwrap_or(0);
+
+    if let Some(cursor) = since_ts {
+        match replay_spool_since(
+            &mut socket,
+            &state.raw_spool,
+            cursor,
+            &mut dedup_boundary_ts,
+            &mut sent_at_boundary,
+        )
+        .await
+        {
+            Ok(replayed) => {
+                last_sent_ts = last_sent_ts.max(dedup_boundary_ts);
+                if replayed > 0 {
+                    tracing::info!(since_ts = cursor, replayed, "Replayed buffered raw telemetry");
+                }
+            }
+            Err(()) => return,
+        }
+    }
+
     loop {
         tokio::select! {
             res = rx.recv() => {
                 match res {
                     Ok(ev) => {
+                        let ts = ev.ts();
+                        if dedup_boundary_ts > 0 && ts < dedup_boundary_ts {
+                            continue;
+                        }
                         if let Ok(txt) = serde_json::to_string(&ev) {
+                            if dedup_boundary_ts > 0
+                                && ts == dedup_boundary_ts
+                                && (sent_at_boundary.is_empty() || sent_at_boundary.contains(&txt))
+                            {
+                                continue;
+                            }
                             if socket.send(Message::Text(txt.into())).await.is_err() {
                                 break;
                             }
+                            if ts > dedup_boundary_ts {
+                                dedup_boundary_ts = 0;
+                                sent_at_boundary.clear();
+                            }
+                            last_sent_ts = last_sent_ts.max(ts);
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, last_sent_ts, "Raw WS client lagged; catching up from spool");
+                        rx = state.raw_tx.subscribe();
+                        if last_sent_ts > 0 {
+                            dedup_boundary_ts = last_sent_ts;
+                            sent_at_boundary.clear();
+                            if replay_spool_since(
+                                &mut socket,
+                                &state.raw_spool,
+                                last_sent_ts,
+                                &mut dedup_boundary_ts,
+                                &mut sent_at_boundary,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                            last_sent_ts = last_sent_ts.max(dedup_boundary_ts);
+                        }
+                    }
                     Err(_) => break,
                 }
             }
