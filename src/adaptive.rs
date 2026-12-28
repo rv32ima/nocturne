@@ -27,6 +27,7 @@ const REM_MIN_LATENCY_MINS: i64 = 70;
 const STAGE_CONFIRM_MINS: i64 = 5;
 const AWAKE_CONFIRM_MINS: i64 = 6;
 const ONSET_CONFIRM_MINS: i64 = 5;
+const EXTERNAL_STAGE_MIN_DWELL_MINS: i64 = 3;
 const DEEP_REM_MIN_DWELL_MINS: i64 = 25;
 const LIGHT_MIN_DWELL_MINS: i64 = 12;
 const AWAKE_FROM_SLEEP_MIN_DWELL_MINS: i64 = 5;
@@ -497,13 +498,40 @@ impl AdaptiveSideState {
         // Automatic biometric sleep-stage classification & cyclical transitions (or external ML override).
         if inp.present {
             if let Some(ext_stage) = inp.external_stage {
-                if ext_stage != SleepStage::Awake && self.sleep_onset_at.is_none() {
-                    self.sleep_onset_at = Some(now);
-                }
-                if self.stage != ext_stage {
-                    self.stage = ext_stage;
-                    self.stage_entered_at = Some(now);
-                    self.candidate_stage = None;
+                if self.sleep_onset_at.is_none() {
+                    if ext_stage == SleepStage::Awake {
+                        self.candidate_stage = None;
+                        if self.stage != SleepStage::Awake {
+                            self.stage = SleepStage::Awake;
+                            self.stage_entered_at = Some(now);
+                        }
+                    } else {
+                        match self.candidate_stage {
+                            Some((cand, since)) if cand != SleepStage::Awake => {
+                                if now - since >= Duration::minutes(ONSET_CONFIRM_MINS) {
+                                    self.sleep_onset_at = Some(now);
+                                    self.stage = ext_stage;
+                                    self.stage_entered_at = Some(now);
+                                    self.candidate_stage = None;
+                                } else if cand != ext_stage {
+                                    self.candidate_stage = Some((ext_stage, since));
+                                }
+                            }
+                            _ => {
+                                self.candidate_stage = Some((ext_stage, now));
+                            }
+                        }
+                    }
+                } else if self.stage != ext_stage {
+                    let dwell_min = self
+                        .stage_entered_at
+                        .map(|t| (now - t).num_minutes())
+                        .unwrap_or(EXTERNAL_STAGE_MIN_DWELL_MINS);
+                    if dwell_min >= EXTERNAL_STAGE_MIN_DWELL_MINS {
+                        self.stage = ext_stage;
+                        self.stage_entered_at = Some(now);
+                        self.candidate_stage = None;
+                    }
                 }
             } else {
                 self.update_stage(now, elapsed_min, inp.restlessness_5m);
@@ -1270,15 +1298,36 @@ mod tests {
         let d1 = st.step(base_inputs(&cfg, t0, "22:00"));
         assert!(d1.power_on);
 
-        // External ML nudge requesting -9F gets hard-clamped to -4F on entry Deep (70 - 1 - 4 = 65F)
-        let mut i_ml = base_inputs(&cfg, t0 + Duration::minutes(5), "22:05");
+        // External ML nudge requesting -9F gets hard-clamped to -4F once onset is confirmed (5m):
+        // First non-Awake tick starts confirmation without latching sleep_onset_at.
+        let mut i_ml0 = base_inputs(&cfg, t0 + Duration::minutes(5), "22:05");
+        i_ml0.present = true;
+        i_ml0.external_stage = Some(SleepStage::Deep);
+        i_ml0.external_offset_f = -9.0;
+        i_ml0.external_reason = Some("learned -4.0°");
+        let d_ml0 = st.step(i_ml0);
+        assert_eq!(d_ml0.phase, Some("awake"));
+        assert!(st.sleep_onset_at.is_none());
+
+        // Confirm after ONSET_CONFIRM_MINS (5m): Deep latches with -4F clamp (70 - 1 - 4 = 65F),
+        // slewing smoothly from 66F at 5F/hr (65.5F after 5m, reaching 65.0F after 15m).
+        let mut i_ml = base_inputs(&cfg, t0 + Duration::minutes(10), "22:10");
         i_ml.present = true;
         i_ml.external_stage = Some(SleepStage::Deep);
         i_ml.external_offset_f = -9.0;
         i_ml.external_reason = Some("learned -4.0°");
         let d_ml = st.step(i_ml);
         assert_eq!(d_ml.phase, Some("deep"));
-        assert_eq!(d_ml.target_temp_f, Some(65.0));
+        assert_eq!(d_ml.target_temp_f, Some(65.5));
+
+        let mut i_ml2 = base_inputs(&cfg, t0 + Duration::minutes(20), "22:20");
+        i_ml2.present = true;
+        i_ml2.external_stage = Some(SleepStage::Deep);
+        i_ml2.external_offset_f = -9.0;
+        i_ml2.external_reason = Some("learned -4.0°");
+        let d_ml2 = st.step(i_ml2);
+        assert_eq!(d_ml2.phase, Some("deep"));
+        assert_eq!(d_ml2.target_temp_f, Some(65.0));
 
         // Fresh state: prep timeout if nobody ever gets into bed
         let mut st2 = AdaptiveSideState::default();
@@ -1292,7 +1341,8 @@ mod tests {
         let mut st = AdaptiveSideState::default();
         let t0 = Utc::now();
 
-        // Enter bed at 23:00 (after 3m dwell) and let macro arc cool into Deep trough (67F at +45m)
+        // Enter bed at 23:00 (after 3m dwell), confirm sleep onset at 23:05 (5m external confirm),
+        // and let macro arc cool into Deep trough (67F at +45m asleep = 23:50).
         let mut i0 = base_inputs(&cfg, t0 - Duration::minutes(3), "22:57");
         i0.present = true;
         let _ = st.step(i0);
@@ -1300,14 +1350,18 @@ mod tests {
         i1.present = true;
         i1.external_stage = Some(SleepStage::Deep);
         let _ = st.step(i1);
-        let mut i_deep = base_inputs(&cfg, t0 + Duration::minutes(45), "23:45");
+        let mut i_confirm = base_inputs(&cfg, t0 + Duration::minutes(5), "23:05");
+        i_confirm.present = true;
+        i_confirm.external_stage = Some(SleepStage::Deep);
+        let _ = st.step(i_confirm);
+        let mut i_deep = base_inputs(&cfg, t0 + Duration::minutes(50), "23:50");
         i_deep.present = true;
         i_deep.external_stage = Some(SleepStage::Deep);
         let d1 = st.step(i_deep);
         assert_eq!(d1.target_temp_f, Some(67.0));
 
         // Sleeper double-taps -2F in the middle of the night -> IMMEDIATELY drops to 65F (manual taps bypass slew!)
-        let mut i_tap = base_inputs(&cfg, t0 + Duration::minutes(46), "23:46");
+        let mut i_tap = base_inputs(&cfg, t0 + Duration::minutes(51), "23:51");
         i_tap.present = true;
         i_tap.external_stage = Some(SleepStage::Deep);
         i_tap.manual_delta_f = -2.0;
@@ -1473,5 +1527,67 @@ mod tests {
         assert!(d_resume.power_on);
         assert_eq!(d_resume.phase, Some("awake"));
         assert_eq!(d_resume.target_temp_f, Some(70.0));
+    }
+
+    #[test]
+    fn external_stage_confirms_onset_and_enforces_antithrash_dwell() {
+        let cfg = test_cfg();
+        let mut st = AdaptiveSideState::default();
+        let t0 = Utc::now();
+
+        let _ = st.step(base_inputs(&cfg, t0 - Duration::minutes(10), "22:00"));
+
+        // Single early Light nudge while reading in bed must NOT latch sleep_onset_at.
+        let mut i = base_inputs(&cfg, t0, "22:10");
+        i.present = true;
+        i.external_stage = Some(SleepStage::Light);
+        let d0 = st.step(i);
+        assert_eq!(d0.phase, Some("awake"));
+        assert!(st.sleep_onset_at.is_none());
+
+        // An Awake tick at +3m resets the onset confirmation timer.
+        let mut i_wake = base_inputs(&cfg, t0 + Duration::minutes(3), "22:13");
+        i_wake.present = true;
+        i_wake.external_stage = Some(SleepStage::Awake);
+        let _ = st.step(i_wake);
+        assert!(st.candidate_stage.is_none());
+        assert!(st.sleep_onset_at.is_none());
+
+        // Sustained non-Awake (Light -> Deep) over 5m latches onset cleanly without restarting timer.
+        let mut i_s0 = base_inputs(&cfg, t0 + Duration::minutes(4), "22:14");
+        i_s0.present = true;
+        i_s0.external_stage = Some(SleepStage::Light);
+        let _ = st.step(i_s0);
+        assert!(st.sleep_onset_at.is_none());
+
+        let mut i_s1 = base_inputs(&cfg, t0 + Duration::minutes(7), "22:17");
+        i_s1.present = true;
+        i_s1.external_stage = Some(SleepStage::Deep);
+        let _ = st.step(i_s1);
+        assert!(st.sleep_onset_at.is_none());
+
+        let mut i_s2 = base_inputs(&cfg, t0 + Duration::minutes(9), "22:19");
+        i_s2.present = true;
+        i_s2.external_stage = Some(SleepStage::Deep);
+        let d_onset = st.step(i_s2);
+        assert_eq!(st.sleep_onset_at, Some(t0 + Duration::minutes(9)));
+        assert_eq!(d_onset.phase, Some("deep"));
+
+        // Rapid external flip to REM at +1m and +2m is held off by the 3m anti-thrash dwell.
+        let mut i_f1 = base_inputs(&cfg, t0 + Duration::minutes(10), "22:20");
+        i_f1.present = true;
+        i_f1.external_stage = Some(SleepStage::Rem);
+        assert_eq!(st.step(i_f1).phase, Some("deep"));
+
+        let mut i_f2 = base_inputs(&cfg, t0 + Duration::minutes(11), "22:21");
+        i_f2.present = true;
+        i_f2.external_stage = Some(SleepStage::Rem);
+        assert_eq!(st.step(i_f2).phase, Some("deep"));
+
+        // At +3m (no 25m heuristic double-lag!), external REM transitions cleanly.
+        let mut i_f3 = base_inputs(&cfg, t0 + Duration::minutes(12), "22:22");
+        i_f3.present = true;
+        i_f3.external_stage = Some(SleepStage::Rem);
+        assert_eq!(st.step(i_f3).phase, Some("rem"));
     }
 }

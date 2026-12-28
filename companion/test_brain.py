@@ -25,13 +25,23 @@ from nocturne_brain import (
     resolve_token_path,
 )
 from train_stager import (
+    BR_GATED_KEYS,
+    DEFAULT_DILATIONS,
     FEATURE_KEYS,
+    HR_GATED_KEYS,
+    IGNORE_INDEX,
     EpochAccumulator,
     NumpyCausalTCN,
+    _standardize_matrix,
     compute_epoch_features,
+    compute_feature_stats,
+    compute_transition_metrics,
+    decode_smoothed_stages,
+    expand_night_grid,
     export_model_npz,
     inventory_paired_nights,
     run_loocv_and_train,
+    smooth_causal_logits,
     train_tcn,
 )
 
@@ -122,6 +132,7 @@ class TestNocturneBrain(unittest.TestCase):
         n_ep = 120
         y = np.array(([0] * 10 + [1] * 15 + [2] * 20 + [3] * 15) * 2, dtype=np.int64)
         x = rng.normal(0.0, 0.3, size=(n_ep, len(FEATURE_KEYS))).astype(np.float32)
+        x[:, FEATURE_KEYS.index("occupied_epoch")] = 1.0
         for cls in range(4):
             x[y == cls, cls] += 2.5
         model, mean, std, val_acc = train_tcn(x, y, steps=80, lr=5e-3)
@@ -137,9 +148,11 @@ class TestNocturneBrain(unittest.TestCase):
             npz = Path(td) / "stager.npz"
             export_model_npz(model, mean, std, npz)
             np_tcn = NumpyCausalTCN.load(npz)
+            self.assertEqual(np_tcn.norm_type, "channel_layernorm")
+            self.assertEqual(tuple(np_tcn.dilations), DEFAULT_DILATIONS)
             np_logits = np_tcn.forward_logits(x[:64])
             with torch.inference_mode():
-                xt = torch.from_numpy(((x[:64] - mean) / std).astype(np.float32).T).unsqueeze(0)
+                xt = torch.from_numpy(_standardize_matrix(x[:64], mean, std, FEATURE_KEYS).T).unsqueeze(0)
                 pt_logits = model(xt).squeeze(0).cpu().numpy()
             self.assertLess(float(np.max(np.abs(np_logits - pt_logits))), 1e-4)
 
@@ -197,6 +210,8 @@ class TestNocturneBrain(unittest.TestCase):
                 row = {k: float(rng.normal(0.0, 0.25)) for k in FEATURE_KEYS}
                 row[FEATURE_KEYS[cls]] += 3.0
                 row["has_piezo34"] = 1.0
+                row["occupied_epoch"] = 1.0
+                row["elapsed_hours"] = round(1.0 + idx * 30.0 / 3600.0, 3)
                 row["epoch_ts_ms"] = base_ms + ni * 86_400_000 + idx * 30_000
                 eps.append(row)
             ready_nights.append(
@@ -291,6 +306,299 @@ class TestNocturneBrain(unittest.TestCase):
             self.assertEqual(payload["sides"]["right"]["stager"]["side"], "right")
             self.assertFalse(payload["sides"]["left"]["health"]["has_token"])
             self.assertTrue(payload["sides"]["right"]["health"]["has_token"])
+
+    def test_strict_causality_and_sequence_length_invariance(self):
+        import torch
+
+        rng = np.random.default_rng(19)
+        x = rng.normal(0.0, 1.0, size=(160, len(FEATURE_KEYS))).astype(np.float32)
+        x[:, FEATURE_KEYS.index("occupied_epoch")] = 1.0
+        x[:, FEATURE_KEYS.index("has_hr")] = 1.0
+        x[:, FEATURE_KEYS.index("has_br")] = 1.0
+        x[:, FEATURE_KEYS.index("pod_hrv_mean")] = np.abs(x[:, FEATURE_KEYS.index("pod_hrv_mean")]) + 40.0
+        y = (np.arange(160) // 40).astype(np.int64)
+
+        model, mean, std, _ = train_tcn(x, y, steps=8, lr=3e-3)
+        model.eval()
+        self.assertEqual(DEFAULT_DILATIONS, (1, 2, 4, 8, 16))
+        rf_epochs = 1 + 2 * (3 - 1) * sum(DEFAULT_DILATIONS)
+        self.assertEqual(rf_epochs, 125)
+
+        x_perturbed = x.copy()
+        with tempfile.TemporaryDirectory() as td:
+            npz = Path(td) / "causal.npz"
+            export_model_npz(model, mean, std, npz)
+            np_tcn = NumpyCausalTCN.load(npz)
+            full_np = np_tcn.forward_logits(x)
+
+            with torch.inference_mode():
+                full_pt = (
+                    model(torch.from_numpy(_standardize_matrix(x, mean, std, FEATURE_KEYS).T).unsqueeze(0))
+                    .squeeze(0)
+                    .cpu()
+                    .numpy()
+                )
+
+                for t in (1, 5, 32, 95, 128):
+                    # 1) Truncated prefix matches full-sequence output at index t - 1
+                    pref_np = np_tcn.forward_logits(x[:t])[:, -1]
+                    pref_pt = (
+                        model(
+                            torch.from_numpy(_standardize_matrix(x[:t], mean, std, FEATURE_KEYS).T).unsqueeze(0)
+                        )
+                        .squeeze(0)[:, -1]
+                        .cpu()
+                        .numpy()
+                    )
+                    self.assertLess(float(np.max(np.abs(pref_np - full_np[:, t - 1]))), 1e-5)
+                    self.assertLess(float(np.max(np.abs(pref_pt - full_pt[:, t - 1]))), 1e-5)
+                    self.assertLess(float(np.max(np.abs(pref_np - pref_pt))), 1e-4)
+
+                    # 2) Massively perturbing future epochs t..T leaves index t - 1 unchanged
+                    x_mod = x_perturbed.copy()
+                    x_mod[t:] += 50.0
+                    mod_np = np_tcn.forward_logits(x_mod)[:, t - 1]
+                    mod_pt = (
+                        model(
+                            torch.from_numpy(_standardize_matrix(x_mod, mean, std, FEATURE_KEYS).T).unsqueeze(0)
+                        )
+                        .squeeze(0)[:, t - 1]
+                        .cpu()
+                        .numpy()
+                    )
+                    self.assertLess(float(np.max(np.abs(mod_np - full_np[:, t - 1]))), 1e-5)
+                    self.assertLess(float(np.max(np.abs(mod_pt - full_pt[:, t - 1]))), 1e-5)
+
+    def test_missing_vitals_zero_sigma_cap_baseline_and_fresh_keys(self):
+        # Verify missing-vital rows standardize to exact 0.0 instead of a -7.5 sigma spike.
+        n = 20
+        x = np.zeros((n, len(FEATURE_KEYS)), dtype=np.float32)
+        x[:, FEATURE_KEYS.index("occupied_epoch")] = 1.0
+        x[:, FEATURE_KEYS.index("has_hr")] = 1.0
+        x[:, FEATURE_KEYS.index("has_br")] = 1.0
+        x[:, FEATURE_KEYS.index("pod_hr_mean")] = np.linspace(55.0, 65.0, n)
+        x[:, FEATURE_KEYS.index("pod_hr_std")] = np.linspace(0.5, 2.0, n)
+        x[:, FEATURE_KEYS.index("pod_hrv_mean")] = np.linspace(50.0, 90.0, n)
+        x[:, FEATURE_KEYS.index("pod_br_mean")] = np.linspace(12.0, 16.0, n)
+        x[:, FEATURE_KEYS.index("pod_br_std")] = np.linspace(0.2, 0.8, n)
+        x[:, FEATURE_KEYS.index("pod_br_r_mean")] = np.linspace(0.4, 0.8, n)
+        # Drop both HR and BR on row 10 (raw values stay 0.0)
+        for k in ("has_hr", "has_br") + HR_GATED_KEYS + BR_GATED_KEYS:
+            x[10, FEATURE_KEYS.index(k)] = 0.0
+
+        mean, std = compute_feature_stats(x, None, FEATURE_KEYS)
+        # Mean must exclude row 10's zeros
+        self.assertAlmostEqual(float(mean[FEATURE_KEYS.index("pod_hr_mean")]), 60.0, delta=0.5)
+        self.assertAlmostEqual(float(mean[FEATURE_KEYS.index("pod_br_mean")]), 14.0, delta=0.2)
+
+        z = _standardize_matrix(x, mean, std, FEATURE_KEYS)
+        for k in HR_GATED_KEYS + BR_GATED_KEYS:
+            self.assertAlmostEqual(float(z[10, FEATURE_KEYS.index(k)]), 0.0, places=5)
+        self.assertEqual(float(x[10, FEATURE_KEYS.index("has_hr")]), 0.0)
+        self.assertEqual(float(x[10, FEATURE_KEYS.index("has_br")]), 0.0)
+
+        # Verify hello cap_baseline subtraction and fresh-vital key precedence over held values.
+        base_ms = 1_798_300_000_000
+        t_p = np.arange(1500) / 100.0
+        t_l = np.arange(750) / 50.0
+        p_vals = (5000.0 * np.sin(2.0 * math.pi * 8.0 * t_p)).astype(int).tolist()
+        l_vals = (80000.0 * np.sin(2.0 * math.pi * 0.25 * t_l)).astype(int).tolist()
+
+        acc_new = EpochAccumulator(side="right", epoch_secs=30)
+        acc_new.feed({"t": "hello", "ts": base_ms, "cap_baseline": {"zones": [1000, 1000, 1000, 1100, 1100, 1100]}})
+        acc_new.feed({"t": "piezo", "ts": base_ms + 500, "hz": 100, "l": [0] * 1500, "r": p_vals})
+        acc_new.feed({"t": "lps", "ts": base_ms + 500, "hz": 50, "l": [0] * 750, "r": l_vals})
+        # New daemon sends rfhr/rfbr explicitly as null when vitals are held -> must NOT fall back!
+        acc_new.feed(
+            {
+                "t": "cap",
+                "ts": base_ms + 1000,
+                "z": [1000, 1000, 1000, 1400, 1450, 1420],
+                "lp": False,
+                "rp": True,
+                "rhr": 65.0,
+                "rfhr": None,
+                "rbr": 15.0,
+                "rfbr": None,
+            }
+        )
+        ep_new = acc_new.finish()
+        self.assertIsNotNone(ep_new)
+        self.assertAlmostEqual(ep_new["cap_side_sum"], 970.0, delta=0.1)
+        self.assertEqual(ep_new["has_hr"], 0.0)
+        self.assertEqual(ep_new["has_br"], 0.0)
+        self.assertIn("log_breath_peak_prom", ep_new)
+        self.assertIn("partner_motion_log_ratio", ep_new)
+        self.assertIn("cardiac_breath_log_ratio", ep_new)
+
+        # Legacy archive omitting rfhr/rfbr falls back to held rhr/rbr cleanly.
+        acc_old = EpochAccumulator(side="right", epoch_secs=30)
+        acc_old.feed({"t": "piezo", "ts": base_ms + 500, "hz": 100, "l": [0] * 1500, "r": p_vals})
+        acc_old.feed({"t": "lps", "ts": base_ms + 500, "hz": 50, "l": [0] * 750, "r": l_vals})
+        acc_old.feed(
+            {
+                "t": "cap",
+                "ts": base_ms + 1000,
+                "z": [1000, 1000, 1000, 1400, 1450, 1420],
+                "lp": False,
+                "rp": True,
+                "rhr": 64.0,
+                "rbr": 14.5,
+            }
+        )
+        ep_old = acc_old.finish()
+        self.assertEqual(ep_old["has_hr"], 1.0)
+        self.assertEqual(ep_old["has_br"], 1.0)
+        self.assertAlmostEqual(ep_old["pod_hr_mean"], 64.0, delta=0.01)
+
+    def test_gap_grid_expansion_session_reset_and_circadian_features(self):
+        # 1) Unified 2h session boundary in EpochAccumulator (50m gap stays continuous, 2h resets)
+        acc = EpochAccumulator(side="right", epoch_secs=30)
+        base_ms = 1_798_300_000_000
+        t_p = np.arange(1200) / 100.0
+        p_vals = (5000.0 * np.sin(2.0 * math.pi * 8.0 * t_p)).astype(int).tolist()
+
+        def feed_bucket(ts_ms: int):
+            e1 = acc.feed({"t": "piezo", "ts": ts_ms + 500, "hz": 100, "l": [0] * 1200, "r": p_vals})
+            e2 = acc.feed({"t": "cap", "ts": ts_ms + 1000, "z": [1000] * 6, "lp": False, "rp": True})
+            return e1 if e1 is not None else e2
+
+        feed_bucket(base_ms)
+        ep0 = feed_bucket(base_ms + 50 * 60 * 1000)  # triggers flush of bucket 0
+        ep1 = feed_bucket(base_ms + 50 * 60 * 1000 + 2 * 3600 * 1000)  # flushes 50m bucket
+        ep2 = acc.finish()  # flushes post-2h bucket
+        self.assertAlmostEqual(ep0["elapsed_hours"], 0.0, delta=0.01)
+        self.assertAlmostEqual(ep1["elapsed_hours"], 50.0 / 60.0, delta=0.02)
+        self.assertAlmostEqual(ep2["elapsed_hours"], 0.0, delta=0.01)
+
+        # Verify circadian phase encoding matches local wall-clock timestamp
+        dt = datetime.datetime.fromtimestamp(base_ms / 1000.0).astimezone()
+        ang = 2.0 * math.pi * (dt.hour + dt.minute / 60.0 + dt.second / 3600.0) / 24.0
+        self.assertAlmostEqual(ep0["circ_sin"], math.sin(ang), delta=0.005)
+        self.assertAlmostEqual(ep0["circ_cos"], math.cos(ang), delta=0.005)
+
+        # 2) Mid-session 10m gap expands into 19 synthetic gap steps with y=-100 and 0.0 sensor z-scores
+        ep_a = {k: 1.0 for k in FEATURE_KEYS}
+        ep_a.update({"epoch_ts_ms": base_ms, "elapsed_hours": 0.0, "occupied_epoch": 1.0})
+        ep_b = dict(ep_a)
+        ep_b.update({"epoch_ts_ms": base_ms + 10 * 60 * 1000, "elapsed_hours": round(10.0 / 60.0, 3)})
+        grid_eps, grid_y, occ_mask, _ = expand_night_grid([ep_a, ep_b], y=[1, 2])
+        self.assertEqual(len(grid_eps), 21)
+        self.assertEqual(int(np.sum(occ_mask)), 2)
+        self.assertEqual(int(np.sum(grid_y == IGNORE_INDEX)), 19)
+        self.assertEqual(grid_eps[5]["occupied_epoch"], 0.0)
+        self.assertEqual(grid_eps[5]["has_hr"], 0.0)
+        self.assertEqual(grid_eps[5]["has_br"], 0.0)
+        self.assertAlmostEqual(grid_eps[5]["elapsed_hours"], 2.5 / 60.0, delta=0.01)
+
+        arr = np.asarray([[float(ep.get(k, 0.0)) for k in FEATURE_KEYS] for ep in grid_eps], dtype=np.float32)
+        mean, std = compute_feature_stats(arr, grid_y, FEATURE_KEYS)
+        z = _standardize_matrix(arr, mean, std, FEATURE_KEYS)
+        self.assertAlmostEqual(float(z[5, FEATURE_KEYS.index("log_rms_hp")]), 0.0, places=5)
+        self.assertAlmostEqual(float(z[5, FEATURE_KEYS.index("has_hr")]), 0.0, places=5)
+        self.assertAlmostEqual(float(z[5, FEATURE_KEYS.index("occupied_epoch")]), -1.0, places=5)
+
+    def test_causal_ema_hysteresis_flap_metrics_and_chatter_gate(self):
+        # Alternating borderline logits (A->B->A every 30s) simulate noisy raw flapping.
+        raw_logits = np.zeros((4, 40), dtype=np.float32)
+        for i in range(40):
+            if i < 20:
+                # Light with noisy 1-epoch borderline Deep blips
+                raw_logits[:, i] = [0.0, 1.0, 1.15 if (i % 2 == 1) else 0.7, 0.0]
+            else:
+                # Sustained Deep transition
+                raw_logits[:, i] = [0.0, 0.4, 2.2, 0.0]
+        raw_preds = np.argmax(raw_logits, axis=0)
+        smoothed = smooth_causal_logits(raw_logits, alpha=0.45)
+        eh = np.linspace(1.0, 1.33, 40, dtype=np.float32)
+        smooth_preds = decode_smoothed_stages(smoothed, elapsed_hours=eh)
+        raw_m = compute_transition_metrics(raw_preds)
+        smooth_m = compute_transition_metrics(smooth_preds)
+        self.assertGreater(raw_m["transitions_per_hour"], 25.0)
+        self.assertGreater(raw_m["ping_pongs"], 5)
+        self.assertLess(smooth_m["transitions_per_hour"], 6.0)
+        self.assertEqual(smooth_m["ping_pongs"], 0)
+
+        # Promotion gate rejects chattery model even with great macro-F1 & sleep/wake acc.
+        chattery_report = {
+            "nights_used": 7,
+            "cv_metrics": {
+                "macro_f1": 0.78,
+                "acc_sleep_wake": 0.92,
+                "transitions_per_hour": 16.5,
+            },
+            "heuristic_metrics": {"coverage": 0.9, "macro_f1": 0.55},
+        }
+        ok, reason = evaluate_promotion_gate(chattery_report, None, target_nights=7)
+        self.assertFalse(ok)
+        self.assertIn("chatter ceiling", reason)
+
+        # StagerManager online hysteresis & chatter telemetry with deterministic mock TCN
+        class _ScriptedTCN:
+            def __init__(self, seq):
+                self.seq = list(seq)
+                self.idx = 0
+                self.feature_keys = list(FEATURE_KEYS)
+                self.stages = ["awake", "light", "deep", "rem"]
+
+            def forward_logits(self, x_raw):
+                v = np.asarray(self.seq[min(self.idx, len(self.seq) - 1)], dtype=np.float32)
+                self.idx += 1
+                return np.repeat(v[:, None], x_raw.shape[0], axis=1)
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = StagerManager(Path(td), raw_dir=None, side="right")
+            mgr._active_tcn = _ScriptedTCN(
+                [
+                    [0.0, 2.0, 0.0, 0.0],  # light (commits immediately)
+                    [0.0, 0.7, 1.35, 0.0],  # borderline deep blip -> EMA stays light
+                    [0.0, 2.0, 0.0, 0.0],  # back to light -> ping-pong suppressed!
+                    [0.0, 0.3, 1.9, 0.0],  # deep starts rising in EMA
+                    [0.0, 0.2, 2.2, 0.0],  # deep #1 after EMA (prob < 0.65 -> candidate)
+                    [0.0, 0.2, 2.2, 0.0],  # deep #2 after EMA -> commits deep!
+                ]
+            )
+            base_ms = 1_798_300_000_000
+            t_p = np.arange(1200) / 100.0
+            p_vals = (5000.0 * np.sin(2.0 * math.pi * 8.0 * t_p)).astype(int).tolist()
+
+            preds = []
+            for bi in range(7):  # flushing bucket bi+1 emits bucket bi
+                ts = base_ms + bi * 30_000
+                r1 = mgr.feed_raw_event({"t": "piezo", "ts": ts + 500, "hz": 100, "l": [0] * 1200, "r": p_vals})
+                if r1 is not None:
+                    preds.append(r1)
+                r2 = mgr.feed_raw_event({"t": "cap", "ts": ts + 1000, "z": [1000] * 6, "lp": False, "rp": True})
+                if r2 is not None:
+                    preds.append(r2)
+            self.assertEqual(len(preds), 6)
+            self.assertEqual(preds[0]["stage"], "light")
+            self.assertEqual(preds[1]["stage"], "light")
+            self.assertEqual(preds[2]["stage"], "light")
+            self.assertEqual(preds[4]["stage"], "light")
+            self.assertEqual(preds[5]["stage"], "deep")
+            self.assertGreater(preds[-1]["chatter"]["raw_flips_1h"], preds[-1]["chatter"]["committed_transitions_1h"])
+            self.assertGreaterEqual(preds[-1]["chatter"]["mean_entropy_1h"], 0.0)
+            self.assertLessEqual(preds[-1]["chatter"]["mean_entropy_1h"], 1.0)
+
+            # live_stage_override enforces >= 0.50 confidence floor
+            mgr._live_pred["confidence"] = 0.48
+            self.assertIsNone(mgr.live_stage_override(mgr._live_pred["updated_at_ts"]))
+            mgr._live_pred["confidence"] = 0.52
+            self.assertEqual(mgr.live_stage_override(mgr._live_pred["updated_at_ts"])[0], "deep")
+
+            # >= 2h session gap resets ring & chatter counters cleanly
+            ts_later = base_ms + 3 * 3600 * 1000
+            mgr.feed_raw_event({"t": "piezo", "ts": ts_later + 500, "hz": 100, "l": [0] * 1200, "r": p_vals})
+            mgr.feed_raw_event({"t": "cap", "ts": ts_later + 1000, "z": [1000] * 6, "lp": False, "rp": True})
+            ts_later2 = ts_later + 30_000
+            r_p = mgr.feed_raw_event({"t": "piezo", "ts": ts_later2 + 500, "hz": 100, "l": [0] * 1200, "r": p_vals})
+            r_c = mgr.feed_raw_event({"t": "cap", "ts": ts_later2 + 1000, "z": [1000] * 6, "lp": False, "rp": True})
+            reset_pred = r_p if r_p is not None else r_c
+            self.assertIsNotNone(reset_pred)
+            self.assertEqual(reset_pred["chatter"]["window_epochs"], 1)
+            self.assertEqual(reset_pred["chatter"]["session_raw_flips"], 0)
+            self.assertEqual(reset_pred["chatter"]["session_committed_transitions"], 0)
 
 
 if __name__ == "__main__":

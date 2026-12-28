@@ -291,6 +291,7 @@ class SideBrain:
         self.bed_entry_ts: Optional[float] = None
         self.empty_since_ts: Optional[float] = None
         self.last_stage: Optional[str] = None
+        self.last_pushed_stage: Optional[str] = None
         self.last_pushed_offset: float = 0.0
         self.last_push_ts: float = 0.0
         self.calm_since_ts: Optional[float] = None
@@ -370,6 +371,7 @@ class SideBrain:
             self.empty_since_ts = None
             self.calm_since_ts = None
             self.restless_since_ts = None
+            self.last_pushed_stage = None
 
     def on_explicit_feedback(
         self,
@@ -708,6 +710,7 @@ def evaluate_promotion_gate(
     min_macro_f1: float = 0.45,
     min_sleep_wake_acc: float = 0.78,
     min_improvement: float = 0.005,
+    max_transitions_per_hour: float = 12.0,
 ) -> Tuple[bool, str]:
     """Decide whether a freshly trained candidate TCN may be promoted to live inference."""
     nights_used = int(report.get("nights_used", 0))
@@ -718,11 +721,17 @@ def evaluate_promotion_gate(
     heur = report.get("heuristic_metrics") or {}
     cand_f1 = float(cv.get("macro_f1", 0.0))
     cand_sw = float(cv.get("acc_sleep_wake", 0.0))
+    cand_tph = cv.get("transitions_per_hour")
 
     if cand_f1 < min_macro_f1:
         return False, f"held-out macro-F1 {cand_f1:.3f} below floor {min_macro_f1:.2f}"
     if cand_sw < min_sleep_wake_acc:
         return False, f"held-out sleep/wake {cand_sw:.3f} below floor {min_sleep_wake_acc:.2f}"
+    if cand_tph is not None and float(cand_tph) > max_transitions_per_hour:
+        return (
+            False,
+            f"held-out transition rate {float(cand_tph):.1f}/hr exceeds chatter ceiling {max_transitions_per_hour:.1f}/hr",
+        )
 
     if active_model is not None:
         active_f1 = float((active_model.get("cv_metrics") or {}).get("macro_f1", 0.0))
@@ -786,13 +795,81 @@ class StagerManager:
         self._training: bool = False
 
         self._active_tcn: Optional[Any] = None
-        self._acc = stager_lib.EpochAccumulator(side=side) if stager_lib is not None else None
-        self._ring: deque = deque(maxlen=64)
+        self._acc = (
+            stager_lib.EpochAccumulator(
+                side=side, session_gap_secs=stager_lib.DEFAULT_SESSION_GAP_SECS
+            )
+            if stager_lib is not None
+            else None
+        )
+        self._ring: deque = deque(maxlen=256)
         self._last_ring_ts_ms: Optional[int] = None
+        self._ema_logits: Optional[np.ndarray] = None
+        self._committed_stage: Optional[str] = None
+        self._candidate_stage: Optional[str] = None
+        self._candidate_count: int = 0
+        self._flap_history: deque = deque(maxlen=120)
+        self._session_raw_flips: int = 0
+        self._session_committed_transitions: int = 0
+        self._last_raw_stage: Optional[int] = None
+        self._last_committed_idx: Optional[int] = None
         self._live_pred: Optional[dict] = None
 
         self._load_state()
         self._reload_active_model()
+
+    def _reset_stream_state_locked(self, *, clear_ring: bool = False) -> None:
+        if clear_ring:
+            self._ring.clear()
+            self._last_ring_ts_ms = None
+        self._ema_logits = None
+        self._committed_stage = None
+        self._candidate_stage = None
+        self._candidate_count = 0
+        self._flap_history.clear()
+        self._session_raw_flips = 0
+        self._session_committed_transitions = 0
+        self._last_raw_stage = None
+        self._last_committed_idx = None
+        self._live_pred = None
+
+    def _chatter_summary_locked(self) -> Dict[str, Any]:
+        n = len(self._flap_history)
+        if n == 0 or stager_lib is None:
+            return {
+                "window_epochs": 0,
+                "window_minutes": 0.0,
+                "raw_flips_1h": 0,
+                "committed_transitions_1h": 0,
+                "raw_transitions_per_hour": 0.0,
+                "committed_transitions_per_hour": 0.0,
+                "raw_ping_pongs_1h": 0,
+                "committed_ping_pongs_1h": 0,
+                "session_raw_flips": self._session_raw_flips,
+                "session_committed_transitions": self._session_committed_transitions,
+                "mean_entropy_1h": 0.0,
+                "mean_raw_conf_1h": 0.0,
+            }
+        raw_seq = [row[1] for row in self._flap_history]
+        comm_seq = [row[2] for row in self._flap_history]
+        raw_m = stager_lib.compute_transition_metrics(raw_seq)
+        comm_m = stager_lib.compute_transition_metrics(comm_seq)
+        mean_ent = sum(row[3] for row in self._flap_history) / n
+        mean_conf = sum(row[4] for row in self._flap_history) / n
+        return {
+            "window_epochs": n,
+            "window_minutes": round(n * 0.5, 1),
+            "raw_flips_1h": raw_m["transitions"],
+            "committed_transitions_1h": comm_m["transitions"],
+            "raw_transitions_per_hour": raw_m["transitions_per_hour"],
+            "committed_transitions_per_hour": comm_m["transitions_per_hour"],
+            "raw_ping_pongs_1h": raw_m["ping_pongs"],
+            "committed_ping_pongs_1h": comm_m["ping_pongs"],
+            "session_raw_flips": self._session_raw_flips,
+            "session_committed_transitions": self._session_committed_transitions,
+            "mean_entropy_1h": round(mean_ent, 3),
+            "mean_raw_conf_1h": round(mean_conf, 3),
+        }
 
     def _load_state(self) -> None:
         if not self.state_path.exists():
@@ -838,54 +915,117 @@ class StagerManager:
         if not enabled or not active or not active.get("path"):
             with self._lock:
                 self._active_tcn = None
+                self._reset_stream_state_locked(clear_ring=False)
             return
         p = Path(active["path"])
         if not p.exists():
             with self._lock:
                 self._active_tcn = None
+                self._reset_stream_state_locked(clear_ring=False)
                 self.last_error = f"active model file missing: {p.name}"
             return
         try:
             tcn = stager_lib.NumpyCausalTCN.load(p)
             with self._lock:
                 self._active_tcn = tcn
+                self._reset_stream_state_locked(clear_ring=False)
                 self.last_error = None
             print(f"[stager:{self.side}] loaded pure-NumPy TCN {p.name}", flush=True)
         except Exception as exc:
             with self._lock:
                 self._active_tcn = None
+                self._reset_stream_state_locked(clear_ring=False)
                 self.last_error = f"model load failed: {exc}"
             print(f"[stager:{self.side}] failed loading {p}: {exc}", flush=True)
 
     def feed_raw_event(self, ev: dict) -> Optional[dict]:
-        """Feed live `/ws/raw` event into the 30s epoch ring buffer and run <1 ms TCN inference."""
-        if self._acc is None:
+        """Feed live `/ws/raw` event into the contiguous 30s grid ring and run <1 ms causal TCN inference."""
+        if self._acc is None or stager_lib is None:
             return None
         kind = ev.get("t")
-        if kind not in ("piezo", "lps", "cap"):
+        if kind not in ("piezo", "lps", "cap", "hello"):
             return None
         ep = self._acc.feed(ev)
         if ep is None:
             return None
         ts_ms = int(ep["epoch_ts_ms"])
+        session_gap_ms = stager_lib.DEFAULT_SESSION_GAP_SECS * 1000
         with self._lock:
-            if self._last_ring_ts_ms is not None and (ts_ms - self._last_ring_ts_ms) >= 45 * 60 * 1000:
-                self._ring.clear()
+            if self._last_ring_ts_ms is not None and (ts_ms - self._last_ring_ts_ms) >= session_gap_ms:
+                self._reset_stream_state_locked(clear_ring=True)
             self._ring.append(ep)
             self._last_ring_ts_ms = ts_ms
             tcn = self._active_tcn if self.enabled else None
             window = list(self._ring) if tcn is not None else None
         if tcn is not None and window:
             try:
-                stage, conf, probs = tcn.predict_last(window)
-                pred = {
-                    "stage": stage,
-                    "confidence": round(conf, 3),
-                    "probs": probs,
-                    "epoch_ts_ms": ts_ms,
-                    "updated_at_ts": time.time(),
-                }
+                grid_epochs, _, _, _ = stager_lib.expand_night_grid(
+                    window, session_gap_buckets=stager_lib.DEFAULT_SESSION_GAP_BUCKETS
+                )
+                grid_epochs = grid_epochs[-stager_lib.MAX_INFERENCE_EPOCHS :]
+                x_raw = stager_lib.epochs_to_array(grid_epochs, tcn.feature_keys)
+                raw_logits = tcn.forward_logits(x_raw)[:, -1].astype(np.float32)
+                raw_probs = stager_lib.softmax_np(raw_logits)
+                raw_idx = int(np.argmax(raw_probs))
+                raw_conf = float(raw_probs[raw_idx])
+                n_cls = max(2, len(raw_probs))
+                norm_entropy = float(
+                    -np.sum(raw_probs * np.log(np.maximum(raw_probs, 1e-12))) / math.log(n_cls)
+                )
+
+                alpha = stager_lib.DEFAULT_LOGIT_EMA_ALPHA
                 with self._lock:
+                    if self._ema_logits is None or self._ema_logits.shape != raw_logits.shape:
+                        ema = raw_logits.copy()
+                    else:
+                        ema = alpha * raw_logits + (1.0 - alpha) * self._ema_logits
+                    probs = stager_lib.softmax_np(ema)
+                    committed_prev = (
+                        stager_lib.STAGE_TO_IDX.get(self._committed_stage)
+                        if self._committed_stage is not None
+                        else None
+                    )
+                    cand_prev = (
+                        stager_lib.STAGE_TO_IDX.get(self._candidate_stage)
+                        if self._candidate_stage is not None
+                        else None
+                    )
+                    stage_idx, stage_conf, cand_idx, cand_cnt = stager_lib.step_stage_hysteresis(
+                        probs,
+                        committed_idx=committed_prev,
+                        candidate_idx=cand_prev,
+                        candidate_count=self._candidate_count,
+                        elapsed_hours=float(ep.get("elapsed_hours", 0.0)),
+                        confirm_epochs=2,
+                        high_conf=0.65,
+                        rem_min_elapsed_hours=0.75,
+                        rem_override_conf=0.75,
+                    )
+                    self._ema_logits = ema
+                    self._committed_stage = tcn.stages[stage_idx]
+                    self._candidate_stage = tcn.stages[cand_idx] if cand_idx is not None else None
+                    self._candidate_count = cand_cnt
+
+                    if self._last_raw_stage is not None and raw_idx != self._last_raw_stage:
+                        self._session_raw_flips += 1
+                    self._last_raw_stage = raw_idx
+                    if self._last_committed_idx is not None and stage_idx != self._last_committed_idx:
+                        self._session_committed_transitions += 1
+                    self._last_committed_idx = stage_idx
+
+                    self._flap_history.append((ts_ms, raw_idx, stage_idx, norm_entropy, raw_conf))
+                    chatter = self._chatter_summary_locked()
+                    pred = {
+                        "stage": tcn.stages[stage_idx],
+                        "confidence": round(stage_conf, 3),
+                        "raw_stage": tcn.stages[raw_idx],
+                        "raw_confidence": round(raw_conf, 3),
+                        "entropy": round(norm_entropy, 3),
+                        "probs": {s: round(float(probs[i]), 4) for i, s in enumerate(tcn.stages)},
+                        "chatter": chatter,
+                        "epoch_ts_ms": ts_ms,
+                        "updated_at_ts": time.time(),
+                    }
                     self._live_pred = pred
                 return pred
             except Exception as exc:
@@ -900,7 +1040,7 @@ class StagerManager:
         if (now_ts - float(pred.get("updated_at_ts", 0.0))) > max_age_secs:
             return None
         conf = float(pred.get("confidence", 0.0))
-        if conf < 0.45:
+        if conf < 0.50:
             return None
         return str(pred["stage"]), conf
 
@@ -1164,6 +1304,7 @@ class StagerManager:
                 "previous_model": dict(self.previous_model) if self.previous_model else None,
                 "last_run": dict(self.last_run) if self.last_run else None,
                 "live_prediction": dict(self._live_pred) if self._live_pred else None,
+                "chatter": self._chatter_summary_locked(),
             }
 
 
@@ -1267,6 +1408,13 @@ def _render_stager_card(stager: Optional[StagerManager]) -> str:
             f"<div class='sub' style='margin-top:6px;color:#86efac'>Live TCN: "
             f"<b>{html.escape(str(live.get('stage')))}</b> ({float(live.get('confidence', 0.0)) * 100:.0f}% conf)</div>"
         )
+        ch = st.get("chatter") or {}
+        if int(ch.get("window_epochs", 0)) > 0:
+            live_html += (
+                f"<div class='sub' style='margin-top:3px'>Chatter ({ch.get('window_minutes', 0)}m): "
+                f"raw {ch.get('raw_flips_1h', 0)} &rarr; smoothed {ch.get('committed_transitions_1h', 0)} transitions "
+                f"({ch.get('committed_ping_pongs_1h', 0)} ping-pongs) · entropy {float(ch.get('mean_entropy_1h', 0.0)):.2f}</div>"
+            )
 
     status_labels = {
         "ready": ("ready", "#4ade80"),
@@ -1763,6 +1911,45 @@ def run_loop(
         "right": {"stage": None, "restlessness_5m": None, "target_temp_f": 70.0, "mode": "fixed"},
     }
 
+    def push_side_nudge(
+        side: str,
+        now_ts: float,
+        now_local: datetime.datetime,
+        ml_stage_info: Optional[Tuple[str, float]],
+        act: Optional[Dict[str, Any]],
+    ) -> None:
+        effective_stage = ml_stage_info[0] if ml_stage_info else side_meta[side]["stage"]
+        offset_f, conf, reason = brains[side].compute_nudge(
+            now_local,
+            effective_stage,
+            ambient_f,
+            humidity_pct,
+            activity=act,
+        )
+        brains[side].last_pushed_offset = offset_f
+        brains[side].last_pushed_stage = ml_stage_info[0] if ml_stage_info is not None else None
+        brains[side].last_push_ts = now_ts
+        if (
+            brains[side].thermal.n_explicit + brains[side].thermal.n_implicit == 0
+            and abs(offset_f) < 0.25
+        ):
+            reason = f"observing · night #{brains[side].thermal.n_nights + 1}"
+        nudge_body: Dict[str, Any] = {
+            "offset_f": offset_f,
+            "ttl_secs": NUDGE_TTL_SECS,
+            "confidence": round(conf, 2),
+            "reason": reason,
+        }
+        if ml_stage_info is not None:
+            nudge_body["stage"] = ml_stage_info[0]
+            nudge_body["confidence"] = round(max(conf, ml_stage_info[1]), 2)
+            nudge_body["reason"] = f"{reason} · TCN {ml_stage_info[0]}"
+        http_json(
+            f"{base_url.rstrip('/')}/api/side/{side}/adaptive/nudge",
+            method="POST",
+            body=nudge_body,
+        )
+
     backoff = 2.0
     while not STOP:
         sock = None
@@ -1840,9 +2027,6 @@ def run_loop(
                     continue
 
                 kind = ev.get("t")
-                if kind in ("piezo", "lps", "cap"):
-                    for stg in stg_map.values():
-                        stg.feed_raw_event(ev)
                 if kind == "ambient":
                     tc = ev.get("temp_c")
                     if tc is not None:
@@ -1864,6 +2048,28 @@ def run_loop(
                             now_local,
                             activity=act,
                         )
+                if kind in ("piezo", "lps", "cap", "hello"):
+                    for s, stg in stg_map.items():
+                        pred = stg.feed_raw_event(ev)
+                        if (
+                            pred is not None
+                            and s in brains
+                            and brains[s].present
+                            and side_meta[s]["mode"] == "adaptive"
+                        ):
+                            ml_stage_info = stg.live_stage_override(now_ts)
+                            if (
+                                ml_stage_info is not None
+                                and ml_stage_info[0] != brains[s].last_pushed_stage
+                                and (now_ts - brains[s].last_push_ts) >= 30.0
+                            ):
+                                hs = hs_map.get(s)
+                                act = hs.activity_for(s) if hs else None
+                                try:
+                                    push_side_nudge(s, now_ts, now_local, ml_stage_info, act)
+                                    threading.Thread(target=push_brain_status, daemon=True).start()
+                                except Exception as exc:
+                                    print(f"[brain:{s}] stage-transition push warning: {exc}", flush=True)
 
                 # Periodically poll /api/state (every 60s) for stage/restlessness and push nudges
                 if now_ts - last_state_poll >= 60.0:
@@ -1897,43 +2103,16 @@ def run_loop(
                                 side_meta[s]["target_temp_f"],
                                 activity=act,
                             )
-                            if (
-                                brains[s].present
-                                and side_meta[s]["mode"] == "adaptive"
-                                and (now_ts - brains[s].last_push_ts) >= push_interval_secs
-                            ):
+                            if brains[s].present and side_meta[s]["mode"] == "adaptive":
                                 stg = stg_map.get(s)
                                 ml_stage_info = stg.live_stage_override(now_ts) if stg is not None else None
-                                effective_stage = ml_stage_info[0] if ml_stage_info else side_meta[s]["stage"]
-                                offset_f, conf, reason = brains[s].compute_nudge(
-                                    now_local,
-                                    effective_stage,
-                                    ambient_f,
-                                    humidity_pct,
-                                    activity=act,
+                                stage_changed = (
+                                    ml_stage_info is not None
+                                    and ml_stage_info[0] != brains[s].last_pushed_stage
                                 )
-                                brains[s].last_pushed_offset = offset_f
-                                brains[s].last_push_ts = now_ts
-                                if (
-                                    brains[s].thermal.n_explicit + brains[s].thermal.n_implicit == 0
-                                    and abs(offset_f) < 0.25
-                                ):
-                                    reason = f"observing · night #{brains[s].thermal.n_nights + 1}"
-                                nudge_body: Dict[str, Any] = {
-                                    "offset_f": offset_f,
-                                    "ttl_secs": NUDGE_TTL_SECS,
-                                    "confidence": round(conf, 2),
-                                    "reason": reason,
-                                }
-                                if ml_stage_info is not None:
-                                    nudge_body["stage"] = ml_stage_info[0]
-                                    nudge_body["confidence"] = round(max(conf, ml_stage_info[1]), 2)
-                                    nudge_body["reason"] = f"{reason} · TCN {ml_stage_info[0]}"
-                                http_json(
-                                    f"{base_url.rstrip('/')}/api/side/{s}/adaptive/nudge",
-                                    method="POST",
-                                    body=nudge_body,
-                                )
+                                since_push = now_ts - brains[s].last_push_ts
+                                if since_push >= push_interval_secs or (stage_changed and since_push >= 30.0):
+                                    push_side_nudge(s, now_ts, now_local, ml_stage_info, act)
                         push_brain_status()
                     except Exception as exc:
                         print(f"[brain] state poll/push warning: {exc}", flush=True)

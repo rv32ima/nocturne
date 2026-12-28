@@ -396,12 +396,16 @@ pub enum RawSensorEvent {
         rp: bool,
         lhr: Option<f32>,
         rhr: Option<f32>,
+        lfhr: Option<f32>,
+        rfhr: Option<f32>,
         lhrv: Option<f32>,
         rhrv: Option<f32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         lbr: Option<f32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         rbr: Option<f32>,
+        lfbr: Option<f32>,
+        rfbr: Option<f32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         lbr_r: Option<f32>,
         #[serde(skip_serializing_if = "Option::is_none")]
