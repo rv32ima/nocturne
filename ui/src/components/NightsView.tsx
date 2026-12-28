@@ -181,6 +181,21 @@ function SessionSparkline({ trace }: { trace?: SessionTracePoint[] }) {
   );
 }
 
+function useIsMobile(): boolean {
+  const [mobile, setMobile] = useState(() =>
+    typeof window !== "undefined" && window.matchMedia("(max-width: 760px)").matches,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(max-width: 760px)");
+    const onChange = (e: MediaQueryListEvent) => setMobile(e.matches);
+    setMobile(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return mobile;
+}
+
 interface ChartProps {
   trace: SessionTracePoint[];
   unit: TempUnit;
@@ -188,6 +203,7 @@ interface ChartProps {
   onHover: (idx: number | null) => void;
   gradId: string;
   diagnostic?: ThermalDiagnostic | null;
+  compact?: boolean;
 }
 
 function pointerToIdx(
@@ -205,11 +221,11 @@ function pointerToIdx(
   return Math.round(frac * (n - 1));
 }
 
-function ThermalChart({ trace, unit, activeIdx, onHover, gradId, diagnostic }: ChartProps) {
-  const w = 640;
-  const h = 166;
-  const padL = 42;
-  const padR = 16;
+function ThermalChart({ trace, unit, activeIdx, onHover, gradId, diagnostic, compact }: ChartProps) {
+  const w = compact ? 360 : 640;
+  const h = compact ? 166 : 166;
+  const padL = compact ? 34 : 42;
+  const padR = compact ? 10 : 16;
   const padT = 12;
   const padB = 24;
   const plotW = w - padL - padR;
@@ -231,7 +247,7 @@ function ThermalChart({ trace, unit, activeIdx, onHover, gradId, diagnostic }: C
   const mapY = (f: number) => padT + plotH - ((f - lo) / span) * plotH;
 
   const yTicks = [0, 1, 2, 3].map((k) => lo + (span * k) / 3);
-  const xTicks = pickTickIndices(trace.length, 6);
+  const xTicks = pickTickIndices(trace.length, compact ? 4 : 6);
 
   const hasWater = trace.some((p) => p.water_f != null && Number.isFinite(p.water_f));
   const targetPath = buildSegmentedPath(
@@ -414,9 +430,10 @@ interface VitalsChartProps {
   trace: SessionTracePoint[];
   activeIdx: number | null;
   onHover: (idx: number | null) => void;
+  compact?: boolean;
 }
 
-function VitalsChart({ trace, activeIdx, onHover }: VitalsChartProps) {
+function VitalsChart({ trace, activeIdx, onHover, compact }: VitalsChartProps) {
   const hrVals = trace
     .map((p) => p.hr_bpm)
     .filter((v): v is number => v != null && Number.isFinite(v));
@@ -436,10 +453,10 @@ function VitalsChart({ trace, activeIdx, onHover }: VitalsChartProps) {
     );
   }
 
-  const w = 640;
-  const h = 148;
-  const padL = 42;
-  const padR = 38;
+  const w = compact ? 360 : 640;
+  const h = compact ? 160 : 148;
+  const padL = compact ? 28 : 42;
+  const padR = compact ? 24 : 38;
   const padT = 12;
   const padB = 24;
   const plotW = w - padL - padR;
@@ -469,7 +486,7 @@ function VitalsChart({ trace, activeIdx, onHover }: VitalsChartProps) {
         )
       : "";
 
-  const xTicks = pickTickIndices(trace.length, 6);
+  const xTicks = pickTickIndices(trace.length, compact ? 4 : 6);
   const active = activeIdx != null ? trace[activeIdx] : null;
   const activeX = activeIdx != null ? mapX(activeIdx) : null;
   const barW = Math.max(3, Math.min(10, (plotW / Math.max(trace.length, 1)) * 0.45));
@@ -833,6 +850,7 @@ function NightDetail({
   gradId: string;
 }) {
   const [activeIdx, setActiveIdx] = useState<number | null>(null);
+  const isMobile = useIsMobile();
   const trace = Array.isArray(session.trace) ? session.trace : [];
 
   const eff =
@@ -883,9 +901,15 @@ function NightDetail({
             onHover={setActiveIdx}
             gradId={gradId}
             diagnostic={session.thermal_diagnostic}
+            compact={isMobile}
           />
 
-          <VitalsChart trace={trace} activeIdx={activeIdx} onHover={setActiveIdx} />
+          <VitalsChart
+            trace={trace}
+            activeIdx={activeIdx}
+            onHover={setActiveIdx}
+            compact={isMobile}
+          />
         </>
       )}
     </div>

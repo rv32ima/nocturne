@@ -2071,9 +2071,17 @@ input[type="range"] {
   .zone-card.mobile-hidden { display: none; }
   .sched-grid, .hw-grid { grid-template-columns: 1fr; }
   .bench-stats-3.bench-metrics-grid { grid-template-columns: repeat(2, 1fr); }
+  #view-nights > .panel:not(.brain-panel) {
+    background: transparent;
+    padding: 0;
+    border-radius: 0;
+    gap: 12px;
+  }
+  .nights-head .seg-group { grid-template-columns: repeat(3, 1fr); }
   .night-score-grid { grid-template-columns: repeat(2, 1fr); }
   .night-metrics-grid { grid-template-columns: repeat(2, 1fr); }
-  .night-detail { padding: 4px 12px 12px; }
+  .night-detail { padding: 4px 10px 12px; }
+  .night-chart-stage { padding: 10px 8px 6px; }
   .night-stages-head.scrubbing .night-stages-title { display: none; }
   .night-scrub-inline { gap: 6px; font-size: 11px; }
 }
