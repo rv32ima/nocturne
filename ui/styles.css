@@ -573,12 +573,26 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  min-height: 18px;
   font-size: 11.5px;
   color: var(--ink-soft);
 }
 
 .night-stages-sub {
   color: var(--ink-dim);
+  flex-shrink: 0;
+}
+
+.night-scrub-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .stage-bar {

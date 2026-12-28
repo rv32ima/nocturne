@@ -639,11 +639,13 @@ function VitalsChart({ trace, activeIdx, onHover }: VitalsChartProps) {
 function StageStrip({
   trace,
   inBedMinutes,
+  unit,
   activeIdx,
   onHover,
 }: {
   trace: SessionTracePoint[];
   inBedMinutes: number;
+  unit: TempUnit;
   activeIdx: number | null;
   onHover: (idx: number | null) => void;
 }) {
@@ -658,11 +660,37 @@ function StageStrip({
   }
   if (totalTagged === 0) return null;
 
+  const active = activeIdx != null && activeIdx < trace.length ? trace[activeIdx] : null;
+  const activeStage = active ? normalizePhase(active.phase) : null;
+
   return (
     <div class="night-stages">
       <div class="night-stages-head">
         <span>Sleep Stages</span>
-        <span class="night-stages-sub">15m intervals</span>
+        {active ? (
+          <span class="night-scrub-inline">
+            <span class="night-scrub-time">{fmtTraceTime(active.t)}</span>
+            {activeStage && (
+              <span class="night-scrub-pill" style={`color:${activeStage.color}`}>
+                {activeStage.label}
+              </span>
+            )}
+            <span>
+              {active.water_f != null
+                ? `${fmtTemp(active.water_f, unit, 1)} / ${fmtTemp(active.target_f, unit, 0)}`
+                : fmtTemp(active.target_f, unit, 0)}
+            </span>
+            {active.hr_bpm != null && (
+              <span class="hr-readout">{Math.round(active.hr_bpm)} bpm</span>
+            )}
+            {active.br_rpm != null && (
+              <span class="br-readout">{active.br_rpm.toFixed(1)} br/m</span>
+            )}
+            {active.motion != null && <span>Mot {Math.round(active.motion)}</span>}
+          </span>
+        ) : (
+          <span class="night-stages-sub">15m intervals</span>
+        )}
       </div>
       <div class="stage-bar" onPointerLeave={() => onHover(null)}>
         {mapped.map((st, i) => (
@@ -829,9 +857,6 @@ function NightDetail({
   }
   const metaLine = metaParts.length ? metaParts.join(" · ") : null;
 
-  const active = activeIdx != null && activeIdx < trace.length ? trace[activeIdx] : null;
-  const activeStage = active ? normalizePhase(active.phase) : null;
-
   return (
     <div class="night-detail">
       {session.sleep_score && (
@@ -840,31 +865,10 @@ function NightDetail({
 
       {trace.length >= 2 && (
         <>
-          {active && (
-            <div class="night-scrubber-bar">
-              <span class="night-scrub-time">{fmtTraceTime(active.t)}</span>
-              {activeStage && (
-                <span class="night-scrub-pill" style={`color:${activeStage.color}`}>
-                  {activeStage.label}
-                </span>
-              )}
-              <span>Target {fmtTemp(active.target_f, unit, 0)}</span>
-              {active.water_f != null && (
-                <span style="color:#6eb5ff">Water {fmtTemp(active.water_f, unit, 1)}</span>
-              )}
-              {active.hr_bpm != null && (
-                <span class="hr-readout">{Math.round(active.hr_bpm)} bpm</span>
-              )}
-              {active.br_rpm != null && (
-                <span class="br-readout">{active.br_rpm.toFixed(1)} br/m</span>
-              )}
-              {active.motion != null && <span>Mot {Math.round(active.motion)}</span>}
-            </div>
-          )}
-
           <StageStrip
             trace={trace}
             inBedMinutes={session.in_bed_minutes}
+            unit={unit}
             activeIdx={activeIdx}
             onHover={setActiveIdx}
           />
