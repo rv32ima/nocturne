@@ -3,8 +3,9 @@
 
 use std::collections::HashSet;
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -62,6 +63,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/calibrate-presence", post(calibrate_presence))
         .route("/api/benchmark/start", post(start_benchmark))
         .route("/api/benchmark/stop", post(stop_benchmark))
+        .route("/api/audio/status", get(get_audio_status))
+        .route("/api/audio/scan", post(scan_audio_devices))
+        .route("/api/audio/pair", post(pair_audio_device))
+        .route("/api/audio/config", put(update_audio_config))
+        .route("/api/audio/test", post(test_audio_chime))
+        .route("/api/audio/stop", post(stop_audio_chime))
+        .route(
+            "/api/audio/tracks/{name}",
+            put(upload_audio_track)
+                .delete(delete_audio_track)
+                .layer(DefaultBodyLimit::max(42 * 1024 * 1024)),
+        )
         .route("/api/mock/tap", post(mock_tap))
         .route("/api/mock/presence", post(mock_presence))
         .with_state(state)
@@ -731,4 +744,184 @@ async fn mock_presence(
         })
         .await;
     Ok(StatusCode::ACCEPTED)
+}
+
+async fn get_audio_status(State(state): State<AppState>) -> impl IntoResponse {
+    let (cfg, sounds_dir) = {
+        let g = state.inner.read().await;
+        (
+            g.config.audio.clone(),
+            crate::audio::sounds_dir_for(&g.config.state_path),
+        )
+    };
+    let devices = crate::audio::list_paired_devices().await;
+    let tracks = crate::audio::list_custom_tracks(&sounds_dir);
+    Json(crate::audio::AudioStatus {
+        playing: state.audio.is_playing(),
+        configured_mac: cfg.bt_speaker_mac,
+        configured_name: cfg.bt_speaker_name,
+        volume_pct: cfg.volume_pct,
+        chime: cfg.chime,
+        devices,
+        tracks,
+    })
+}
+
+async fn scan_audio_devices() -> impl IntoResponse {
+    match crate::audio::scan_bt_devices(8).await {
+        Ok(devices) => (StatusCode::OK, Json(serde_json::json!({ "devices": devices }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PairAudioReq {
+    mac: String,
+}
+
+async fn pair_audio_device(
+    State(state): State<AppState>,
+    Json(req): Json<PairAudioReq>,
+) -> impl IntoResponse {
+    match crate::audio::pair_and_connect(&req.mac).await {
+        Ok(dev) => {
+            if let Err(e) = state
+                .update_audio_config(
+                    Some(Some(dev.mac.clone())),
+                    Some(Some(dev.name.clone())),
+                    None,
+                    None,
+                )
+                .await
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e })),
+                )
+                    .into_response();
+            }
+            (StatusCode::OK, Json(serde_json::json!({ "device": dev }))).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateAudioConfigReq {
+    bt_speaker_mac: Option<Option<String>>,
+    bt_speaker_name: Option<Option<String>>,
+    volume_pct: Option<u8>,
+    chime: Option<String>,
+}
+
+async fn update_audio_config(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateAudioConfigReq>,
+) -> impl IntoResponse {
+    match state
+        .update_audio_config(
+            req.bt_speaker_mac,
+            req.bt_speaker_name,
+            req.volume_pct,
+            req.chime,
+        )
+        .await
+    {
+        Ok(audio) => (StatusCode::OK, Json(serde_json::json!({ "audio": audio }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct TestAudioReq {
+    chime: Option<String>,
+    volume_pct: Option<u8>,
+}
+
+async fn test_audio_chime(
+    State(state): State<AppState>,
+    body: Option<Json<TestAudioReq>>,
+) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let (cfg, sounds_dir) = {
+        let g = state.inner.read().await;
+        (
+            g.config.audio.clone(),
+            crate::audio::sounds_dir_for(&g.config.state_path),
+        )
+    };
+    let Some(mac) = cfg.bt_speaker_mac else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "No Bluetooth speaker configured yet" })),
+        )
+            .into_response();
+    };
+    let chime = req.chime.unwrap_or(cfg.chime);
+    let volume = req.volume_pct.unwrap_or(cfg.volume_pct);
+    state
+        .audio
+        .play_test(mac, chime, volume, Some(sounds_dir));
+    (StatusCode::ACCEPTED, Json(serde_json::json!({ "playing": true }))).into_response()
+}
+
+async fn stop_audio_chime(State(state): State<AppState>) -> impl IntoResponse {
+    state.audio.stop();
+    (StatusCode::OK, Json(serde_json::json!({ "playing": false }))).into_response()
+}
+
+async fn upload_audio_track(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let dir = state.sounds_dir().await;
+    match crate::audio::save_custom_track(&dir, &name, &body) {
+        Ok(saved) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "track": saved,
+                "tracks": crate::audio::list_custom_tracks(&dir),
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_audio_track(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let dir = state.sounds_dir().await;
+    match crate::audio::delete_custom_track(&dir, &name) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "tracks": crate::audio::list_custom_tracks(&dir),
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
 }

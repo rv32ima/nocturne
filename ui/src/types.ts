@@ -43,6 +43,8 @@ export interface AlarmConfig {
   hold_minutes: number;
   repeat_count: number;
   repeat_interval_minutes: number;
+  audio_alarm?: boolean;
+  audio_sound?: string | null;
 }
 
 export interface DaySchedule {
@@ -102,10 +104,37 @@ export interface PrimeConfig {
   time: string;
 }
 
+export interface AudioConfig {
+  bt_speaker_mac?: string | null;
+  bt_speaker_name?: string | null;
+  volume_pct: number;
+  chime: string;
+}
+
+export interface BtDevice {
+  mac: string;
+  name: string;
+  paired: boolean;
+  trusted: boolean;
+  connected: boolean;
+  has_audio_sink: boolean;
+}
+
+export interface AudioStatus {
+  playing: boolean;
+  configured_mac?: string | null;
+  configured_name?: string | null;
+  volume_pct: number;
+  chime: string;
+  devices: BtDevice[];
+  tracks: string[];
+}
+
 export interface Config {
   timezone: string;
   temperature_unit: TempUnit;
   prime: PrimeConfig;
+  audio?: AudioConfig;
   left: SideConfig;
   right: SideConfig;
 }

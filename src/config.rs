@@ -334,6 +334,13 @@ pub struct AlarmConfig {
     /// Minutes between repeat vibration waves (default 5).
     #[serde(default = "default_alarm_repeat_interval")]
     pub repeat_interval_minutes: u16,
+    /// Play a fade-in chime on the paired Bluetooth speaker when this alarm rings.
+    #[serde(default)]
+    pub audio_alarm: bool,
+    /// Optional per-day alarm sound override (`"sunrise"`, `"marimba"`, `"gentle"`, or `"file:<name>"`).
+    /// When `None`, falls back to `config.audio.chime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sound: Option<String>,
 }
 
 fn default_alarm_time() -> String {
@@ -372,6 +379,8 @@ impl Default for AlarmConfig {
             hold_minutes: default_hold_minutes(),
             repeat_count: default_alarm_repeat_count(),
             repeat_interval_minutes: default_alarm_repeat_interval(),
+            audio_alarm: false,
+            audio_sound: None,
         }
     }
 }
@@ -572,6 +581,27 @@ pub const WEEKDAY_KEYS: [&str; 7] = [
     "sunday",
 ];
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub bt_speaker_mac: Option<String>,
+    pub bt_speaker_name: Option<String>,
+    pub volume_pct: u8,
+    /// Built-in chime voice: `"sunrise"`, `"marimba"`, or `"gentle"`.
+    pub chime: String,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            bt_speaker_mac: None,
+            bt_speaker_name: None,
+            volume_pct: 60,
+            chime: "sunrise".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -592,6 +622,8 @@ pub struct Config {
     pub prime: PrimeConfig,
     #[serde(default)]
     pub mqtt: MqttConfig,
+    #[serde(default)]
+    pub audio: AudioConfig,
     pub left: SideConfig,
     pub right: SideConfig,
 }
@@ -641,6 +673,8 @@ impl Default for Config {
                         hold_minutes: default_hold_minutes(),
                         repeat_count: default_alarm_repeat_count(),
                         repeat_interval_minutes: default_alarm_repeat_interval(),
+                        audio_alarm: false,
+                        audio_sound: None,
                     },
                 },
             );
@@ -673,6 +707,8 @@ impl Default for Config {
                         hold_minutes: default_hold_minutes(),
                         repeat_count: default_alarm_repeat_count(),
                         repeat_interval_minutes: default_alarm_repeat_interval(),
+                        audio_alarm: false,
+                        audio_sound: None,
                     },
                 },
             );
@@ -688,6 +724,7 @@ impl Default for Config {
             led: LedConfig::default(),
             prime: PrimeConfig::default(),
             mqtt: MqttConfig::default(),
+            audio: AudioConfig::default(),
             left: SideConfig {
                 name: "Left".into(),
                 away: false,

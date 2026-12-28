@@ -1,4 +1,5 @@
-import type { Side, SideRuntime, StateSnapshot, TapAction } from "../types";
+import { useCallback, useEffect, useState } from "preact/hooks";
+import type { AudioStatus, BtDevice, Side, SideRuntime, StateSnapshot, TapAction } from "../types";
 import { fmtDelta, fmtTemp } from "../thermal";
 import { BenchmarkPanel } from "./BenchmarkPanel";
 import { DiagnosticFeed } from "./DiagnosticFeed";
@@ -22,6 +23,282 @@ function fmtTapAction(a?: TapAction): string {
   if (a.action === "temp_delta") return `${a.delta_f > 0 ? "+" : ""}${a.delta_f}°F`;
   if (a.action === "dismiss_or_toggle_power") return "Dismiss / power";
   return a.action;
+}
+
+function BluetoothAudioPanel({
+  state,
+  onApi,
+  onToast,
+}: {
+  state: StateSnapshot;
+  onApi: (path: string, method?: string, body?: unknown) => Promise<unknown>;
+  onToast: (msg: string) => void;
+}) {
+  const [status, setStatus] = useState<AudioStatus | null>(null);
+  const [devices, setDevices] = useState<BtDevice[]>([]);
+  const [tracks, setTracks] = useState<string[]>([]);
+  const [scanning, setScanning] = useState(false);
+  const [pairingMac, setPairingMac] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [uploading, setUploading] = useState(false);
+
+  const audioCfg = state.config.audio;
+  const chime = status?.chime ?? audioCfg?.chime ?? "sunrise";
+  const volume = status?.volume_pct ?? audioCfg?.volume_pct ?? 60;
+  const configuredMac = status?.configured_mac ?? audioCfg?.bt_speaker_mac ?? null;
+  const configuredName = status?.configured_name ?? audioCfg?.bt_speaker_name ?? null;
+
+  const refresh = useCallback(() => {
+    fetch("/api/audio/status")
+      .then((r) => r.json())
+      .then((d: AudioStatus) => {
+        setStatus(d);
+        if (Array.isArray(d.devices)) {
+          setDevices(d.devices);
+        }
+        if (Array.isArray(d.tracks)) {
+          setTracks(d.tracks);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  const activeDev = configuredMac
+    ? devices.find((d) => d.mac.toUpperCase() === configuredMac.toUpperCase())
+    : null;
+  const metaText = activeDev?.has_audio_sink
+    ? "A2DP ready"
+    : activeDev?.connected
+      ? "Connected"
+      : configuredMac
+        ? "Paired (standby)"
+        : "Not configured";
+
+  const handleScan = () => {
+    setScanning(true);
+    onApi("/api/audio/scan", "POST")
+      .then((res) => {
+        const list = (res as { devices?: BtDevice[] })?.devices;
+        if (Array.isArray(list)) {
+          setDevices(list);
+          onToast(`Found ${list.length} Bluetooth device${list.length === 1 ? "" : "s"}`);
+        }
+      })
+      .catch((e) => onToast(`Scan failed: ${String(e)}`))
+      .finally(() => setScanning(false));
+  };
+
+  const handlePair = (dev: BtDevice) => {
+    setPairingMac(dev.mac);
+    onApi("/api/audio/pair", "POST", { mac: dev.mac })
+      .then(() => {
+        onToast(`Paired ${dev.name}`);
+        refresh();
+      })
+      .catch((e) => onToast(`Pair failed: ${String(e)}`))
+      .finally(() => setPairingMac(null));
+  };
+
+  const updateAudio = (patch: { volume_pct?: number; chime?: string }) => {
+    onApi("/api/audio/config", "PUT", patch)
+      .then(() => refresh())
+      .catch((e) => onToast(`Audio update failed: ${String(e)}`));
+  };
+
+  const handleTest = (overrideSound?: string) => {
+    const sound = overrideSound ?? chime;
+    setTesting(true);
+    onApi("/api/audio/test", "POST", { chime: sound, volume_pct: volume })
+      .then(() => {
+        onToast(sound.startsWith("file:") ? `Previewing ${sound.slice(5)}` : "Playing test chime");
+        setTimeout(() => {
+          setTesting(false);
+          refresh();
+        }, sound.startsWith("file:") ? 8200 : 4200);
+      })
+      .catch((e) => {
+        setTesting(false);
+        onToast(`Chime failed: ${String(e)}`);
+      });
+  };
+
+  const handleStop = () => {
+    onApi("/api/audio/stop", "POST")
+      .then(() => {
+        setTesting(false);
+        refresh();
+      })
+      .catch(() => {});
+  };
+
+  const handleUpload = (file: File | undefined) => {
+    if (!file) return;
+    setUploading(true);
+    fetch(`/api/audio/tracks/${encodeURIComponent(file.name)}`, {
+      method: "PUT",
+      body: file,
+    })
+      .then(async (r) => {
+        const data = (await r.json()) as { track?: string; tracks?: string[]; error?: string };
+        if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+        if (Array.isArray(data.tracks)) setTracks(data.tracks);
+        onToast(`Uploaded ${data.track ?? file.name}`);
+      })
+      .catch((e) => onToast(`Upload failed: ${String(e)}`))
+      .finally(() => setUploading(false));
+  };
+
+  const handleDeleteTrack = (name: string) => {
+    onApi(`/api/audio/tracks/${encodeURIComponent(name)}`, "DELETE")
+      .then((res) => {
+        const list = (res as { tracks?: string[] })?.tracks;
+        if (Array.isArray(list)) setTracks(list);
+        onToast(`Removed ${name}`);
+      })
+      .catch((e) => onToast(`Delete failed: ${String(e)}`));
+  };
+
+  return (
+    <div class="panel panel-compact">
+      <div class="panel-title">
+        <span>Bluetooth Audio</span>
+        <span class="panel-title-meta">{metaText}</span>
+      </div>
+      <div class="field-row">
+        <label>Speaker</label>
+        <span style={{ fontSize: "13px", color: configuredMac ? "var(--ink)" : "var(--ink-dim)" }}>
+          {configuredName || configuredMac || "None selected"}
+        </span>
+      </div>
+      <div class="field-row">
+        <label>Default sound</label>
+        <select
+          value={chime}
+          onChange={(e) => updateAudio({ chime: e.currentTarget.value })}
+        >
+          <option value="sunrise">Sunrise</option>
+          <option value="marimba">Marimba</option>
+          <option value="gentle">Gentle</option>
+          {tracks.map((t) => (
+            <option key={t} value={`file:${t}`}>
+              {t}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div class="field-row">
+        <label>Volume · {volume}%</label>
+        <input
+          type="range"
+          min="10"
+          max="100"
+          step="5"
+          value={volume}
+          onChange={(e) => updateAudio({ volume_pct: Number(e.currentTarget.value) })}
+        />
+      </div>
+      <div class="action-group">
+        <button
+          class="btn btn-primary btn-sm"
+          disabled={!configuredMac || testing}
+          onClick={() => handleTest()}
+        >
+          {testing ? "Playing…" : "Test Sound"}
+        </button>
+        {(testing || status?.playing) && (
+          <button class="btn btn-quiet btn-sm" onClick={handleStop}>
+            Stop
+          </button>
+        )}
+        <button class="btn btn-quiet btn-sm" disabled={scanning} onClick={handleScan}>
+          {scanning ? "Scanning (8s)…" : "Scan Speakers"}
+        </button>
+        <label class="btn btn-quiet btn-sm" style={{ cursor: uploading ? "wait" : "pointer" }}>
+          {uploading ? "Uploading…" : "Upload Audio"}
+          <input
+            type="file"
+            accept=".flac,.mp3,.wav,.ogg,.opus,.m4a,.aac"
+            style={{ display: "none" }}
+            disabled={uploading}
+            onChange={(e) => {
+              const f = e.currentTarget.files?.[0];
+              e.currentTarget.value = "";
+              handleUpload(f);
+            }}
+          />
+        </label>
+      </div>
+      {tracks.length > 0 && (
+        <div class="bt-device-list">
+          {tracks.map((t) => (
+            <div class="bt-device-row" key={t}>
+              <div class="bt-device-info">
+                <span class="bt-device-name">{t}</span>
+                <span class="bt-device-meta">Custom track · selectable per day in Schedules</span>
+              </div>
+              <div style={{ display: "inline-flex", gap: "6px", flexShrink: 0 }}>
+                <button
+                  class="btn btn-quiet btn-sm"
+                  disabled={!configuredMac || testing}
+                  onClick={() => handleTest(`file:${t}`)}
+                >
+                  Play
+                </button>
+                <button
+                  class="btn btn-quiet btn-sm"
+                  onClick={() => handleDeleteTrack(t)}
+                >
+                  Remove
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      {devices.length > 0 && (
+        <div class="bt-device-list">
+          {devices.map((dev) => {
+            const isSelected =
+              configuredMac != null &&
+              dev.mac.toUpperCase() === configuredMac.toUpperCase();
+            return (
+              <div class="bt-device-row" key={dev.mac}>
+                <div class="bt-device-info">
+                  <span class="bt-device-name">{dev.name}</span>
+                  <span class="bt-device-meta">
+                    {dev.has_audio_sink
+                      ? "A2DP connected"
+                      : dev.connected
+                        ? "Connected"
+                        : dev.paired
+                          ? "Paired"
+                          : dev.mac}
+                  </span>
+                </div>
+                <button
+                  class={`btn btn-sm ${isSelected ? "btn-primary" : "btn-quiet"}`}
+                  disabled={pairingMac != null}
+                  onClick={() => handlePair(dev)}
+                >
+                  {pairingMac === dev.mac
+                    ? "Connecting…"
+                    : isSelected && dev.has_audio_sink
+                      ? "Active"
+                      : dev.paired
+                        ? "Use"
+                        : "Pair"}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function HardwareView({ state, onApi, onToast }: HardwareViewProps) {
@@ -306,6 +583,8 @@ export function HardwareView({ state, onApi, onToast }: HardwareViewProps) {
               })}
             </div>
           </div>
+
+          <BluetoothAudioPanel state={state} onApi={onApi} onToast={onToast} />
         </div>
 
         <div class="hw-col">

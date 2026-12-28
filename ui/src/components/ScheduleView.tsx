@@ -101,6 +101,16 @@ export function ScheduleView({ state, onApi, onToast }: ScheduleViewProps) {
     });
   }, []);
 
+  const [audioTracks, setAudioTracks] = useState<string[]>([]);
+  useEffect(() => {
+    fetch("/api/audio/status")
+      .then((r) => r.json())
+      .then((d: { tracks?: string[] }) => {
+        if (Array.isArray(d.tracks)) setAudioTracks(d.tracks);
+      })
+      .catch(() => {});
+  }, []);
+
   const persistSchedule = useCallback(
     (targetSide: Side, targetDay: DayKey, payload: DaySchedule, immediate = false) => {
       const cloned = structuredClone(payload);
@@ -845,6 +855,54 @@ export function ScheduleView({ state, onApi, onToast }: ScheduleViewProps) {
                     }, "edit");
                   }}
                 />
+              </div>
+            )}
+            <div class="subcard-sub" style="margin-top:6px;">
+              <span>Bluetooth Audio</span>
+              <label class="toggle-label">
+                <input
+                  type="checkbox"
+                  checked={Boolean(schedDraft.alarm.audio_alarm)}
+                  onInput={(e) => {
+                    const checked = e.currentTarget.checked;
+                    updateSched(
+                      (d) => {
+                        d.alarm.audio_alarm = checked;
+                      },
+                      "edit",
+                      true,
+                    );
+                  }}
+                />{" "}
+                Play audio
+              </label>
+            </div>
+            {schedDraft.alarm.audio_alarm && (
+              <div class="field-row">
+                <label>Sound ({DAY_SHORT[day]})</label>
+                <select
+                  value={schedDraft.alarm.audio_sound ?? ""}
+                  onChange={(e) => {
+                    const val = e.currentTarget.value;
+                    updateSched(
+                      (d) => {
+                        d.alarm.audio_sound = val ? val : null;
+                      },
+                      "edit",
+                      true,
+                    );
+                  }}
+                >
+                  <option value="">Default ({state.config.audio?.chime?.replace(/^file:/, "") ?? "sunrise"})</option>
+                  <option value="sunrise">Sunrise</option>
+                  <option value="marimba">Marimba</option>
+                  <option value="gentle">Gentle</option>
+                  {audioTracks.map((t) => (
+                    <option key={t} value={`file:${t}`}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
               </div>
             )}
             <div class="subcard-sub" style="margin-top:6px;">

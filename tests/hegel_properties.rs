@@ -113,6 +113,8 @@ fn thermal_wake_and_alarm_waves_obey_bounds_and_midnight_wrap(tc: TestCase) {
         hold_minutes: hold_mins,
         repeat_count,
         repeat_interval_minutes: u16::from(repeat_interval),
+        audio_alarm: false,
+        audio_sound: None,
     };
 
     // Sweep relative minutes across the ramp and verify monotonicity & strict [55, 110] bounds.

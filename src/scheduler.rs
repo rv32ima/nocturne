@@ -532,8 +532,22 @@ impl SchedulerRunner {
             }
         }
 
-        // 2b. Multi-wave vibration alarm (wave 1 at effective_alarm_time, follow-up
-        // waves every repeat_interval_minutes until dismissed or bed exit).
+        // 2a-bis. Pre-connect paired Bluetooth speaker 1 minute before alarm.time so it wakes cleanly.
+        if day_sched.alarm.enabled && day_sched.alarm.audio_alarm {
+            if let (Some(now_m), Some(alarm_m)) =
+                (parse_hhmm(hhmm), parse_hhmm(effective_alarm_time))
+            {
+                if (alarm_m + 1440 - now_m) % 1440 == 1 {
+                    let pkey = format!("audio_pre:{}:{minute_stamp}", side.as_str());
+                    if self.fired_minute_keys.insert(pkey) {
+                        self.state.preconnect_audio().await;
+                    }
+                }
+            }
+        }
+
+        // 2b. Multi-wave vibration + Bluetooth audio alarm (wave 1 at effective_alarm_time,
+        // follow-up waves every repeat_interval_minutes until dismissed or bed exit).
         if let Some((wave, rel_min)) =
             evaluate_alarm_wave(&day_sched.alarm, effective_alarm_time, hhmm)
         {
@@ -557,9 +571,11 @@ impl SchedulerRunner {
                                 .await;
                         }
                     }
+                    if day_sched.alarm.intensity > 0 || day_sched.alarm.audio_alarm {
+                        self.state.mark_alarm_wave_active(side, &alarm_key).await;
+                    }
                     if day_sched.alarm.intensity > 0 {
                         let total_waves = day_sched.alarm.repeat_count.clamp(1, 8);
-                        self.state.mark_alarm_wave_active(side, &alarm_key).await;
                         tracing::info!(
                             side = side.as_str(),
                             time = %hhmm,
@@ -575,6 +591,21 @@ impl SchedulerRunner {
                                 day_sched.alarm.pattern,
                                 day_sched.alarm.duration_secs,
                                 true,
+                            )
+                            .await;
+                    }
+                    if day_sched.alarm.audio_alarm {
+                        tracing::info!(
+                            side = side.as_str(),
+                            time = %hhmm,
+                            wave,
+                            duration_secs = day_sched.alarm.duration_secs,
+                            "Triggering Bluetooth audio alarm chime"
+                        );
+                        self.state
+                            .trigger_audio_alarm(
+                                day_sched.alarm.duration_secs,
+                                day_sched.alarm.audio_sound.as_deref(),
                             )
                             .await;
                     }
@@ -922,6 +953,8 @@ mod tests {
             hold_minutes: 15,
             repeat_count: 3,
             repeat_interval_minutes: 5,
+            audio_alarm: false,
+            audio_sound: None,
         };
         // Outside window
         assert_eq!(evaluate_thermal_wake(&alarm, "08:00", "07:29", 70.0), None);
@@ -974,6 +1007,8 @@ mod tests {
             hold_minutes: 15,
             repeat_count: 3,
             repeat_interval_minutes: 5,
+            audio_alarm: false,
+            audio_sound: None,
         };
         assert_eq!(evaluate_alarm_wave(&alarm, "08:00", "07:59"), None);
         assert_eq!(evaluate_alarm_wave(&alarm, "08:00", "08:00"), Some((1, 0)));

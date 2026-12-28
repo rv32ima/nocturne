@@ -487,6 +487,7 @@ pub struct AppState {
     pub raw_tx: broadcast::Sender<RawSensorEvent>,
     pub raw_spool: crate::spool::RawSpool,
     pub cal_tx: mpsc::Sender<()>,
+    pub audio: Arc<crate::audio::AudioAlarmController>,
 }
 
 impl AppState {
@@ -571,6 +572,7 @@ impl AppState {
             raw_tx,
             raw_spool,
             cal_tx,
+            audio: crate::audio::AudioAlarmController::new(),
         }
     }
 
@@ -915,6 +917,7 @@ impl AppState {
             tw
         };
         let _ = self.hw_tx.send(HardwareCmd::CancelVibration { side }).await;
+        self.audio.stop();
         if was_thermal_wake {
             tracing::info!(
                 side = side.as_str(),
@@ -933,6 +936,86 @@ impl AppState {
             Side::Right => &mut g.right_wake,
         };
         wk.active_alarm_key = Some(alarm_key.to_string());
+    }
+
+    pub async fn sounds_dir(&self) -> PathBuf {
+        let g = self.inner.read().await;
+        crate::audio::sounds_dir_for(&g.config.state_path)
+    }
+
+    pub async fn trigger_audio_alarm(&self, duration_secs: u32, sound_override: Option<&str>) {
+        let (audio_cfg, sounds_dir) = {
+            let g = self.inner.read().await;
+            (
+                g.config.audio.clone(),
+                crate::audio::sounds_dir_for(&g.config.state_path),
+            )
+        };
+        if let Some(mac) = audio_cfg.bt_speaker_mac {
+            let sound = sound_override
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or(audio_cfg.chime);
+            self.audio.start_alarm(
+                mac,
+                sound,
+                audio_cfg.volume_pct,
+                duration_secs,
+                Some(sounds_dir),
+            );
+        }
+    }
+
+    pub async fn preconnect_audio(&self) {
+        let mac = {
+            let g = self.inner.read().await;
+            g.config.audio.bt_speaker_mac.clone()
+        };
+        if let Some(mac) = mac {
+            self.audio.preconnect(mac);
+        }
+    }
+
+    pub async fn update_audio_config(
+        &self,
+        bt_speaker_mac: Option<Option<String>>,
+        bt_speaker_name: Option<Option<String>>,
+        volume_pct: Option<u8>,
+        chime: Option<String>,
+    ) -> Result<crate::config::AudioConfig, String> {
+        let (cfg_clone, path, out_audio) = {
+            let mut g = self.inner.write().await;
+            if let Some(mac_opt) = bt_speaker_mac {
+                g.config.audio.bt_speaker_mac = match mac_opt {
+                    Some(m) if !m.trim().is_empty() => Some(crate::audio::normalize_mac(&m)?),
+                    _ => None,
+                };
+            }
+            if let Some(name_opt) = bt_speaker_name {
+                g.config.audio.bt_speaker_name = name_opt.filter(|s| !s.trim().is_empty());
+            }
+            if let Some(v) = volume_pct {
+                g.config.audio.volume_pct = v.clamp(1, 100);
+            }
+            if let Some(c) = chime {
+                let trimmed = c.trim();
+                if let Some(fname) = trimmed.strip_prefix("file:") {
+                    let clean = crate::audio::sanitize_track_name(fname)?;
+                    g.config.audio.chime = format!("file:{clean}");
+                } else {
+                    let norm = match trimmed.to_ascii_lowercase().as_str() {
+                        "marimba" => "marimba",
+                        "gentle" => "gentle",
+                        _ => "sunrise",
+                    };
+                    g.config.audio.chime = norm.to_string();
+                }
+            }
+            (g.config.clone(), g.config_path.clone(), g.config.audio.clone())
+        };
+        cfg_clone.save_atomic(&path).map_err(|e| e.to_string())?;
+        self.broadcast().await;
+        Ok(out_audio)
     }
 
     pub async fn is_alarm_dismissed(&self, side: Side, alarm_key: &str) -> bool {
