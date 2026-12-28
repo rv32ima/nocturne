@@ -345,6 +345,7 @@ impl AdaptiveMachine {
             local_hhmm: &hhmm,
             power_off_hhmm: "10:00",
             day_enabled: true,
+            is_on: false,
             present: tick.present,
             restlessness_5m: tick.mot5,
             motion_mature_5m: true,

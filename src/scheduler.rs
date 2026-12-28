@@ -344,6 +344,7 @@ impl SchedulerRunner {
                         local_hhmm: hhmm,
                         power_off_hhmm: &day_sched.power_off,
                         day_enabled: day_sched.enabled,
+                        is_on: side_rt.is_on,
                         present: side_rt.present,
                         restlessness_5m: side_rt.restlessness_5m.unwrap_or(0.0),
                         motion_mature_5m: side_rt.motion_mature_5m,

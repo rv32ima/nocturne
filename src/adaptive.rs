@@ -152,6 +152,7 @@ pub struct AdaptiveInputs<'a> {
     pub local_hhmm: &'a str,
     pub power_off_hhmm: &'a str,
     pub day_enabled: bool,
+    pub is_on: bool,
     pub present: bool,
     pub restlessness_5m: f32,
     pub motion_mature_5m: bool,
@@ -326,8 +327,10 @@ impl AdaptiveSideState {
             };
         }
 
-        // Start bedtime prep window at `cfg.prep_time - prep_lead_mins`..=`cfg.prep_time` when idle
-        // (only if today's schedule is enabled and no session was manually ended in the last 2h).
+        // Start bedtime prep window at `cfg.prep_time - prep_lead_mins`..=`cfg.prep_time` when idle,
+        // OR immediately if the user manually turned the bed ON inside the bedtime entry window
+        // (`[prep_time - 60m, 06:00)`), so manual power-on near bedtime seamlessly engages adaptive.
+        let in_entry_window = in_bedtime_entry_window(inp.local_hhmm, &cfg.prep_time);
         let recently_ended = self
             .last_session_ended_at
             .map(|t| now - t < Duration::hours(2))
@@ -336,14 +339,14 @@ impl AdaptiveSideState {
             && !recently_ended
             && self.bed_entry_at.is_none()
             && self.prep_started_at.is_none()
-            && in_prep_start_window(inp.local_hhmm, &cfg.prep_time, inp.prep_lead_mins)
+            && (in_prep_start_window(inp.local_hhmm, &cfg.prep_time, inp.prep_lead_mins)
+                || (inp.is_on && in_entry_window))
         {
             self.prep_started_at = Some(now);
         }
 
         // Track continuous presence dwell inside the bedtime entry window so brief sit-downs
         // don't prematurely trigger sleep mode.
-        let in_entry_window = in_bedtime_entry_window(inp.local_hhmm, &cfg.prep_time);
         if inp.present && in_entry_window {
             self.present_since.get_or_insert(now);
         } else {
@@ -413,12 +416,21 @@ impl AdaptiveSideState {
 
         // 2. Active sleep session anchored to `bed_entry_at`
         let Some(entry_at) = self.bed_entry_at else {
+            let dwell_reason = if inp.day_enabled && !recently_ended && in_entry_window {
+                self.present_since.map(|since| {
+                    let rem_secs = (BED_ENTRY_DWELL_SECS - (now - since).num_seconds()).max(1);
+                    let rem_mins = (rem_secs + 59) / 60;
+                    format!("Starting adaptive in ~{rem_mins}m…")
+                })
+            } else {
+                None
+            };
             return AdaptiveDecision {
                 phase: None,
                 target_temp_f: None,
                 power_on: false,
                 power_off: false,
-                reason: None,
+                reason: dwell_reason,
                 bed_entry_at: None,
             };
         };
@@ -1081,6 +1093,7 @@ mod tests {
             local_hhmm: hhmm,
             power_off_hhmm: "10:00",
             day_enabled: true,
+            is_on: false,
             present: false,
             restlessness_5m: 0.0,
             motion_mature_5m: true,
@@ -1589,5 +1602,51 @@ mod tests {
         i_f3.present = true;
         i_f3.external_stage = Some(SleepStage::Rem);
         assert_eq!(st.step(i_f3).phase, Some("rem"));
+    }
+
+    #[test]
+    fn manual_power_on_in_bedtime_window_engages_adaptive_and_dwell_shows_countdown() {
+        let cfg = test_cfg(); // prep_time=22:00 -> entry window [21:00, 06:00)
+        let t0 = Utc::now();
+
+        // 1. Climb in at 23:15 with bed OFF -> shows dwell countdown instead of blank silence
+        let mut st = AdaptiveSideState::default();
+        let mut i0 = base_inputs(&cfg, t0, "23:15");
+        i0.present = true;
+        let d0 = st.step(i0);
+        assert!(!d0.power_on);
+        assert_eq!(d0.reason.as_deref(), Some("Starting adaptive in ~3m…"));
+
+        let mut i1 = base_inputs(&cfg, t0 + Duration::seconds(90), "23:16");
+        i1.present = true;
+        let d1 = st.step(i1);
+        assert!(!d1.power_on);
+        assert_eq!(d1.reason.as_deref(), Some("Starting adaptive in ~2m…"));
+
+        // 2. Manual power-on while empty inside bedtime window (23:04) immediately enters prep
+        let mut st2 = AdaptiveSideState::default();
+        let mut i_on = base_inputs(&cfg, t0, "23:04");
+        i_on.is_on = true;
+        let d_prep = st2.step(i_on);
+        assert!(d_prep.power_on);
+        assert_eq!(d_prep.phase, Some("prep"));
+
+        // 3. Manual power-on while ALREADY in bed inside bedtime window immediately enters awake!
+        let mut st3 = AdaptiveSideState::default();
+        let mut i_both = base_inputs(&cfg, t0, "23:04");
+        i_both.is_on = true;
+        i_both.present = true;
+        let d_awake = st3.step(i_both);
+        assert!(d_awake.power_on);
+        assert_eq!(d_awake.phase, Some("awake"));
+
+        // 4. Manual power-on outside bedtime window (14:00 afternoon nap) does NOT hijack adaptive
+        let mut st4 = AdaptiveSideState::default();
+        let mut i_day = base_inputs(&cfg, t0, "14:00");
+        i_day.is_on = true;
+        i_day.present = true;
+        let d_day = st4.step(i_day);
+        assert!(!d_day.power_on);
+        assert_eq!(d_day.phase, None);
     }
 }
