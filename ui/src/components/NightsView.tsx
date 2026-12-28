@@ -744,7 +744,13 @@ function ScoreRing({ score }: { score: SleepScore }) {
   );
 }
 
-function SleepScoreBreakdown({ score }: { score: SleepScore }) {
+function SleepScoreBreakdown({
+  score,
+  meta,
+}: {
+  score: SleepScore;
+  meta: string | null;
+}) {
   const color = scoreTierColor(score.tier);
   const rows = [
     { key: "duration", title: "Duration", part: score.duration },
@@ -754,15 +760,10 @@ function SleepScoreBreakdown({ score }: { score: SleepScore }) {
   ];
 
   return (
-    <div class="night-score-card">
+    <div class="night-score-strip">
       <div class="night-score-head">
-        <div class="night-score-title-wrap">
-          <span class="night-score-title">Sleep Score</span>
-          <span class={`night-score-pill score-tier-${score.tier}`}>
-            {score.total} · {score.label}
-          </span>
-        </div>
-        <span class="night-score-sub">out of 100</span>
+        <span class={`night-score-label score-tier-${score.tier}`}>{score.label}</span>
+        {meta && <span class="night-score-sub">{meta}</span>}
       </div>
       <div class="night-score-grid">
         {rows.map(({ key, title, part }) => {
@@ -814,95 +815,52 @@ function NightDetail({
   const minTemp = tempVals.length ? Math.min(...tempVals) : null;
   const maxTemp = tempVals.length ? Math.max(...tempVals) : null;
 
+  const metaParts: string[] = [];
+  if (session.duration_minutes && session.duration_minutes > session.in_bed_minutes && eff != null) {
+    metaParts.push(`${fmtDur(session.duration_minutes)} span (${eff}%)`);
+  }
+  if (session.hr_min_bpm != null && session.hr_max_bpm != null) {
+    metaParts.push(`${Math.round(session.hr_min_bpm)}–${Math.round(session.hr_max_bpm)} bpm`);
+  }
+  if (minTemp != null && maxTemp != null) {
+    const lo = fmtTemp(minTemp, unit, 0);
+    const hi = fmtTemp(maxTemp, unit, 0);
+    metaParts.push(lo === hi ? lo : `${lo}–${hi}`);
+  }
+  const metaLine = metaParts.length ? metaParts.join(" · ") : null;
+
   const active = activeIdx != null && activeIdx < trace.length ? trace[activeIdx] : null;
   const activeStage = active ? normalizePhase(active.phase) : null;
 
   return (
     <div class="night-detail">
-      {session.sleep_score && <SleepScoreBreakdown score={session.sleep_score} />}
-      <div class="night-metrics-grid">
-        <div class="bench-stat">
-          <div class="bench-stat-label">In Bed</div>
-          <div class="bench-stat-val">{fmtDur(session.in_bed_minutes)}</div>
-          <div class="bench-stat-sub">
-            {session.duration_minutes && session.duration_minutes > session.in_bed_minutes
-              ? `${fmtDur(session.duration_minutes)} span · ${eff}%`
-              : trace.length > 0
-                ? `${trace.length} trace intervals`
-                : session.schedule_mode}
-          </div>
-        </div>
-
-        <div class="bench-stat">
-          <div class="bench-stat-label">Heart Rate</div>
-          <div class="bench-stat-val">
-            {session.hr_avg_bpm != null ? `${Math.round(session.hr_avg_bpm)} bpm` : "—"}
-          </div>
-          <div class="bench-stat-sub">
-            {session.hr_min_bpm != null && session.hr_max_bpm != null
-              ? `${Math.round(session.hr_min_bpm)}–${Math.round(session.hr_max_bpm)} bpm range`
-              : session.hr_min_bpm != null
-                ? `min ${Math.round(session.hr_min_bpm)} bpm`
-                : "no HR samples"}
-          </div>
-        </div>
-
-        <div class="bench-stat">
-          <div class="bench-stat-label">Breathing &amp; HRV</div>
-          <div class="bench-stat-val">
-            {session.breathing_avg_rpm != null
-              ? `${session.breathing_avg_rpm.toFixed(1)} br/m`
-              : "—"}
-          </div>
-          <div class="bench-stat-sub">
-            {session.hrv_avg_ms != null ? `HRV ${Math.round(session.hrv_avg_ms)} ms` : "no HRV samples"}
-          </div>
-        </div>
-
-        <div class="bench-stat">
-          <div class="bench-stat-label">Bed Temp Range</div>
-          <div class="bench-stat-val">
-            {minTemp != null && maxTemp != null
-              ? fmtTemp(minTemp, unit, 0) === fmtTemp(maxTemp, unit, 0)
-                ? fmtTemp(minTemp, unit, 0)
-                : `${fmtTemp(minTemp, unit, 0)} – ${fmtTemp(maxTemp, unit, 0)}`
-              : "—"}
-          </div>
-          <div class="bench-stat-sub">
-            {session.motion_avg != null ? `avg motion ${Math.round(session.motion_avg)}` : session.schedule_mode}
-          </div>
-        </div>
-      </div>
+      {session.sleep_score && (
+        <SleepScoreBreakdown score={session.sleep_score} meta={metaLine} />
+      )}
 
       {trace.length >= 2 && (
         <>
-          <div class="night-scrubber-bar">
-            {active ? (
-              <>
-                <span class="night-scrub-time">{fmtTraceTime(active.t)}</span>
-                {activeStage && (
-                  <span class="night-scrub-pill" style={`color:${activeStage.color}`}>
-                    {activeStage.label}
-                  </span>
-                )}
-                <span>Target {fmtTemp(active.target_f, unit, 0)}</span>
-                {active.water_f != null && (
-                  <span style="color:#6eb5ff">Water {fmtTemp(active.water_f, unit, 1)}</span>
-                )}
-                {active.hr_bpm != null && (
-                  <span class="hr-readout">{Math.round(active.hr_bpm)} bpm</span>
-                )}
-                {active.br_rpm != null && (
-                  <span class="br-readout">{active.br_rpm.toFixed(1)} br/m</span>
-                )}
-                {active.motion != null && <span>Mot {Math.round(active.motion)}</span>}
-              </>
-            ) : (
-              <span class="night-scrub-hint">
-                Hover or tap any chart below to inspect 15-minute intervals
-              </span>
-            )}
-          </div>
+          {active && (
+            <div class="night-scrubber-bar">
+              <span class="night-scrub-time">{fmtTraceTime(active.t)}</span>
+              {activeStage && (
+                <span class="night-scrub-pill" style={`color:${activeStage.color}`}>
+                  {activeStage.label}
+                </span>
+              )}
+              <span>Target {fmtTemp(active.target_f, unit, 0)}</span>
+              {active.water_f != null && (
+                <span style="color:#6eb5ff">Water {fmtTemp(active.water_f, unit, 1)}</span>
+              )}
+              {active.hr_bpm != null && (
+                <span class="hr-readout">{Math.round(active.hr_bpm)} bpm</span>
+              )}
+              {active.br_rpm != null && (
+                <span class="br-readout">{active.br_rpm.toFixed(1)} br/m</span>
+              )}
+              {active.motion != null && <span>Mot {Math.round(active.motion)}</span>}
+            </div>
+          )}
 
           <StageStrip
             trace={trace}
