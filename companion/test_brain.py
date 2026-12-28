@@ -600,6 +600,66 @@ class TestNocturneBrain(unittest.TestCase):
             self.assertEqual(reset_pred["chatter"]["session_raw_flips"], 0)
             self.assertEqual(reset_pred["chatter"]["session_committed_transitions"], 0)
 
+    def test_overlapping_workout_dedup_and_mixed_type_reason_label(self):
+        import fetch_google_health as ghealth
+
+        now = datetime.datetime(2026, 12, 28, 5, 27, 51, tzinfo=datetime.timezone.utc)
+        # Mirrors real multi-source Google Health response (Pixel Watch AZM + 0-AZM phone/app duplicates)
+        exercises = [
+            {
+                "exercise": {
+                    "interval": {"startTime": "2026-12-28T00:29:27Z", "endTime": "2026-12-28T00:54:12Z"},
+                    "metricsSummary": {"activeZoneMinutes": 22.0},
+                    "exerciseType": "EXERCISE_TYPE_WALKING",
+                }
+            },
+            {
+                "exercise": {
+                    "interval": {"startTime": "2026-12-28T00:21:12Z", "endTime": "2026-12-28T01:09:32Z"},
+                    "metricsSummary": {"activeZoneMinutes": 0.0},
+                    "exerciseType": "EXERCISE_TYPE_WALKING",
+                }
+            },
+            {
+                "exercise": {
+                    "interval": {"startTime": "2026-12-28T01:04:10Z", "endTime": "2026-12-28T01:53:45Z"},
+                    "metricsSummary": {"activeZoneMinutes": 57.0},
+                    "exerciseType": "EXERCISE_TYPE_STRENGTH_TRAINING",
+                }
+            },
+            {
+                "exercise": {
+                    "interval": {"startTime": "2026-12-28T00:54:14Z", "endTime": "2026-12-28T01:55:19Z"},
+                    "metricsSummary": {"activeZoneMinutes": 0.0},
+                    "exerciseType": "EXERCISE_TYPE_STRENGTH_TRAINING",
+                }
+            },
+            {
+                "exercise": {
+                    "interval": {"startTime": "2026-12-28T01:53:45Z", "endTime": "2026-12-28T02:23:20Z"},
+                    "metricsSummary": {"activeZoneMinutes": 52.0},
+                    "exerciseType": "EXERCISE_TYPE_WALKING",
+                }
+            },
+        ]
+        act = ghealth.summarize_activity(exercises, [], [], now_utc=now)
+        self.assertEqual(len(act["workouts"]), 3)
+        # 24.8 + 49.6 + 29.6 = 104.0m (not 213.3m with 0-AZM duplicates!)
+        self.assertAlmostEqual(act["total_workout_mins_24h"], 104.0, delta=0.5)
+        self.assertAlmostEqual(act["active_zone_mins_24h"], 131.0, delta=0.5)
+
+        with tempfile.TemporaryDirectory() as td:
+            b = SideBrain("right", Path(td) / "model-right.json")
+            _, _, reason = b.compute_nudge(
+                datetime.datetime(2026, 12, 27, 21, 30),
+                "sleep",
+                70.0,
+                45.0,
+                activity=act,
+            )
+            self.assertIn("3 workouts 104m", reason)
+            self.assertNotIn("walking 104m", reason)
+
 
 if __name__ == "__main__":
     unittest.main()

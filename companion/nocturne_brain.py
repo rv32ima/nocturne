@@ -453,7 +453,12 @@ class SideBrain:
             sign = "+" if offset_f > 0 else "−"
             st = (stage or self.last_stage or "sleep").lower()
             if strain >= 0.35 and workout_mins >= 10.0:
-                tag = f"{workout_type} {int(round(workout_mins))}m"
+                w_list = act.get("workouts") or []
+                types = {str(w.get("type") or "").strip() for w in w_list if w.get("type")}
+                if len(types) > 1:
+                    tag = f"{len(w_list)} workouts {int(round(workout_mins))}m"
+                else:
+                    tag = f"{workout_type} {int(round(workout_mins))}m"
                 prefix = "post-workout" if n_obs == 0 else "learned"
                 reason = f"{prefix} {sign}{abs(offset_f):.1f}° ({st} · {tag})"
             elif strain >= 0.35:

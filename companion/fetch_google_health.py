@@ -399,6 +399,51 @@ def _num(val: Any) -> float:
     return 0.0
 
 
+def _dedup_overlapping_workouts(raw_workouts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Collapse overlapping duplicate exercise records from multiple synced apps/devices.
+
+    When two sessions overlap by >= 50% of the shorter session's duration, keep the richer
+    record (higher AZM, then higher kcal, then longer duration) so multi-source syncs
+    (e.g. Pixel Watch + phone/Fitbit auto-detect) never double-count workout minutes.
+    """
+    if len(raw_workouts) <= 1:
+        return list(raw_workouts)
+
+    # Sort richest-first so authoritative wearable records (with AZM/kcal) win over passive duplicates.
+    ranked = sorted(
+        raw_workouts,
+        key=lambda w: (
+            w["_azm"] > 0.0,
+            w["_azm"],
+            w["_kcal"],
+            w["_dur_mins"],
+        ),
+        reverse=True,
+    )
+    kept: List[Dict[str, Any]] = []
+    for cand in ranked:
+        c_st = cand["_start"]
+        c_en = cand["_end"]
+        duplicate = False
+        if c_st is not None and c_en is not None and c_en > c_st:
+            c_secs = (c_en - c_st).total_seconds()
+            for prev in kept:
+                p_st = prev["_start"]
+                p_en = prev["_end"]
+                if p_st is None or p_en is None or p_en <= p_st:
+                    continue
+                ov_secs = (min(c_en, p_en) - max(c_st, p_st)).total_seconds()
+                if ov_secs <= 0:
+                    continue
+                shorter = min(c_secs, (p_en - p_st).total_seconds())
+                if shorter > 0 and (ov_secs / shorter) >= 0.50:
+                    duplicate = True
+                    break
+        if not duplicate:
+            kept.append(cand)
+    return kept
+
+
 def summarize_activity(
     exercise_points: List[Dict[str, Any]],
     azm_points: List[Dict[str, Any]],
@@ -409,13 +454,7 @@ def summarize_activity(
     now = now_utc or dt.datetime.now(dt.timezone.utc)
     cutoff = now - dt.timedelta(hours=24)
 
-    workouts: List[Dict[str, Any]] = []
-    total_workout_mins = 0.0
-    workout_azm = 0.0
-    workout_kcal = 0.0
-    latest_end: Optional[dt.datetime] = None
-    latest_type: Optional[str] = None
-
+    raw_workouts: List[Dict[str, Any]] = []
     for dp in exercise_points:
         ex = dp.get("exercise") or dp
         iv = ex.get("interval") or {}
@@ -429,21 +468,44 @@ def summarize_activity(
         kcal = _num(metrics.get("calories") or metrics.get("activeCalories") or ex.get("calories"))
         ex_type = str(ex.get("exerciseType") or ex.get("type") or ex.get("displayName") or "workout")
         ex_type = ex_type.replace("EXERCISE_TYPE_", "").lower().replace("_", " ").strip() or "workout"
-
-        total_workout_mins += dur_mins
-        workout_azm += azm
-        workout_kcal += kcal
-        if latest_end is None or en > latest_end:
-            latest_end = en
-            latest_type = ex_type
-        workouts.append(
+        raw_workouts.append(
             {
+                "_start": st,
+                "_end": en,
+                "_dur_mins": dur_mins,
+                "_azm": azm,
+                "_kcal": kcal,
                 "type": ex_type,
                 "start": st.isoformat() if st else None,
                 "end": en.isoformat(),
                 "duration_mins": round(dur_mins, 1),
                 "azm": round(azm, 1),
                 "kcal": round(kcal, 1),
+            }
+        )
+
+    deduped = _dedup_overlapping_workouts(raw_workouts)
+    workouts: List[Dict[str, Any]] = []
+    total_workout_mins = 0.0
+    workout_azm = 0.0
+    workout_kcal = 0.0
+    latest_end: Optional[dt.datetime] = None
+    latest_type: Optional[str] = None
+    for w in deduped:
+        total_workout_mins += w["_dur_mins"]
+        workout_azm += w["_azm"]
+        workout_kcal += w["_kcal"]
+        if latest_end is None or w["_end"] > latest_end:
+            latest_end = w["_end"]
+            latest_type = w["type"]
+        workouts.append(
+            {
+                "type": w["type"],
+                "start": w["start"],
+                "end": w["end"],
+                "duration_mins": w["duration_mins"],
+                "azm": w["azm"],
+                "kcal": w["kcal"],
             }
         )
 
