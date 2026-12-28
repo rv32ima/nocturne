@@ -4,6 +4,7 @@ import type {
   BrainStatus,
   SessionTracePoint,
   Side,
+  SleepScore,
   SleepSessionSummary,
   StateSnapshot,
   TempUnit,
@@ -695,6 +696,101 @@ function StageStrip({
   );
 }
 
+function scoreTierColor(tier: SleepScore["tier"]): string {
+  if (tier === "great") return "#5cd6a0";
+  if (tier === "good") return "#6eb5ff";
+  return "#eab65d";
+}
+
+function ScoreRing({ score }: { score: SleepScore }) {
+  const r = 14;
+  const c = 2 * Math.PI * r;
+  const pct = Math.max(0, Math.min(100, score.total)) / 100;
+  const dashOffset = c * (1 - pct);
+  const color = scoreTierColor(score.tier);
+
+  return (
+    <div
+      class={`score-ring score-tier-${score.tier}`}
+      title={`Sleep score ${score.total}/100 (${score.label})`}
+      aria-label={`Sleep score ${score.total} out of 100, ${score.label}`}
+    >
+      <svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true">
+        <circle
+          cx="18"
+          cy="18"
+          r={r}
+          fill="none"
+          stroke="rgba(255, 255, 255, 0.08)"
+          stroke-width="2.75"
+        />
+        <circle
+          cx="18"
+          cy="18"
+          r={r}
+          fill="none"
+          stroke={color}
+          stroke-width="2.75"
+          stroke-linecap="round"
+          stroke-dasharray={`${c.toFixed(2)} ${c.toFixed(2)}`}
+          stroke-dashoffset={dashOffset.toFixed(2)}
+          transform="rotate(-90 18 18)"
+        />
+      </svg>
+      <span class="score-ring-val" style={`color:${color}`}>
+        {score.total}
+      </span>
+    </div>
+  );
+}
+
+function SleepScoreBreakdown({ score }: { score: SleepScore }) {
+  const color = scoreTierColor(score.tier);
+  const rows = [
+    { key: "duration", title: "Duration", part: score.duration },
+    { key: "stillness", title: "Stillness", part: score.stillness },
+    { key: "stages", title: "Stages", part: score.stages },
+    { key: "recovery", title: "Recovery", part: score.recovery },
+  ];
+
+  return (
+    <div class="night-score-card">
+      <div class="night-score-head">
+        <div class="night-score-title-wrap">
+          <span class="night-score-title">Sleep Score</span>
+          <span class={`night-score-pill score-tier-${score.tier}`}>
+            {score.total} · {score.label}
+          </span>
+        </div>
+        <span class="night-score-sub">out of 100</span>
+      </div>
+      <div class="night-score-grid">
+        {rows.map(({ key, title, part }) => {
+          const pct = part.max > 0 ? Math.max(0, Math.min(100, (part.score / part.max) * 100)) : 0;
+          return (
+            <div class="night-score-item" key={key}>
+              <div class="night-score-item-top">
+                <span class="night-score-item-name">{title}</span>
+                <span class="night-score-item-pts">
+                  {part.score}
+                  <span class="night-score-item-max">/{part.max}</span>
+                </span>
+              </div>
+              <div class="night-score-track">
+                <div
+                  class="night-score-fill"
+                  style={`width:${pct.toFixed(1)}%;background:${color}`}
+                />
+              </div>
+              <div class="night-score-detail">{part.detail}</div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function NightDetail({
   session,
   unit,
@@ -723,6 +819,7 @@ function NightDetail({
 
   return (
     <div class="night-detail">
+      {session.sleep_score && <SleepScoreBreakdown score={session.sleep_score} />}
       <div class="night-metrics-grid">
         <div class="bench-stat">
           <div class="bench-stat-label">In Bed</div>
@@ -1248,6 +1345,7 @@ export function NightsView({ state }: NightsViewProps) {
                       </div>
                     </div>
                     <div class="session-right">
+                      {s.sleep_score && <ScoreRing score={s.sleep_score} />}
                       <SessionSparkline trace={s.trace} />
                       <svg
                         class="session-chev"

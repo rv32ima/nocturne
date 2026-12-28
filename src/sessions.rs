@@ -37,6 +37,25 @@ pub struct SessionTracePoint {
     pub motion: Option<f32>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SleepScorePart {
+    pub score: u8,
+    pub max: u8,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SleepScore {
+    pub total: u8,
+    /// `"great"` (>= 85), `"good"` (70..=84), or `"fair"` (< 70).
+    pub tier: String,
+    pub label: String,
+    pub duration: SleepScorePart,
+    pub stillness: SleepScorePart,
+    pub stages: SleepScorePart,
+    pub recovery: SleepScorePart,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SleepSessionSummary {
     pub date: String,
@@ -61,6 +80,10 @@ pub struct SleepSessionSummary {
     pub schedule_mode: String,
     #[serde(default)]
     pub trace: Vec<SessionTracePoint>,
+    /// Deterministic 0-100 sleep score computed on read against per-side history
+    /// (never persisted to disk so formula tweaks apply retroactively with zero eMMC writes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_score: Option<SleepScore>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -274,6 +297,7 @@ fn finish_session(sess: ActiveSession) -> Option<SleepSessionSummary> {
             .then(|| round1(sess.motion_sum / f64::from(sess.motion_count))),
         schedule_mode: sess.schedule_mode,
         trace: sess.trace,
+        sleep_score: None,
     })
 }
 
@@ -325,6 +349,277 @@ fn prune_old_sessions(dir: &Path) {
     }
 }
 
+const BASELINE_MIN_MINUTES: u32 = 180;
+
+#[derive(Debug, Clone, Default)]
+struct SideBaseline {
+    hr_median: Option<f64>,
+    hrv_median: Option<f64>,
+}
+
+fn median(mut vals: Vec<f64>) -> Option<f64> {
+    if vals.len() < 2 {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        Some(vals[mid])
+    } else {
+        Some((vals[mid - 1] + vals[mid]) * 0.5)
+    }
+}
+
+fn side_baseline_for(side: Side, all: &[SleepSessionSummary]) -> SideBaseline {
+    let mut hrs = Vec::new();
+    let mut hrvs = Vec::new();
+    for s in all {
+        if s.side != side || s.in_bed_minutes < BASELINE_MIN_MINUTES {
+            continue;
+        }
+        if let Some(hr) = s.hr_avg_bpm {
+            if hr.is_finite() {
+                hrs.push(f64::from(hr));
+            }
+        }
+        if let Some(hrv) = s.hrv_avg_ms {
+            if hrv.is_finite() {
+                hrvs.push(f64::from(hrv));
+            }
+        }
+    }
+    SideBaseline {
+        hr_median: median(hrs),
+        hrv_median: median(hrvs),
+    }
+}
+
+fn fmt_duration_mins(mins: u32) -> String {
+    let h = mins / 60;
+    let m = mins % 60;
+    if h == 0 {
+        format!("{m}m")
+    } else if m == 0 {
+        format!("{h}h")
+    } else {
+        format!("{h}h {m}m")
+    }
+}
+
+fn score_duration(in_bed_minutes: u32) -> SleepScorePart {
+    let hours = f64::from(in_bed_minutes) / 60.0;
+    let pts = if hours < 7.5 {
+        35.0 * (hours / 7.5).clamp(0.0, 1.0).powf(1.15)
+    } else if hours <= 9.0 {
+        35.0
+    } else {
+        (35.0 - (hours - 9.0) * 2.5).max(26.0)
+    };
+    SleepScorePart {
+        score: pts.round().clamp(0.0, 35.0) as u8,
+        max: 35,
+        detail: fmt_duration_mins(in_bed_minutes),
+    }
+}
+
+fn score_stillness(motion_avg: Option<f32>) -> SleepScorePart {
+    let Some(m) = motion_avg.filter(|v| v.is_finite()) else {
+        return SleepScorePart {
+            score: 18,
+            max: 25,
+            detail: "no motion data".to_string(),
+        };
+    };
+    let m = f64::from(m);
+    let pts = if m <= 8.0 {
+        25.0
+    } else if m >= 40.0 {
+        6.0
+    } else {
+        25.0 - ((m - 8.0) / 32.0) * 19.0
+    };
+    SleepScorePart {
+        score: pts.round().clamp(0.0, 25.0) as u8,
+        max: 25,
+        detail: format!("motion {m:.1}"),
+    }
+}
+
+fn normalize_stage(raw: Option<&str>) -> Option<&'static str> {
+    let p = raw?.trim().to_ascii_lowercase();
+    match p.as_str() {
+        "deep" | "n3" | "n3_deep" | "slow_wave" | "core" => Some("deep"),
+        "rem" | "late" => Some("rem"),
+        "light" | "n1" | "n2" | "onset" | "sleep" => Some("light"),
+        "awake" | "wake_mid" | "restless" => Some("awake"),
+        // Morning warm-up ramp ("wake") is intentionally excluded from mid-night awake count.
+        _ => None,
+    }
+}
+
+fn score_stages(trace: &[SessionTracePoint]) -> SleepScorePart {
+    let mut deep_n = 0u32;
+    let mut rem_n = 0u32;
+    let mut light_n = 0u32;
+    let mut awake_n = 0u32;
+    for pt in trace {
+        match normalize_stage(pt.phase.as_deref()) {
+            Some("deep") => deep_n += 1,
+            Some("rem") => rem_n += 1,
+            Some("light") => light_n += 1,
+            Some("awake") => awake_n += 1,
+            _ => {}
+        }
+    }
+    let total_n = deep_n + rem_n + light_n + awake_n;
+    if total_n < 4 {
+        return SleepScorePart {
+            score: 18,
+            max: 25,
+            detail: "no stage trace".to_string(),
+        };
+    }
+
+    let total_f = f64::from(total_n);
+    let deep_pct = (f64::from(deep_n) / total_f) * 100.0;
+    let rem_pct = (f64::from(rem_n) / total_f) * 100.0;
+    let awake_pct = (f64::from(awake_n) / total_f) * 100.0;
+
+    // Deep target: 15-30% -> 10 pts
+    let deep_pts = if deep_pct < 15.0 {
+        10.0 * (deep_pct / 15.0)
+    } else if deep_pct <= 30.0 {
+        10.0
+    } else {
+        (10.0 - (deep_pct - 30.0) * 0.1).max(8.0)
+    };
+
+    // REM target: 18-30% -> 9 pts
+    let rem_pts = if rem_pct < 18.0 {
+        9.0 * (rem_pct / 18.0)
+    } else if rem_pct <= 30.0 {
+        9.0
+    } else {
+        (9.0 - (rem_pct - 30.0) * 0.1).max(7.0)
+    };
+
+    // Mid-night awake: <= 8% -> 6 pts, >= 35% -> 0 pts
+    let awake_pts = if awake_pct <= 8.0 {
+        6.0
+    } else if awake_pct >= 35.0 {
+        0.0
+    } else {
+        6.0 * (1.0 - (awake_pct - 8.0) / 27.0)
+    };
+
+    let detail = if awake_pct >= 12.0 {
+        format!("deep {deep_pct:.0}% · rem {rem_pct:.0}% · awake {awake_pct:.0}%")
+    } else {
+        format!("deep {deep_pct:.0}% · rem {rem_pct:.0}%")
+    };
+
+    SleepScorePart {
+        score: (deep_pts + rem_pts + awake_pts).round().clamp(0.0, 25.0) as u8,
+        max: 25,
+        detail,
+    }
+}
+
+fn score_recovery(session: &SleepSessionSummary, base: &SideBaseline) -> SleepScorePart {
+    let hr_pair = session
+        .hr_avg_bpm
+        .filter(|v| v.is_finite())
+        .zip(base.hr_median)
+        .map(|(v, b)| (f64::from(v), b));
+    let hrv_pair = session
+        .hrv_avg_ms
+        .filter(|v| v.is_finite())
+        .zip(base.hrv_median)
+        .map(|(v, b)| (f64::from(v), b));
+
+    if hr_pair.is_none() && hrv_pair.is_none() {
+        return SleepScorePart {
+            score: 12,
+            max: 15,
+            detail: "building baseline".to_string(),
+        };
+    }
+
+    let both = hr_pair.is_some() && hrv_pair.is_some();
+    let weight = if both { 2.5 } else { 3.5 };
+    let mut pts = 11.0;
+    let mut chunks = Vec::new();
+
+    if let Some((hr, med_hr)) = hr_pair {
+        let delta = hr - med_hr;
+        pts += (-delta / 4.0).clamp(-1.0, 1.0) * weight;
+        let d_round = delta.round() as i32;
+        if d_round == 0 {
+            chunks.push(format!("hr {hr:.0}"));
+        } else {
+            chunks.push(format!("hr {hr:.0} ({d_round:+})"));
+        }
+    }
+    if let Some((hrv, med_hrv)) = hrv_pair {
+        let delta = hrv - med_hrv;
+        pts += (delta / 12.0).clamp(-1.0, 1.0) * weight;
+        let d_round = delta.round() as i32;
+        if d_round == 0 {
+            chunks.push(format!("hrv {hrv:.0} ms"));
+        } else {
+            chunks.push(format!("hrv {hrv:.0} ({d_round:+})"));
+        }
+    }
+
+    SleepScorePart {
+        score: pts.round().clamp(4.0, 15.0) as u8,
+        max: 15,
+        detail: chunks.join(" · "),
+    }
+}
+
+pub fn compute_sleep_score(
+    session: &SleepSessionSummary,
+    all_sessions: &[SleepSessionSummary],
+) -> SleepScore {
+    let base = side_baseline_for(session.side, all_sessions);
+    compute_sleep_score_with_baseline(session, &base)
+}
+
+fn compute_sleep_score_with_baseline(
+    session: &SleepSessionSummary,
+    base: &SideBaseline,
+) -> SleepScore {
+    let duration = score_duration(session.in_bed_minutes);
+    let stillness = score_stillness(session.motion_avg);
+    let stages = score_stages(&session.trace);
+    let recovery = score_recovery(session, base);
+
+    let total = duration
+        .score
+        .saturating_add(stillness.score)
+        .saturating_add(stages.score)
+        .saturating_add(recovery.score)
+        .min(100);
+    let (tier, label) = if total >= 85 {
+        ("great", "Restorative")
+    } else if total >= 70 {
+        ("good", "Solid")
+    } else {
+        ("fair", "Light")
+    };
+
+    SleepScore {
+        total,
+        tier: tier.to_string(),
+        label: label.to_string(),
+        duration,
+        stillness,
+        stages,
+        recovery,
+    }
+}
+
 pub fn list_recent_sessions(dir: &Path, limit: usize) -> Vec<SleepSessionSummary> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -336,8 +631,17 @@ pub fn list_recent_sessions(dir: &Path, limit: usize) -> Vec<SleepSessionSummary
         .filter_map(|p| std::fs::read_to_string(&p).ok())
         .filter_map(|s| serde_json::from_str::<SleepSessionSummary>(&s).ok())
         .collect();
+    let left_base = side_baseline_for(Side::Left, &out);
+    let right_base = side_baseline_for(Side::Right, &out);
     out.sort_by_key(|a| std::cmp::Reverse(a.started_at));
     out.truncate(limit);
+    for s in &mut out {
+        let base = match s.side {
+            Side::Left => &left_base,
+            Side::Right => &right_base,
+        };
+        s.sleep_score = Some(compute_sleep_score_with_baseline(s, base));
+    }
     out
 }
 
@@ -463,6 +767,88 @@ mod tests {
         let listed = list_recent_sessions(&tmp_dir, 14);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "Ellie");
+        assert!(listed[0].sleep_score.is_some());
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn make_session(
+        side: Side,
+        in_bed_minutes: u32,
+        motion_avg: Option<f32>,
+        hr_avg_bpm: Option<f32>,
+        hrv_avg_ms: Option<f32>,
+        phases: &[&str],
+    ) -> SleepSessionSummary {
+        let t0 = Utc::now();
+        let trace = phases
+            .iter()
+            .enumerate()
+            .map(|(i, p)| SessionTracePoint {
+                t: format!("{:02}:00", i % 24),
+                target_f: 68.0,
+                water_f: Some(68.0),
+                phase: Some((*p).to_string()),
+                hr_bpm: hr_avg_bpm,
+                br_rpm: Some(14.0),
+                motion: motion_avg,
+            })
+            .collect();
+        SleepSessionSummary {
+            date: "2026-12-27".to_string(),
+            side,
+            name: if side == Side::Left { "Haven" } else { "Ellie" }.to_string(),
+            started_at: t0,
+            ended_at: t0 + Duration::minutes(i64::from(in_bed_minutes)),
+            duration_minutes: in_bed_minutes,
+            in_bed_minutes,
+            hr_avg_bpm,
+            hr_min_bpm: hr_avg_bpm.map(|v| v - 5.0),
+            hr_max_bpm: hr_avg_bpm.map(|v| v + 8.0),
+            hrv_avg_ms,
+            breathing_avg_rpm: Some(14.0),
+            motion_avg,
+            schedule_mode: "adaptive".to_string(),
+            trace,
+            sleep_score: None,
+        }
+    }
+
+    #[test]
+    fn sleep_score_rewards_restorative_night_and_uses_per_side_baseline() {
+        let good_phases = [
+            "light", "deep", "deep", "deep", "light", "rem", "rem", "light", "deep", "light",
+            "rem", "rem", "light", "light", "wake",
+        ];
+        let baseline_a = make_session(Side::Right, 480, Some(10.0), Some(66.0), Some(80.0), &good_phases);
+        let baseline_b = make_session(Side::Right, 470, Some(12.0), Some(64.0), Some(84.0), &good_phases);
+        // Short nap with wild HR must NOT pollute overnight baseline (< 180m)
+        let nap = make_session(Side::Right, 90, Some(22.0), Some(95.0), Some(30.0), &[]);
+        // Great night: 8h, super still, ideal deep/rem, lower HR + higher HRV than median
+        let great = make_session(Side::Right, 480, Some(7.5), Some(60.0), Some(96.0), &good_phases);
+        // Rough short restless night
+        let rough_phases = ["awake", "awake", "light", "awake", "light", "light"];
+        let rough = make_session(Side::Right, 260, Some(34.0), Some(72.0), Some(62.0), &rough_phases);
+        // First-ever night on Left side -> neutral 12/15 recovery ("building baseline")
+        let left_first = make_session(Side::Left, 490, Some(8.8), Some(64.7), Some(91.9), &[]);
+
+        let all = vec![baseline_a, baseline_b, nap, great.clone(), rough.clone(), left_first.clone()];
+
+        let s_great = compute_sleep_score(&great, &all);
+        assert!(s_great.total >= 90, "expected >= 90, got {:?}", s_great);
+        assert_eq!(s_great.tier, "great");
+        assert_eq!(s_great.duration.score, 35);
+        assert_eq!(s_great.stillness.score, 25);
+        assert!(s_great.stages.score >= 23);
+        assert!(s_great.recovery.score >= 13);
+
+        let s_rough = compute_sleep_score(&rough, &all);
+        assert!(s_rough.total < 65, "expected < 65, got {:?}", s_rough);
+        assert_eq!(s_rough.tier, "fair");
+
+        let s_left = compute_sleep_score(&left_first, &all);
+        assert_eq!(s_left.stages.score, 18);
+        assert_eq!(s_left.stages.detail, "no stage trace");
+        assert_eq!(s_left.recovery.score, 12);
+        assert_eq!(s_left.recovery.detail, "building baseline");
     }
 }

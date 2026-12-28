@@ -357,6 +357,22 @@ export interface SessionTracePoint {
   motion?: number | null;
 }
 
+export interface SleepScorePart {
+  score: number;
+  max: number;
+  detail: string;
+}
+
+export interface SleepScore {
+  total: number;
+  tier: "great" | "good" | "fair";
+  label: string;
+  duration: SleepScorePart;
+  stillness: SleepScorePart;
+  stages: SleepScorePart;
+  recovery: SleepScorePart;
+}
+
 export interface SleepSessionSummary {
   date: string;
   side: Side;
@@ -373,4 +389,5 @@ export interface SleepSessionSummary {
   breathing_avg_rpm?: number | null;
   motion_avg?: number | null;
   trace?: SessionTracePoint[];
+  sleep_score?: SleepScore | null;
 }
