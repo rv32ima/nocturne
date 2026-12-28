@@ -8,6 +8,7 @@ import type {
   SleepSessionSummary,
   StateSnapshot,
   TempUnit,
+  ThermalDiagnostic,
 } from "../types";
 
 interface NightsViewProps {
@@ -186,6 +187,7 @@ interface ChartProps {
   activeIdx: number | null;
   onHover: (idx: number | null) => void;
   gradId: string;
+  diagnostic?: ThermalDiagnostic | null;
 }
 
 function pointerToIdx(
@@ -203,7 +205,7 @@ function pointerToIdx(
   return Math.round(frac * (n - 1));
 }
 
-function ThermalChart({ trace, unit, activeIdx, onHover, gradId }: ChartProps) {
+function ThermalChart({ trace, unit, activeIdx, onHover, gradId, diagnostic }: ChartProps) {
   const w = 640;
   const h = 166;
   const padL = 42;
@@ -403,6 +405,7 @@ function ThermalChart({ trace, unit, activeIdx, onHover, gradId }: ChartProps) {
           </text>
         ))}
       </svg>
+      {diagnostic && <div class="night-thermal-note">{diagnostic.message}</div>}
     </div>
   );
 }
@@ -879,6 +882,7 @@ function NightDetail({
             activeIdx={activeIdx}
             onHover={setActiveIdx}
             gradId={gradId}
+            diagnostic={session.thermal_diagnostic}
           />
 
           <VitalsChart trace={trace} activeIdx={activeIdx} onHover={setActiveIdx} />

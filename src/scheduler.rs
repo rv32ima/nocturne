@@ -190,6 +190,9 @@ impl SchedulerRunner {
                 motion_index: side_rt.motion_index,
                 target_temp_f: side_rt.target_temp_f,
                 water_temp_f: side_rt.current_temp_f,
+                ambient_temp_f: snap.hardware.ambient.as_ref().map(|a| a.temp_f),
+                ambient_humidity_pct: snap.hardware.ambient.as_ref().map(|a| a.humidity_pct),
+                heatsink_c: snap.hardware.heatsink_c,
                 adaptive_phase: side_rt.adaptive_phase.as_deref(),
                 schedule_mode: mode_str,
             }) {

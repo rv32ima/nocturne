@@ -373,6 +373,16 @@ export interface SleepScore {
   recovery: SleepScorePart;
 }
 
+export interface ThermalDiagnostic {
+  kind: "warm_room" | "heatsink" | "condensation" | "headroom" | string;
+  message: string;
+  avg_water_f: number;
+  avg_target_f: number;
+  ambient_avg_f?: number | null;
+  heatsink_max_c?: number | null;
+  missed_pct: number;
+}
+
 export interface SleepSessionSummary {
   date: string;
   side: Side;
@@ -388,6 +398,10 @@ export interface SleepSessionSummary {
   hrv_avg_ms?: number | null;
   breathing_avg_rpm?: number | null;
   motion_avg?: number | null;
+  ambient_avg_f?: number | null;
+  ambient_rh_avg?: number | null;
+  heatsink_max_c?: number | null;
   trace?: SessionTracePoint[];
   sleep_score?: SleepScore | null;
+  thermal_diagnostic?: ThermalDiagnostic | null;
 }

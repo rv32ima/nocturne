@@ -601,6 +601,15 @@ body {
   min-width: 0;
 }
 
+.night-thermal-note {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: rgba(234, 182, 93, 0.88);
+}
+
 .stage-bar {
   display: flex;
   gap: 2px;

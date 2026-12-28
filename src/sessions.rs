@@ -56,6 +56,20 @@ pub struct SleepScore {
     pub recovery: SleepScorePart,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ThermalDiagnostic {
+    /// `"warm_room"`, `"heatsink"`, `"condensation"`, or `"headroom"`.
+    pub kind: String,
+    pub message: String,
+    pub avg_water_f: f32,
+    pub avg_target_f: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ambient_avg_f: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heatsink_max_c: Option<f32>,
+    pub missed_pct: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SleepSessionSummary {
     pub date: String,
@@ -77,6 +91,12 @@ pub struct SleepSessionSummary {
     pub breathing_avg_rpm: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion_avg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_avg_f: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_rh_avg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heatsink_max_c: Option<f32>,
     pub schedule_mode: String,
     #[serde(default)]
     pub trace: Vec<SessionTracePoint>,
@@ -84,6 +104,9 @@ pub struct SleepSessionSummary {
     /// (never persisted to disk so formula tweaks apply retroactively with zero eMMC writes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleep_score: Option<SleepScore>,
+    /// Computed on read when cooling intervals persistently missed target temperature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_diagnostic: Option<ThermalDiagnostic>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -99,6 +122,9 @@ pub struct SessionSample<'a> {
     pub motion_index: Option<f32>,
     pub target_temp_f: f32,
     pub water_temp_f: Option<f32>,
+    pub ambient_temp_f: Option<f32>,
+    pub ambient_humidity_pct: Option<f32>,
+    pub heatsink_c: Option<f32>,
     pub adaptive_phase: Option<&'a str>,
     pub schedule_mode: &'a str,
 }
@@ -129,6 +155,12 @@ struct ActiveSession {
     br_count: u32,
     motion_sum: f64,
     motion_count: u32,
+    ambient_f_sum: f64,
+    ambient_f_count: u32,
+    ambient_rh_sum: f64,
+    ambient_rh_count: u32,
+    heatsink_max_c: f32,
+    heatsink_count: u32,
     trace_hr_sum: f64,
     trace_hr_count: u32,
     trace_br_sum: f64,
@@ -166,6 +198,12 @@ impl SessionAccumulator {
                     br_count: 0,
                     motion_sum: 0.0,
                     motion_count: 0,
+                    ambient_f_sum: 0.0,
+                    ambient_f_count: 0,
+                    ambient_rh_sum: 0.0,
+                    ambient_rh_count: 0,
+                    heatsink_max_c: f32::NEG_INFINITY,
+                    heatsink_count: 0,
                     trace_hr_sum: 0.0,
                     trace_hr_count: 0,
                     trace_br_sum: 0.0,
@@ -216,6 +254,24 @@ impl SessionAccumulator {
                 sess.motion_count += 1;
                 sess.trace_motion_sum += f64::from(mot);
                 sess.trace_motion_count += 1;
+            }
+            if let Some(amb) = s.ambient_temp_f {
+                if (40.0..=110.0).contains(&amb) {
+                    sess.ambient_f_sum += f64::from(amb);
+                    sess.ambient_f_count += 1;
+                }
+            }
+            if let Some(rh) = s.ambient_humidity_pct {
+                if (5.0..=100.0).contains(&rh) {
+                    sess.ambient_rh_sum += f64::from(rh);
+                    sess.ambient_rh_count += 1;
+                }
+            }
+            if let Some(hs) = s.heatsink_c {
+                if (5.0..=90.0).contains(&hs) {
+                    sess.heatsink_max_c = sess.heatsink_max_c.max(hs);
+                    sess.heatsink_count += 1;
+                }
             }
 
             let trace_due = sess
@@ -295,9 +351,16 @@ fn finish_session(sess: ActiveSession) -> Option<SleepSessionSummary> {
             .then(|| round1(sess.br_sum / f64::from(sess.br_count))),
         motion_avg: (sess.motion_count > 0)
             .then(|| round1(sess.motion_sum / f64::from(sess.motion_count))),
+        ambient_avg_f: (sess.ambient_f_count > 0)
+            .then(|| round1(sess.ambient_f_sum / f64::from(sess.ambient_f_count))),
+        ambient_rh_avg: (sess.ambient_rh_count > 0)
+            .then(|| round1(sess.ambient_rh_sum / f64::from(sess.ambient_rh_count))),
+        heatsink_max_c: (sess.heatsink_count > 0)
+            .then(|| (sess.heatsink_max_c * 10.0).round() / 10.0),
         schedule_mode: sess.schedule_mode,
         trace: sess.trace,
         sleep_score: None,
+        thermal_diagnostic: None,
     })
 }
 
@@ -620,6 +683,133 @@ fn compute_sleep_score_with_baseline(
     }
 }
 
+fn dew_point_f(temp_f: f64, rh_pct: f64) -> f64 {
+    let temp_c = (temp_f - 32.0) * 5.0 / 9.0;
+    let rh = rh_pct.clamp(1.0, 100.0);
+    let gamma = (rh / 100.0).ln() + (17.625 * temp_c) / (243.04 + temp_c);
+    let dp_c = (243.04 * gamma) / (17.625 - gamma);
+    dp_c * 9.0 / 5.0 + 32.0
+}
+
+pub fn compute_thermal_diagnostic(session: &SleepSessionSummary) -> Option<ThermalDiagnostic> {
+    let mut cooling_total = 0u32;
+    let mut missed_n = 0u32;
+    let mut water_sum = 0.0f64;
+    let mut target_sum = 0.0f64;
+    let mut shortfall_sum = 0.0f64;
+
+    for pt in &session.trace {
+        // Skip morning warm-up ramp intervals so wake heating doesn't look like a cooling miss.
+        if pt
+            .phase
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("wake"))
+        {
+            continue;
+        }
+        let Some(water) = pt.water_f.filter(|v| v.is_finite()) else {
+            continue;
+        };
+        if !pt.target_f.is_finite() || pt.target_f > 74.0 {
+            continue;
+        }
+        cooling_total += 1;
+        let diff = f64::from(water - pt.target_f);
+        if diff >= 3.0 {
+            missed_n += 1;
+            water_sum += f64::from(water);
+            target_sum += f64::from(pt.target_f);
+            shortfall_sum += diff;
+        }
+    }
+
+    if cooling_total < 3 || missed_n == 0 {
+        return None;
+    }
+    let missed_frac = f64::from(missed_n) / f64::from(cooling_total);
+    if missed_frac < 0.25 {
+        return None;
+    }
+
+    let avg_water = water_sum / f64::from(missed_n);
+    let avg_target = target_sum / f64::from(missed_n);
+    let avg_shortfall = shortfall_sum / f64::from(missed_n);
+    let missed_pct = (missed_frac * 100.0).round().clamp(0.0, 100.0) as u8;
+    let round1 = |v: f64| ((v * 10.0).round() / 10.0) as f32;
+
+    let amb = session.ambient_avg_f.filter(|v| v.is_finite()).map(f64::from);
+    let rh = session.ambient_rh_avg.filter(|v| v.is_finite()).map(f64::from);
+    let hs = session.heatsink_max_c.filter(|v| v.is_finite()).map(f64::from);
+
+    let (kind, message) = if let Some(hs_c) = hs.filter(|&c| c >= 45.0) {
+        (
+            "heatsink",
+            format!(
+                "Water averaged {avg_water:.0}° vs {avg_target:.0}° target ({missed_pct}% of cooling) — hub heatsink peaked at {hs_c:.0}°C; check pod airflow or dust filter"
+            ),
+        )
+    } else if let (Some(amb_f), Some(rh_p)) = (amb, rh) {
+        let dp_f = dew_point_f(amb_f, rh_p);
+        if dp_f + 3.0 >= avg_target {
+            (
+                "condensation",
+                format!(
+                    "Water averaged {avg_water:.0}° vs {avg_target:.0}° target — humid room ({rh_p:.0}% RH, dew point {dp_f:.0}°) engaged the condensation floor"
+                ),
+            )
+        } else if amb_f >= 73.0 || (amb_f - avg_water) >= 8.0 {
+            let delta = (amb_f - avg_water).max(0.0);
+            (
+                "warm_room",
+                format!(
+                    "Water held {avg_water:.0}° vs {avg_target:.0}° target — room averaged {amb_f:.0}° (~{delta:.0}° below ambient); a cooler room gives the pod more headroom"
+                ),
+            )
+        } else {
+            (
+                "headroom",
+                format!(
+                    "Water averaged {avg_water:.0}° ({avg_shortfall:.0}° above {avg_target:.0}° target, room {amb_f:.0}°) — likely dual-zone load or Peltier cooling headroom"
+                ),
+            )
+        }
+    } else if let Some(amb_f) = amb {
+        let delta = (amb_f - avg_water).max(0.0);
+        if amb_f >= 73.0 || delta >= 8.0 {
+            (
+                "warm_room",
+                format!(
+                    "Water held {avg_water:.0}° vs {avg_target:.0}° target — room averaged {amb_f:.0}° (~{delta:.0}° below ambient); a cooler room gives the pod more headroom"
+                ),
+            )
+        } else {
+            (
+                "headroom",
+                format!(
+                    "Water averaged {avg_water:.0}° ({avg_shortfall:.0}° above {avg_target:.0}° target, room {amb_f:.0}°) — likely dual-zone load or Peltier cooling headroom"
+                ),
+            )
+        }
+    } else {
+        (
+            "headroom",
+            format!(
+                "Water averaged {avg_water:.0}° (~{avg_shortfall:.0}° above {avg_target:.0}° target for {missed_pct}% of cooling) — likely warm room temp or Peltier cooling headroom"
+            ),
+        )
+    };
+
+    Some(ThermalDiagnostic {
+        kind: kind.to_string(),
+        message,
+        avg_water_f: round1(avg_water),
+        avg_target_f: round1(avg_target),
+        ambient_avg_f: session.ambient_avg_f,
+        heatsink_max_c: session.heatsink_max_c,
+        missed_pct,
+    })
+}
+
 pub fn list_recent_sessions(dir: &Path, limit: usize) -> Vec<SleepSessionSummary> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -641,6 +831,7 @@ pub fn list_recent_sessions(dir: &Path, limit: usize) -> Vec<SleepSessionSummary
             Side::Right => &right_base,
         };
         s.sleep_score = Some(compute_sleep_score_with_baseline(s, base));
+        s.thermal_diagnostic = compute_thermal_diagnostic(s);
     }
     out
 }
@@ -669,6 +860,9 @@ mod tests {
                 motion_index: Some(6.0),
                 target_temp_f: 68.0,
                 water_temp_f: Some(68.2),
+                ambient_temp_f: Some(72.0),
+                ambient_humidity_pct: Some(45.0),
+                heatsink_c: Some(34.5),
                 adaptive_phase: Some("deep"),
                 schedule_mode: "adaptive",
             });
@@ -689,6 +883,9 @@ mod tests {
                 motion_index: None,
                 target_temp_f: 68.0,
                 water_temp_f: Some(68.2),
+                ambient_temp_f: Some(72.0),
+                ambient_humidity_pct: Some(45.0),
+                heatsink_c: Some(34.5),
                 adaptive_phase: Some("deep"),
                 schedule_mode: "adaptive",
             });
@@ -709,6 +906,9 @@ mod tests {
                 motion_index: Some(4.0),
                 target_temp_f: 72.0,
                 water_temp_f: Some(71.8),
+                ambient_temp_f: Some(74.0),
+                ambient_humidity_pct: Some(47.0),
+                heatsink_c: Some(36.2),
                 adaptive_phase: Some("late"),
                 schedule_mode: "adaptive",
             });
@@ -730,6 +930,9 @@ mod tests {
                 motion_index: None,
                 target_temp_f: 72.0,
                 water_temp_f: Some(72.0),
+                ambient_temp_f: None,
+                ambient_humidity_pct: None,
+                heatsink_c: None,
                 adaptive_phase: None,
                 schedule_mode: "adaptive",
             }) {
@@ -807,10 +1010,57 @@ mod tests {
             hrv_avg_ms,
             breathing_avg_rpm: Some(14.0),
             motion_avg,
+            ambient_avg_f: None,
+            ambient_rh_avg: None,
+            heatsink_max_c: None,
             schedule_mode: "adaptive".to_string(),
             trace,
             sleep_score: None,
+            thermal_diagnostic: None,
         }
+    }
+
+    #[test]
+    fn thermal_diagnostic_distinguishes_causes_and_stays_quiet_when_on_target() {
+        let mut on_target = make_session(
+            Side::Right,
+            480,
+            Some(9.0),
+            Some(62.0),
+            Some(90.0),
+            &["light", "deep", "deep", "rem", "rem"],
+        );
+        assert!(compute_thermal_diagnostic(&on_target).is_none());
+
+        // Shortfall: water stuck at 70° vs 64° target
+        for pt in &mut on_target.trace {
+            pt.target_f = 64.0;
+            pt.water_f = Some(70.0);
+        }
+
+        // 1. Retroactive fallback (no ambient/heatsink recorded yet)
+        let diag_fb = compute_thermal_diagnostic(&on_target).expect("expected fallback diag");
+        assert_eq!(diag_fb.kind, "headroom");
+        assert_eq!(diag_fb.missed_pct, 100);
+
+        // 2. Warm room ambient
+        on_target.ambient_avg_f = Some(77.5);
+        on_target.ambient_rh_avg = Some(42.0);
+        let diag_warm = compute_thermal_diagnostic(&on_target).expect("expected warm_room diag");
+        assert_eq!(diag_warm.kind, "warm_room");
+        assert!(diag_warm.message.contains("78°"));
+
+        // 3. Humid room -> condensation floor
+        on_target.ambient_avg_f = Some(74.0);
+        on_target.ambient_rh_avg = Some(78.0);
+        let diag_rh = compute_thermal_diagnostic(&on_target).expect("expected condensation diag");
+        assert_eq!(diag_rh.kind, "condensation");
+
+        // 4. Hot heatsink overrides
+        on_target.heatsink_max_c = Some(47.2);
+        let diag_hs = compute_thermal_diagnostic(&on_target).expect("expected heatsink diag");
+        assert_eq!(diag_hs.kind, "heatsink");
+        assert!(diag_hs.message.contains("47°C"));
     }
 
     #[test]
