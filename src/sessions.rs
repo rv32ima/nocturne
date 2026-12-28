@@ -741,7 +741,7 @@ pub fn compute_thermal_diagnostic(session: &SleepSessionSummary) -> Option<Therm
     let rh = session.ambient_rh_avg.filter(|v| v.is_finite()).map(f64::from);
     let hs = session.heatsink_max_c.filter(|v| v.is_finite()).map(f64::from);
 
-    let (kind, message) = if let Some(hs_c) = hs.filter(|&c| c >= 45.0) {
+    let (kind, message) = if let Some(hs_c) = hs.filter(|&c| c >= 58.0) {
         (
             "heatsink",
             format!(
@@ -1056,11 +1056,11 @@ mod tests {
         let diag_rh = compute_thermal_diagnostic(&on_target).expect("expected condensation diag");
         assert_eq!(diag_rh.kind, "condensation");
 
-        // 4. Hot heatsink overrides
-        on_target.heatsink_max_c = Some(47.2);
+        // 4. Hot heatsink overrides (>= 58°C indicates airflow/dust bottleneck, not normal load)
+        on_target.heatsink_max_c = Some(60.2);
         let diag_hs = compute_thermal_diagnostic(&on_target).expect("expected heatsink diag");
         assert_eq!(diag_hs.kind, "heatsink");
-        assert!(diag_hs.message.contains("47°C"));
+        assert!(diag_hs.message.contains("60°C"));
     }
 
     #[test]
