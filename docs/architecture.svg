@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 620" width="920" height="620" role="img" aria-label="Nocturne System Architecture">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif; }
+      .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+      .zone-lbl { font-size: 10.5px; font-weight: 600; letter-spacing: 0.08em; fill: #7b8499; }
+      .card-title { font-size: 14px; font-weight: 600; fill: #eef2f7; }
+      .sub-title { font-size: 12.5px; font-weight: 600; fill: #e2e8f0; }
+      .body { font-size: 11.5px; fill: #9aa4b8; }
+      .tiny { font-size: 10.5px; fill: #8b95aa; }
+      .bus { font-size: 10.5px; font-weight: 500; fill: #cbd5e1; }
+    </style>
+    <marker id="arr-cool" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6eb5ff"/>
+    </marker>
+    <marker id="arr-warm" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f2a65a"/>
+    </marker>
+    <marker id="arr-ml" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#b69df8"/>
+    </marker>
+    <marker id="arr-dim" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <!-- Outer OLED canvas -->
+  <rect x="0" y="0" width="920" height="620" rx="18" fill="#050608"/>
+  <rect x="0.5" y="0.5" width="919" height="619" rx="18" fill="none" stroke="#181c26"/>
+
+  <!-- Pod 4 Trust Boundary -->
+  <rect x="20" y="18" width="880" height="354" rx="14" fill="#080a0f" stroke="#1d2230" stroke-dasharray="5 4"/>
+  <text x="36" y="40" class="sans zone-lbl">POD 4 HUB · OFFLINE-FIRST &amp; AUTHORITATIVE · ZERO IDLE EMMC WRITES</text>
+
+  <!-- Cover Sensor MCU -->
+  <rect x="36" y="54" width="408" height="104" rx="12" fill="#0d1118" stroke="#24354d"/>
+  <rect x="46" y="54" width="388" height="3" rx="1.5" fill="#6eb5ff"/>
+  <text x="54" y="81" class="sans card-title">Cover Sensor MCU (STM32G0)</text>
+  <text x="54" y="103" class="sans body">6-zone FDC1004 capacitance · 500 Hz 0x34 BCG piezo</text>
+  <text x="54" y="122" class="sans body">50 Hz 0x35 LPS pressure · SHT4x ambient · taps · haptics</text>
+  <text x="54" y="143" class="mono tiny">Auto I2C SensorPower recovery (PCAL6416A) + 60s watchdog</text>
+
+  <!-- Hub Frozen MCU -->
+  <rect x="476" y="54" width="408" height="104" rx="12" fill="#13100d" stroke="#453322"/>
+  <rect x="486" y="54" width="388" height="3" rx="1.5" fill="#f2a65a"/>
+  <text x="494" y="81" class="sans card-title">Hub Frozen MCU (STM32F091)</text>
+  <text x="494" y="103" class="sans body">Dual Peltier H-bridge · PWM fans · pump &amp; priming</text>
+  <text x="494" y="122" class="sans body">DS18B20 supply/return · heatsink · dew point · capwater</text>
+  <text x="494" y="143" class="mono tiny">Target 55–110 °F · startup sync · IS31FL3196 hub LED</text>
+
+  <!-- Hardware Bus Connectors -->
+  <line x1="240" y1="160" x2="240" y2="210" stroke="#6eb5ff" stroke-width="1.6" marker-start="url(#arr-cool)" marker-end="url(#arr-cool)"/>
+  <rect x="96" y="172" width="288" height="22" rx="11" fill="#0d131d" stroke="#24354d"/>
+  <text x="240" y="187" text-anchor="middle" class="mono bus">/dev/ttyS2 (921600 HDLC) + /dev/i2c-1</text>
+
+  <line x1="680" y1="160" x2="680" y2="210" stroke="#f2a65a" stroke-width="1.6" marker-start="url(#arr-warm)" marker-end="url(#arr-warm)"/>
+  <rect x="576" y="172" width="208" height="22" rx="11" fill="#17120d" stroke="#453322"/>
+  <text x="680" y="187" text-anchor="middle" class="mono bus">/dev/ttyS1 (38400 baud)</text>
+
+  <!-- Nocturne Daemon -->
+  <rect x="36" y="214" width="848" height="142" rx="13" fill="#0b1111" stroke="#1f3b34"/>
+  <rect x="46" y="214" width="828" height="3" rx="1.5" fill="#5cd6a0"/>
+  <text x="54" y="241" class="sans card-title">nocturne — Static Rust Daemon (~5.2 MB aarch64-musl)</text>
+  <text x="866" y="241" text-anchor="end" class="mono tiny">100% standalone offline</text>
+
+  <!-- 4 Daemon Sub-modules -->
+  <rect x="52" y="256" width="194" height="84" rx="9" fill="#0d1419" stroke="#1e2a36"/>
+  <text x="64" y="276" class="sans sub-title">Biometrics DSP</text>
+  <text x="64" y="295" class="sans tiny">Presence fusion (0.00% FP)</text>
+  <text x="64" y="311" class="sans tiny">500 Hz BCG HR (2.15 MAE)</text>
+  <text x="64" y="327" class="sans tiny">Breathing br_r &amp; motion</text>
+
+  <rect x="260" y="256" width="194" height="84" rx="9" fill="#14110e" stroke="#30271e"/>
+  <text x="272" y="276" class="sans sub-title">Thermal &amp; Adaptive</text>
+  <text x="272" y="295" class="sans tiny">Cascade + dew-point floor</text>
+  <text x="272" y="311" class="sans tiny">Circadian + 5 °F/hr slew</text>
+  <text x="272" y="327" class="sans tiny">Thermal wake + on-call</text>
+
+  <rect x="468" y="256" width="194" height="84" rx="9" fill="#0e1318" stroke="#222a36"/>
+  <text x="480" y="276" class="sans sub-title">UI &amp; Home Assistant</text>
+  <text x="480" y="295" class="sans tiny">Embedded Preact OLED :3000</text>
+  <text x="480" y="311" class="sans tiny">MQTT auto-discovery</text>
+  <text x="480" y="327" class="sans tiny">1-write nightly summaries</text>
+
+  <rect x="676" y="256" width="192" height="84" rx="9" fill="#0d131a" stroke="#21344a"/>
+  <text x="688" y="276" class="sans sub-title">RAM Ring Spool</text>
+  <text x="688" y="295" class="sans tiny">64 MiB tmpfs (0 eMMC)</text>
+  <text x="688" y="311" class="sans tiny">Survives daemon restarts</text>
+  <text x="688" y="327" class="sans tiny">Gapless ?since_ts replay</text>
+
+  <!-- Companion Host Trust Boundary -->
+  <rect x="20" y="448" width="880" height="154" rx="14" fill="#09080f" stroke="#28223d" stroke-dasharray="5 4"/>
+  <text x="884" y="469" text-anchor="end" class="sans zone-lbl">COMPANION HOST · OPTIONAL · OVER TAILSCALE</text>
+
+  <!-- Tailscale Network Bridge (clean non-overlapping arrows & pills) -->
+  <line x1="165" y1="358" x2="165" y2="482" stroke="#6eb5ff" stroke-width="1.7" marker-end="url(#arr-cool)"/>
+  <rect x="36" y="396" width="388" height="24" rx="12" fill="#0c121b" stroke="#24354d"/>
+  <text x="230" y="412" text-anchor="middle" class="mono bus">GET /ws/raw?since_ts=&lt;ms&gt; · 100 Hz BCG + 50 Hz LPS</text>
+
+  <line x1="466" y1="482" x2="466" y2="358" stroke="#b69df8" stroke-width="1.7" marker-end="url(#arr-ml)"/>
+  <rect x="446" y="396" width="438" height="24" rx="12" fill="#13101d" stroke="#372c54"/>
+  <text x="665" y="412" text-anchor="middle" class="mono bus">POST /adaptive/nudge (TTL, ±4°F) + /api/brain/status</text>
+
+  <!-- 3 Companion Services -->
+  <rect x="36" y="486" width="258" height="98" rx="11" fill="#0c1118" stroke="#24354d"/>
+  <rect x="46" y="486" width="238" height="3" rx="1.5" fill="#6eb5ff"/>
+  <text x="52" y="511" class="sans sub-title">nocturne-recorder</text>
+  <text x="52" y="531" class="sans tiny">RFC 1952 multi-member .jsonl.gz</text>
+  <text x="52" y="548" class="sans tiny">60s / 256 KiB clean frame flushes</text>
+  <text x="52" y="565" class="sans tiny">Auto ?since_ts resume on reconnect</text>
+
+  <line x1="294" y1="535" x2="328" y2="535" stroke="#64748b" stroke-width="1.4" marker-end="url(#arr-dim)"/>
+  <text x="311" y="527" text-anchor="middle" class="mono tiny">ro</text>
+
+  <rect x="332" y="486" width="268" height="98" rx="11" fill="#120f1c" stroke="#372c54"/>
+  <rect x="342" y="486" width="248" height="3" rx="1.5" fill="#b69df8"/>
+  <text x="348" y="511" class="sans sub-title">nocturne-brain (per-side)</text>
+  <text x="348" y="531" class="sans tiny">Bayesian Ridge thermal &amp; bedtime learner</text>
+  <text x="348" y="548" class="sans tiny">Google Health v4 sync + 7-night enroll</text>
+  <text x="348" y="565" class="sans tiny">&lt;1 ms pure-NumPy TCN (no PyTorch RAM)</text>
+
+  <line x1="600" y1="535" x2="634" y2="535" stroke="#b69df8" stroke-width="1.4" marker-start="url(#arr-ml)" marker-end="url(#arr-ml)"/>
+  <text x="617" y="527" text-anchor="middle" class="mono tiny">npz</text>
+
+  <rect x="638" y="486" width="246" height="98" rx="11" fill="#120f1c" stroke="#372c54"/>
+  <rect x="648" y="486" width="226" height="3" rx="1.5" fill="#b69df8"/>
+  <text x="654" y="511" class="sans sub-title">nocturne-train-stager</text>
+  <text x="654" y="531" class="sans tiny">Short-lived PyTorch subprocess</text>
+  <text x="654" y="548" class="sans tiny">26.3k-param causal dilated 1D-TCN</text>
+  <text x="654" y="565" class="sans tiny">LOO-CV gated promotion + .npz parity</text>
+</svg>

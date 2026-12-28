@@ -6,33 +6,7 @@ Technical deep dive into Nocturne's on-device Rust daemon, Pod 4 hardware protoc
 
 Nocturne splits cleanly across two trust boundaries: an **offline-first, deterministic Rust daemon** on the Pod 4 hub (`nocturne`, ~5.2 MB static `aarch64-unknown-linux-musl` binary) and an **optional off-device companion stack** (`scripts/record_raw.py` + `companion/nocturne_brain.py`) running on a separate machine over Tailscale.
 
-```text
-  Pod 4 Cover (STM32G0 Sensor MCU)          Pod 4 Hub (STM32F091 Frozen MCU)
-  - 6-zone FDC1004 capacitance              - Dual Peltier H-bridge + PWM fans
-  - 500 Hz 0x34 ADS131M02 piezo BCG         - Pump, solenoid priming, capwater
-  - 50 Hz 0x35 LPS barometric pressure      - Supply/return DS18B20 + heatsink
-  - Ambient SHT4x, taps, haptic motors      - Dew-point condensation sensor
-          |                                           |
-     /dev/ttyS2 (921600 HDLC)                /dev/ttyS1 (38400 ASCII/line)
-     + /dev/i2c-1 (PCAL6416A / IS31FL3196)            |
-          +-------------------+-----------------------+
-                              |
-                    nocturne (Pod 4, Rust)
-                    - Real-time presence + BCG HR/HRV + breathing + motion DSP
-                    - ThermalCascade + dew-point floor + shared-heatsink yield
-                    - Two-timescale circadian AdaptiveSideState + slew limiter
-                    - Embedded Preact OLED UI (:3000) + HA MQTT auto-discovery
-                    - 64 MiB tmpfs ring spool (/tmp/nocturne-raw-spool, 0 eMMC writes)
-                              |
-           /ws/raw?since_ts=<ms>  <--->  POST /api/side/{side}/adaptive/nudge
-                                         POST /api/brain/status (RAM-only)
-                              |
-                Companion Host (e.g. NixOS over Tailscale)
-                - nocturne-recorder: multi-member RFC 1952 .jsonl.gz archival
-                - nocturne-brain: per-side Bayesian Ridge thermal/bedtime learner,
-                  Google Health v4 sync, paired-night enrollment, <1 ms pure-NumPy TCN
-                - nocturne-train-stager: short-lived PyTorch subprocess for LOO-CV
-```
+![Nocturne System Architecture](docs/architecture.svg)
 
 The Pod daemon is always authoritative. If the companion host drops off the network, external nudges expire cleanly via TTL (`60–3600s`), temperature bounds (`55–110 F`) and dew-point condensation floors remain enforced locally, and the Pod falls back seamlessly to its built-in biometric stage heuristic.
 
