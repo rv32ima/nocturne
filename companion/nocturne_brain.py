@@ -155,6 +155,23 @@ class BayesianThermalLearner:
         self.eta = g * self.eta + (1.0 - g) * (PRIOR_MEAN * self.prior_prec)
         self.n_nights += 1
 
+    def shift_schedule_baseline(self, delta_base_f: float) -> None:
+        """Re-center learned bias when the user edits their scheduled baseline temperatures.
+
+        Because the learner predicts offsets *relative* to the user's schedule, raising the
+        schedule by `delta_base_f` shifts the posterior mean of `bias` (index 0) by
+        `-delta_base_f` (clamped so it never overshoots past zero in the opposite direction
+        beyond a reasonable bound) while preserving all learned relative sensitivities
+        (stage, room warmth/humidity, circadian, workout strain).
+        """
+        if abs(delta_base_f) < 0.25:
+            return
+        mu = self.weights()
+        target_bias = clamp(float(mu[0]) - delta_base_f, -MAX_LEARNED_OFFSET_F, MAX_LEARNED_OFFSET_F)
+        d = np.zeros(DIM, dtype=np.float64)
+        d[0] = target_bias - float(mu[0])
+        self.eta = self.eta + self.lam @ d
+
     def _cho(self):
         return sla.cho_factor(self.lam, lower=True, check_finite=False)
 
@@ -287,6 +304,7 @@ class SideBrain:
         self.state_path = state_path
         self.thermal = BayesianThermalLearner()
         self.bedtime = BedtimePredictor()
+        self.schedule_anchor: Optional[Dict[str, float]] = None
         self.present = False
         self.bed_entry_ts: Optional[float] = None
         self.empty_since_ts: Optional[float] = None
@@ -307,6 +325,13 @@ class SideBrain:
                 self.thermal = BayesianThermalLearner.from_dict(d["thermal"])
             if "bedtime" in d:
                 self.bedtime = BedtimePredictor.from_dict(d["bedtime"])
+            sa = d.get("schedule_anchor")
+            if isinstance(sa, dict) and all(k in sa for k in ("entry_f", "deep_f", "late_f")):
+                self.schedule_anchor = {
+                    "entry_f": float(sa["entry_f"]),
+                    "deep_f": float(sa["deep_f"]),
+                    "late_f": float(sa["late_f"]),
+                }
         except Exception as exc:
             print(f"[brain:{self.side}] failed loading state ({exc}); starting fresh", flush=True)
 
@@ -317,10 +342,47 @@ class SideBrain:
             "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "thermal": self.thermal.to_dict(),
             "bedtime": self.bedtime.to_dict(),
+            "schedule_anchor": self.schedule_anchor,
         }
         tmp = self.state_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         tmp.replace(self.state_path)
+
+    def sync_schedule_anchor(self, entry_f: float, deep_f: float, late_f: float) -> float:
+        """Detect scheduled adaptive-temp edits and re-center learned thermal bias accordingly."""
+        cur = {
+            "entry_f": round(float(entry_f), 2),
+            "deep_f": round(float(deep_f), 2),
+            "late_f": round(float(late_f), 2),
+        }
+        if self.schedule_anchor is None:
+            self.schedule_anchor = cur
+            self.save_atomic()
+            return 0.0
+        old_mean = (
+            self.schedule_anchor["entry_f"]
+            + self.schedule_anchor["deep_f"]
+            + self.schedule_anchor["late_f"]
+        ) / 3.0
+        new_mean = (cur["entry_f"] + cur["deep_f"] + cur["late_f"]) / 3.0
+        delta = new_mean - old_mean
+        if abs(delta) >= 0.5:
+            old_bias = float(self.thermal.weights()[0])
+            self.thermal.shift_schedule_baseline(delta)
+            new_bias = float(self.thermal.weights()[0])
+            self.schedule_anchor = cur
+            self.save_atomic()
+            print(
+                f"[brain:{self.side}] schedule baseline shifted {delta:+.1f}F "
+                f"(entry={cur['entry_f']:.0f} deep={cur['deep_f']:.0f} late={cur['late_f']:.0f}); "
+                f"re-centered bias {old_bias:+.2f} -> {new_bias:+.2f}F",
+                flush=True,
+            )
+            return delta
+        if cur != self.schedule_anchor:
+            self.schedule_anchor = cur
+            self.save_atomic()
+        return 0.0
 
     def current_context(
         self,
@@ -423,11 +485,17 @@ class SideBrain:
             if self.restless_since_ts is None:
                 self.restless_since_ts = now_ts
             elif now_ts - self.restless_since_ts >= 20 * 60:
-                nudge = 0.5 if current_target_f < 78.0 else -0.5
-                x = self.current_context(now_local, stage, ambient_f, humidity_pct, activity=activity)
-                self.thermal.update(x, self.last_pushed_offset + nudge, weight=0.20, explicit=False)
+                pivot_f = (
+                    float(self.schedule_anchor["entry_f"])
+                    if self.schedule_anchor is not None
+                    else 74.0
+                )
+                if abs(pivot_f - current_target_f) >= 0.5:
+                    nudge = 0.5 if current_target_f < pivot_f else -0.5
+                    x = self.current_context(now_local, stage, ambient_f, humidity_pct, activity=activity)
+                    self.thermal.update(x, self.last_pushed_offset + nudge, weight=0.20, explicit=False)
+                    self.save_atomic()
                 self.restless_since_ts = now_ts
-                self.save_atomic()
         else:
             self.calm_since_ts = None
             self.restless_since_ts = None
@@ -1161,6 +1229,11 @@ class StagerManager:
             with self._lock:
                 self._training = True
                 self.last_error = None
+            if self.on_updated is not None:
+                try:
+                    self.on_updated()
+                except Exception:
+                    pass
             ts_tag = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             self.models_dir.mkdir(parents=True, exist_ok=True)
             cand_npz = self.models_dir / f"tcn-{ts_tag}.npz"
@@ -2089,6 +2162,17 @@ def run_loop(
                         for s in ("left", "right"):
                             rt = st.get(s) or {}
                             scfg = (st.get("config") or {}).get(s) or {}
+                            acfg = scfg.get("adaptive") or {}
+                            if (
+                                acfg.get("entry_temp_f") is not None
+                                and acfg.get("deep_temp_f") is not None
+                                and acfg.get("late_temp_f") is not None
+                            ):
+                                brains[s].sync_schedule_anchor(
+                                    float(acfg["entry_temp_f"]),
+                                    float(acfg["deep_temp_f"]),
+                                    float(acfg["late_temp_f"]),
+                                )
                             side_meta[s] = {
                                 "stage": rt.get("adaptive_phase"),
                                 "restlessness_5m": rt.get("restlessness_5m"),

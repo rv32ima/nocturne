@@ -660,6 +660,32 @@ class TestNocturneBrain(unittest.TestCase):
             self.assertIn("3 workouts 104m", reason)
             self.assertNotIn("walking 104m", reason)
 
+    def test_schedule_baseline_shift_recenters_bias_without_losing_sensitivities(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "model-right.json"
+            b = SideBrain("right", p)
+            b.sync_schedule_anchor(70.0, 67.0, 75.0)
+            now = datetime.datetime(2026, 12, 27, 23, 0)
+            # Learn +2F warmer bias and a cool room-warm sensitivity on 70/67/75 schedule
+            for _ in range(10):
+                b.on_explicit_feedback(2.0, "light", 70.0, 45.0, now)
+                b.on_explicit_feedback(1.0, "deep", 76.0, 45.0, now)
+
+            w_before = b.thermal.weights()
+            self.assertGreater(float(w_before[0]), 0.5)
+
+            # User raises schedule baseline by +2.0F across entry/deep/late (72/69/77)
+            delta = b.sync_schedule_anchor(72.0, 69.0, 77.0)
+            self.assertAlmostEqual(delta, 2.0, places=2)
+            w_after = b.thermal.weights()
+            # Bias shifts down by -2.0F while all relative weights (indices 1..) stay identical!
+            self.assertAlmostEqual(float(w_after[0]), float(w_before[0]) - 2.0, places=4)
+            self.assertTrue(np.allclose(w_after[1:], w_before[1:], atol=1e-6))
+
+            # Roundtrip persistence preserves schedule_anchor
+            b2 = SideBrain("right", p)
+            self.assertEqual(b2.schedule_anchor, {"entry_f": 72.0, "deep_f": 69.0, "late_f": 77.0})
+
 
 if __name__ == "__main__":
     unittest.main()
