@@ -665,8 +665,8 @@ function StageStrip({
 
   return (
     <div class="night-stages">
-      <div class="night-stages-head">
-        <span>Sleep Stages</span>
+      <div class={`night-stages-head ${active ? "scrubbing" : ""}`}>
+        <span class="night-stages-title">Sleep Stages</span>
         {active ? (
           <span class="night-scrub-inline">
             <span class="night-scrub-time">{fmtTraceTime(active.t)}</span>

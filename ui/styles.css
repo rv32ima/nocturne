@@ -579,8 +579,14 @@ body {
   color: var(--ink-soft);
 }
 
+.night-stages-title {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .night-stages-sub {
   color: var(--ink-dim);
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
@@ -2059,4 +2065,6 @@ input[type="range"] {
   .night-score-grid { grid-template-columns: repeat(2, 1fr); }
   .night-metrics-grid { grid-template-columns: repeat(2, 1fr); }
   .night-detail { padding: 4px 12px 12px; }
+  .night-stages-head.scrubbing .night-stages-title { display: none; }
+  .night-scrub-inline { gap: 6px; font-size: 11px; }
 }
