@@ -6,8 +6,8 @@ Replaces the stock `frank` + `capybara` + cloud stack (and heavier Node/Python w
 
 ## Core Architecture
 
-- **Pod 4 daemon (`src/`):** Single static Rust binary handling thermal control, real-time cardiorespiratory DSP, bedtime-relative adaptive schedules, thermal wake alarms, Home Assistant MQTT auto-discovery, and the embedded web UI. Runs 100% standalone offline with hard temperature safety bounds.
-- **Lossless telemetry & companion ML (`scripts/`, `companion/`):** Streams decimated 50 Hz 24-bit piezo waveforms, 6-zone capacitance, biometrics, and user tap feedback over `/ws/raw` (zero overhead when no client is attached) to a separate host for gzipped archival, deterministic offline DSP replay, online thermal personalization, and wearable-calibrated sleep-stage training.
+- **Pod 4 daemon (`src/`):** Single static Rust binary handling thermal control, real-time 500 Hz BCG + 50 Hz LPS cardiorespiratory DSP, smooth circadian adaptive schedules, thermal wake alarms, Home Assistant MQTT auto-discovery, a zero-eMMC tmpfs raw telemetry ring spool, and the embedded Preact OLED web UI. Runs 100% standalone offline with hard temperature safety bounds.
+- **Lossless telemetry & companion ML (`scripts/`, `companion/`):** Streams 100 Hz decimated `0x34` BCG piezo waveforms, 50 Hz `0x35` LPS pressure waveforms, 6-zone capacitance, biometrics, and user tap feedback over resumable `/ws/raw?since_ts=<ms>` (backed by a 64 MiB `/tmp` RAM-ring spool that survives Wi-Fi dropouts and daemon restarts with zero eMMC wear) to a separate host for multi-member gzipped archival, deterministic offline DSP replay, online Bayesian thermal personalization, and auto-enrolled personalized sleep-stage training.
 
 ## What It Talks To & Does
 
@@ -35,10 +35,20 @@ Replaces the stock `frank` + `capybara` + cloud stack (and heavier Node/Python w
 - **Home Assistant MQTT auto-discovery (`src/mqtt.rs`):** Pure-Rust `rumqttc` client publishing dual-zone `climate`, presence, HR, HRV, breathing rate, motion index, adaptive state/mode, thermal wake controls, away/skip switches, water/capwater/heatsink/dew point/ambient sensors, fan RPM, hub RGB light, vibrate/prime/calibrate buttons, birth-message re-announce, and diff-only state updates.
 
 ### Companion ML Brain & Replay Pipeline
-- **Raw flight recorder (`scripts/record_raw.py`):** Subscribes to `/ws/raw` from a remote host and writes daily gzipped JSONL archives for deterministic offline DSP & staging replay.
-- **Online Bayesian thermal & bedtime learner (`companion/nocturne_brain.py`):** Uses `numpy` + `scipy.linalg` Cholesky Bayesian Ridge regression with pessimistic uncertainty shrinkage (`0 F` night-1 prior, nightly seasonal decay) learning from explicit cover-tap/UI adjustments and implicit comfort signals, pushing TTL-bounded nudges (`+/-4 F` hard-clamped by the Pod) via `POST /api/side/{side}/adaptive/nudge`.
-- **Causal PyTorch sleep stager (`companion/train_stager.py`):** Extracts 30-second zero-phase Butterworth, Welch PSD, spectral entropy, and Hilbert J-wave features from raw archives to train a compact strictly-causal dilated 1D-TCN (`~40k` params, 30.5-min receptive field, <1 ms CPU inference) against wearable ground truth.
-- **Google Health API v4 calibration fetcher (`companion/fetch_google_health.py`):** OAuth 2.0 + PKCE client pulling reconciled Pixel Watch / Fitbit sleep stages and intraday heart rate from `health.googleapis.com/v4` directly into `train_stager.py` label JSON for personal DSP calibration and model training.
+- **Resumable raw flight recorder (`src/spool.rs`, `scripts/record_raw.py`):** Buffers 64 MiB of rotated NDJSON segments in Pod 4 RAM `tmpfs` (`/tmp/nocturne-raw-spool`, zero eMMC writes) so telemetry survives both Wi-Fi dropouts and daemon restarts; `record_raw.py` flushes self-contained RFC 1952 multi-member gzip frames every 60s / 256 KiB and automatically resumes via `?since_ts=<ms>` on reconnect.
+- **Online Bayesian thermal & bedtime learner (`companion/nocturne_brain.py`):** Uses `numpy` + `scipy.linalg` Cholesky Bayesian Ridge regression with pessimistic uncertainty shrinkage (`0 F` rest-day prior, gentle post-workout cooling prior, nightly seasonal decay) learning from explicit cover-tap/UI adjustments and implicit comfort signals, pushing TTL-bounded nudges (`+/-4 F` hard-clamped by the Pod) via `POST /api/side/{side}/adaptive/nudge`.
+- **Auto-enrolled causal 1D-TCN sleep stager (`companion/train_stager.py`):** Fuses dual-stream 100 Hz BCG cardiac (`0x34`), 50 Hz breathing/motion (`0x35`), 6-zone capacitance, and Pod biometric summaries into 25-feature 30-second epochs to train a per-sleeper strictly-causal dilated 1D-TCN (`~26.3k` params, 30.5-min receptive field) in a short-lived PyTorch subprocess, gates promotion on strict held-out Leave-One-Night-Out CV beating the Pod heuristic, and exports promoted weights to a tiny `.npz` for `<1 ms` pure-NumPy live inference inside the lean resident daemon.
+- **Per-side Google Health API v4 sync (`companion/fetch_google_health.py`):** Independent per-side (`left` and `right`) OAuth 2.0 + PKCE syncing from `health.googleapis.com/v4` for cumulative sleep-stage labels, intraday heart rate, and 24h workout strain / Active Zone Minutes, surfaced directly inside Nocturne's `Nights` tab (`Companion Brain` card).
+
+### DIY Personalized Sleep-Stage Enrollment (No Forever-Wearable Required)
+
+You do **not** have to wear a smartwatch to bed forever to get accurate, personalized sleep-stage classification from your mattress:
+
+1. **Borrow or grab a cheap sleep-comfortable wearable for a week:** Any tracker that syncs `awake / light / deep / rem` sleep stages to Google Health works — a Pixel Watch you already own, or a ~$60–$80 **Fitbit Inspire 3** (uses the exact same Fitbit sleep-staging engine as pricier watches, ~18g low-profile band that stays comfortable for side-sleepers, 10-day battery).
+2. **Link your side in one click:** Open Nocturne's `Nights` tab, select your side (`Left` or `Right`) in the `Companion Brain` card, and click `Connect Google Health`. Each sleeper on the bed has their own independent OAuth link, label archive, and TCN model.
+3. **Sleep normally for 7 nights:** Your companion host records lossless Pod 4 BCG/pressure/capacitance archives and automatically pairs them with your wearable's reconciled sleep stages (`Enrolling N/7 nights` in the UI).
+4. **Automatic training & gated promotion:** Once 7 clean nights with cardiac BCG data accumulate, `nocturne-brain` automatically runs Leave-One-Night-Out cross-validation in a short-lived PyTorch subprocess and promotes the exported pure-NumPy model only if held-out macro-F1 beats the Pod's on-device heuristic (with visible LOO-CV metrics, Pause/Resume, and one-click Rollback right in the UI).
+5. **Take the wearable off (or keep it on for bonus data):** Once promoted, the 1D-TCN classifies your sleep stages live strictly from the mattress cover's own sensors with zero wearable required. If you choose to keep wearing it — or put it back on occasionally — Nocturne keeps accumulating nights, re-evaluates weekly to improve accuracy even further, and feeds daytime workouts/AZM into post-workout thermal adaptation.
 
 ## Building
 
@@ -72,7 +82,7 @@ To minimize eMMC wear on the Pod 4 hub, configure `systemd-journald` with `Stora
 
 ## Status & Roadmap
 
-Phases 1-4 core are live and running on real Pod 4 hardware; overnight BCG DSP thresholds and the `SleepStageTCN` weights are actively being calibrated against full-night lossless raw archives paired with Pixel Watch 4 ground truth. See [ROADMAP.md](ROADMAP.md) for detailed phase notes and upcoming work.
+Phases 1-4 are live on real Pod 4 hardware, backed by Rust unit tests, Hegel property/state-machine tests (`tests/hegel_properties.rs`), 6 full-night replay regression suites (`scripts/replay-suite.sh`), and a hand-rolled STM32F091 emulator (`src/emu/`) preparing for clean-room Embassy Rust Frozen firmware. See [ROADMAP.md](ROADMAP.md) for detailed phase notes and upcoming work.
 
 ## License
 
