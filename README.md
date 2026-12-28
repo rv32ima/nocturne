@@ -55,7 +55,7 @@ To keep Pod 4 eMMC flash wear minimal, set `Storage=volatile` in `/etc/systemd/j
 
 Phases 1–4 are running live on real Pod 4 hardware, guarded by Rust unit tests, Hegel property/state-machine tests (`tests/hegel_properties.rs`), and 6 full-night replay regression suites (`scripts/replay-suite.sh`). Next up: tuning the multi-night 1D-TCN once a full week of data lands, and replacing the final proprietary thermal MCU blob (`firmware-frozen.bbin`) with clean-room Embassy Rust firmware validated on our hand-rolled STM32F091 emulator (`src/emu/`).
 
-See [ROADMAP.md](ROADMAP.md) for the full plan.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full technical deep dive (hardware protocols, biometric DSP, thermal physics, zero-wear storage, ML pipeline, and validation stack) and [ROADMAP.md](ROADMAP.md) for upcoming work.
 
 ## License
 
