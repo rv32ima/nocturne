@@ -1898,6 +1898,41 @@ input[type="range"] {
   font-weight: 500;
 }
 
+.brain-tip {
+  position: relative;
+  display: inline-block;
+  border-bottom: 1px dotted rgba(255, 255, 255, 0.35);
+  cursor: help;
+}
+
+.brain-tip::after {
+  content: attr(data-tip);
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  width: min(260px, 75vw);
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #141720;
+  border: 1px solid var(--hairline-hi);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.72);
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: normal;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(3px);
+  transition: opacity 0.14s ease, transform 0.14s ease;
+  z-index: 50;
+}
+
+.brain-tip:hover::after,
+.brain-tip:focus::after {
+  opacity: 1;
+  transform: translateY(0);
+}
+
 .brain-err {
   font-size: 12px;
   color: #f09583;

@@ -1112,7 +1112,15 @@ function CompanionBrainCard({
           {shownRun?.cv_metrics && (
             <div class="brain-metrics-row">
               <span>
-                {active ? "Active LOO-CV" : "Last run"}: macro-F1{" "}
+                {active ? "Active LOO-CV" : "Last run"}:{" "}
+                <span
+                  class="brain-tip"
+                  tabIndex={0}
+                  title="Equal-weighted average F1 across Awake, Light, Deep, and REM (0–1). Rare stages like Deep and REM count just as much as Light — higher is better."
+                  data-tip="Equal-weighted average F1 across Awake, Light, Deep, and REM (0–1). Unlike raw accuracy, rare stages like Deep and REM count just as much as Light."
+                >
+                  macro-F1
+                </span>{" "}
                 <strong>{shownRun.cv_metrics.macro_f1.toFixed(3)}</strong>
                 {shownRun.heuristic_metrics && (
                   <> (Pod {shownRun.heuristic_metrics.macro_f1.toFixed(3)})</>
