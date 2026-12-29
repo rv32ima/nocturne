@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { fmtTemp } from "../thermal";
 import type {
   BrainStatus,
@@ -934,7 +934,7 @@ function CompanionBrainCard({
 }) {
   const [liveBrain, setLiveBrain] = useState<BrainStatus | null>(null);
   const [directReachable, setDirectReachable] = useState<boolean | null>(null);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [busyBySide, setBusyBySide] = useState<Partial<Record<Side, string>>>({});
   const [showNights, setShowNights] = useState(false);
   const [selectedSide, setSelectedSide] = useState<Side>(podBrain.default_side ?? "right");
 
@@ -971,24 +971,58 @@ function CompanionBrainCard({
   const activeSide: Side = hasPerSide ? selectedSide : (stager?.side ?? health?.side ?? "right");
 
   const [pollUntil, setPollUntil] = useState<number>(0);
-  const [syncDoneAt, setSyncDoneAt] = useState<number>(0);
-  const [wasSyncing, setWasSyncing] = useState<boolean>(false);
+  const [syncDoneBySide, setSyncDoneBySide] = useState<Record<Side, number>>({ left: 0, right: 0 });
+  const prevSyncingRef = useRef<Record<Side, boolean>>({ left: false, right: false });
+  const syncTimersRef = useRef<Record<Side, number>>({ left: 0, right: 0 });
+
+  const leftSyncing = Boolean(
+    hasPerSide ? brain.sides?.left?.health?.syncing : activeSide === "left" && brain.health?.syncing,
+  );
+  const rightSyncing = Boolean(
+    hasPerSide ? brain.sides?.right?.health?.syncing : activeSide === "right" && brain.health?.syncing,
+  );
+  const anySideActive = Boolean(
+    leftSyncing ||
+      rightSyncing ||
+      brain.sides?.left?.stager?.scanning ||
+      brain.sides?.left?.stager?.training ||
+      brain.sides?.right?.stager?.scanning ||
+      brain.sides?.right?.stager?.training ||
+      stager?.scanning ||
+      stager?.training,
+  );
 
   useEffect(() => {
-    if (health?.syncing) {
-      setWasSyncing(true);
-    } else if (wasSyncing) {
-      setWasSyncing(false);
-      setSyncDoneAt(Date.now());
-      const id = window.setTimeout(() => setSyncDoneAt(0), 3000);
-      return () => window.clearTimeout(id);
+    const current: Record<Side, boolean> = { left: leftSyncing, right: rightSyncing };
+    for (const s of ["left", "right"] as const) {
+      if (current[s]) {
+        prevSyncingRef.current[s] = true;
+      } else if (prevSyncingRef.current[s]) {
+        prevSyncingRef.current[s] = false;
+        if (syncTimersRef.current[s]) {
+          window.clearTimeout(syncTimersRef.current[s]);
+        }
+        setSyncDoneBySide((prev) => ({ ...prev, [s]: Date.now() }));
+        syncTimersRef.current[s] = window.setTimeout(() => {
+          syncTimersRef.current[s] = 0;
+          setSyncDoneBySide((prev) => ({ ...prev, [s]: 0 }));
+        }, 3000);
+      }
     }
-  }, [health?.syncing, wasSyncing]);
+  }, [leftSyncing, rightSyncing]);
+
+  useEffect(() => {
+    return () => {
+      for (const s of ["left", "right"] as const) {
+        if (syncTimersRef.current[s]) window.clearTimeout(syncTimersRef.current[s]);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!baseUrl || !directReachable) return;
     const forcePoll = pollUntil > Date.now();
-    if (!stager?.scanning && !stager?.training && !health?.syncing && !forcePoll) return;
+    if (!anySideActive && !forcePoll) return;
     const id = window.setInterval(() => {
       fetchLive();
       if (pollUntil > 0 && Date.now() >= pollUntil) {
@@ -996,14 +1030,18 @@ function CompanionBrainCard({
       }
     }, 2000);
     return () => window.clearInterval(id);
-  }, [baseUrl, directReachable, stager?.scanning, stager?.training, health?.syncing, pollUntil, fetchLive]);
+  }, [baseUrl, directReachable, anySideActive, pollUntil, fetchLive]);
+
+  const busyAction = busyBySide[activeSide] ?? null;
+  const syncDoneAt = syncDoneBySide[activeSide];
 
   const postAction = useCallback(
     (actionPath: string, label: string) => {
       if (!baseUrl) return;
-      setBusyAction(label);
+      const side = activeSide;
+      setBusyBySide((prev) => ({ ...prev, [side]: label }));
       const url = hasPerSide
-        ? `${baseUrl}/api/side/${activeSide}${actionPath}`
+        ? `${baseUrl}/api/side/${side}${actionPath}`
         : `${baseUrl}${actionPath}`;
       fetch(url, {
         method: "POST",
@@ -1026,7 +1064,13 @@ function CompanionBrainCard({
           }
         })
         .catch(() => setDirectReachable(false))
-        .finally(() => setBusyAction(null));
+        .finally(() =>
+          setBusyBySide((prev) => {
+            const next = { ...prev };
+            delete next[side];
+            return next;
+          }),
+        );
     },
     [baseUrl, hasPerSide, activeSide, fetchLive],
   );
@@ -1223,7 +1267,7 @@ function CompanionBrainCard({
                 class="btn btn-quiet btn-sm"
                 disabled={busyAction != null || Boolean(health?.syncing)}
                 onClick={() => {
-                  setSyncDoneAt(0);
+                  setSyncDoneBySide((prev) => ({ ...prev, [activeSide]: 0 }));
                   postAction("/health/sync", "sync");
                 }}
               >
