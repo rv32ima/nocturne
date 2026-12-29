@@ -592,6 +592,7 @@ class GoogleHealthSync:
         self._last_sleep_sync = 0.0
         self._last_sleep_segments = 0
         self._last_hr_samples = 0
+        self._syncing = False
         self._warned_missing = False
         self._load_cached_activity()
         self._load_cached_counts()
@@ -621,6 +622,7 @@ class GoogleHealthSync:
             last_err = self._last_error
             sleep_segs = self._last_sleep_segments
             hr_n = self._last_hr_samples
+            syncing = self._syncing
         has_token = self.token_path.exists()
         scopes = ""
         if has_token:
@@ -633,6 +635,7 @@ class GoogleHealthSync:
             "side": self.side,
             "connected": has_token and last_err is None,
             "has_token": has_token,
+            "syncing": syncing,
             "scopes": scopes,
             "last_sync_at": last_sync,
             "last_error": last_err,
@@ -1922,12 +1925,18 @@ h1{{font-size:22px;font-weight:600;margin:0 0 6px;letter-spacing:-0.02em}}
             stg = stagers.get(side)
 
             if action == "/health/sync" and hs is not None:
+                with hs._lock:
+                    hs._syncing = True
                 hs._last_sleep_sync = 0.0
 
                 def _sync() -> None:
-                    hs.poll_once()
-                    if on_state_change is not None:
-                        on_state_change()
+                    try:
+                        hs.poll_once()
+                    finally:
+                        with hs._lock:
+                            hs._syncing = False
+                        if on_state_change is not None:
+                            on_state_change()
 
                 threading.Thread(target=_sync, daemon=True).start()
                 self._reply_action()

@@ -971,11 +971,24 @@ function CompanionBrainCard({
   const activeSide: Side = hasPerSide ? selectedSide : (stager?.side ?? health?.side ?? "right");
 
   const [pollUntil, setPollUntil] = useState<number>(0);
+  const [syncDoneAt, setSyncDoneAt] = useState<number>(0);
+  const [wasSyncing, setWasSyncing] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (health?.syncing) {
+      setWasSyncing(true);
+    } else if (wasSyncing) {
+      setWasSyncing(false);
+      setSyncDoneAt(Date.now());
+      const id = window.setTimeout(() => setSyncDoneAt(0), 3000);
+      return () => window.clearTimeout(id);
+    }
+  }, [health?.syncing, wasSyncing]);
 
   useEffect(() => {
     if (!baseUrl || !directReachable) return;
     const forcePoll = pollUntil > Date.now();
-    if (!stager?.scanning && !stager?.training && !forcePoll) return;
+    if (!stager?.scanning && !stager?.training && !health?.syncing && !forcePoll) return;
     const id = window.setInterval(() => {
       fetchLive();
       if (pollUntil > 0 && Date.now() >= pollUntil) {
@@ -983,7 +996,7 @@ function CompanionBrainCard({
       }
     }, 2000);
     return () => window.clearInterval(id);
-  }, [baseUrl, directReachable, stager?.scanning, stager?.training, pollUntil, fetchLive]);
+  }, [baseUrl, directReachable, stager?.scanning, stager?.training, health?.syncing, pollUntil, fetchLive]);
 
   const postAction = useCallback(
     (actionPath: string, label: string) => {
@@ -1208,10 +1221,17 @@ function CompanionBrainCard({
             {health?.has_token && (
               <button
                 class="btn btn-quiet btn-sm"
-                disabled={busyAction != null}
-                onClick={() => postAction("/health/sync", "sync")}
+                disabled={busyAction != null || Boolean(health?.syncing)}
+                onClick={() => {
+                  setSyncDoneAt(0);
+                  postAction("/health/sync", "sync");
+                }}
               >
-                {busyAction === "sync" ? "Syncing…" : "Sync Health"}
+                {busyAction === "sync" || health?.syncing
+                  ? "Syncing…"
+                  : syncDoneAt > 0
+                    ? "Synced"
+                    : "Sync Health"}
               </button>
             )}
           </>

@@ -328,6 +328,7 @@ export interface BrainHealthStatus {
   side: Side;
   connected: boolean;
   has_token: boolean;
+  syncing?: boolean;
   last_sync_at?: string | null;
   last_error?: string | null;
   sleep_segments: number;
