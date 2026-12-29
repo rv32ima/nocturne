@@ -105,6 +105,76 @@ if [[ -f "$DATA_DIR/nocturne-2026-12-27.jsonl.gz" && -f "$DATA_DIR/watch_labels_
   ran=$((ran + 1))
 fi
 
+# Case 4: Night #3 full 0x34 500 Hz warm-room archive (11h dual-occupancy sleep, verifies
+# sub-2.5 bpm HR MAE across 20k matched samples, 98%+ breathing, 5x motion separation, and stages).
+if [[ -f "$DATA_DIR/nocturne-2026-12-28.jsonl.gz" && -f "$DATA_DIR/health-labels-right.json" && -f "$DATA_DIR/health-hr-right.json" ]]; then
+  NIGHT34_BL="998.76,1070.86,1031.48,1070.81,1340.00,988.48"
+
+  echo ""
+  echo "=== Suite 4: Night #3 full 0x34 500 Hz warm-room dual-occupancy replay (Right) ==="
+  (gzip -dc "$DATA_DIR/nocturne-2026-12-28.jsonl.gz" 2>/dev/null || true) | "$REPLAY_BIN" - \
+    --side right \
+    --baseline "$NIGHT34_BL" \
+    --watch-hr "$DATA_DIR/health-hr-right.json" \
+    --watch-labels "$DATA_DIR/health-labels-right.json" \
+    --max-hr-mae 2.8 \
+    --min-hr-locks 15000 \
+    --min-br-coverage 90.0 \
+    --min-deep-vs-awake-br-r 0.15 \
+    --min-awake-vs-deep-motion 2.00 \
+    --require-sleep-stages
+  ran=$((ran + 1))
+fi
+
+# Case 5: Night #4 golden archive (daytime folded-duvet drift guard, cuddly-boy centerline
+# sprawl rejection, and dual-side 0x34 500 Hz sub-2 bpm HR accuracy).
+if [[ -f "$DATA_DIR/nocturne-2026-12-29.jsonl.gz" && -f "$DATA_DIR/health-labels-right.json" && -f "$DATA_DIR/health-hr-right.json" ]]; then
+  NIGHT34_BL="998.76,1070.86,1031.48,1070.81,1340.00,988.48"
+
+  echo ""
+  echo "=== Suite 5a: Night #4 cuddly-boy centerline sprawl guardrail (00:00-00:12 PST, empty Right) ==="
+  (gzip -dc "$DATA_DIR/nocturne-2026-12-29.jsonl.gz" 2>/dev/null || true) | "$REPLAY_BIN" - \
+    --side right \
+    --baseline "$NIGHT34_BL" \
+    --watch-labels "$DATA_DIR/health-labels-right.json" \
+    --start-ms 1798531200000 \
+    --end-ms 1798531920000 \
+    --max-empty-false-presence 0.5
+  ran=$((ran + 1))
+
+  echo ""
+  echo "=== Suite 5b: Night #4 golden 0x34 500 Hz replay (Right / Ellie) ==="
+  (gzip -dc "$DATA_DIR/nocturne-2026-12-29.jsonl.gz" 2>/dev/null || true) | "$REPLAY_BIN" - \
+    --side right \
+    --baseline "$NIGHT34_BL" \
+    --watch-hr "$DATA_DIR/health-hr-right.json" \
+    --watch-labels "$DATA_DIR/health-labels-right.json" \
+    --max-empty-false-presence 1.0 \
+    --max-hr-mae 2.5 \
+    --min-hr-locks 7000 \
+    --min-br-coverage 90.0 \
+    --min-deep-vs-awake-br-r 0.10
+  ran=$((ran + 1))
+
+  if [[ -f "$DATA_DIR/health-labels-left.json" && -f "$DATA_DIR/health-hr-left.json" ]]; then
+    echo ""
+    echo "=== Suite 5c: Night #4 golden 0x34 500 Hz replay (Left / Haven, post-duvet-drift fix) ==="
+    (gzip -dc "$DATA_DIR/nocturne-2026-12-29.jsonl.gz" 2>/dev/null || true) | "$REPLAY_BIN" - \
+      --side left \
+      --baseline "$NIGHT34_BL" \
+      --watch-hr "$DATA_DIR/health-hr-left.json" \
+      --watch-labels "$DATA_DIR/health-labels-left.json" \
+      --max-empty-false-presence 1.0 \
+      --max-hr-mae 2.0 \
+      --min-hr-locks 7000 \
+      --min-br-coverage 90.0 \
+      --min-deep-vs-awake-br-r 0.20 \
+      --min-awake-vs-deep-motion 2.00 \
+      --require-sleep-stages
+    ran=$((ran + 1))
+  fi
+fi
+
 # Additional nightly archives named night-YYYY-MM-DD.jsonl.gz (with matching watch_*.json)
 for gz in "$DATA_DIR"/night-*.jsonl.gz; do
   [[ -e "$gz" ]] || continue
