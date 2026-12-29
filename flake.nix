@@ -197,6 +197,16 @@
               exec python3 ${./companion}/nocturne_brain.py --trainer-bin ${stagerPkg}/bin/nocturne-train-stager "$@"
             '';
           };
+          trim-alarm-track = pkgs.writeShellApplication {
+            name = "trim-alarm-track";
+            runtimeInputs = [
+              brainPython
+              pkgs.ffmpeg-headless
+            ];
+            text = ''
+              exec python3 ${./scripts}/trim_alarm_track.py "$@"
+            '';
+          };
         }
       );
     };
