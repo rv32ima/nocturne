@@ -1116,7 +1116,7 @@ function CompanionBrainCard({
                 <span
                   class="brain-tip"
                   tabIndex={0}
-                  title="Equal-weighted average F1 across Awake, Light, Deep, and REM (0–1). Rare stages like Deep and REM count just as much as Light — higher is better."
+                  aria-label="Equal-weighted average F1 across Awake, Light, Deep, and REM (0 to 1). Unlike raw accuracy, rare stages like Deep and REM count just as much as Light."
                   data-tip="Equal-weighted average F1 across Awake, Light, Deep, and REM (0–1). Unlike raw accuracy, rare stages like Deep and REM count just as much as Light."
                 >
                   macro-F1
