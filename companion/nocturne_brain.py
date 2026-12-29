@@ -1332,17 +1332,43 @@ class StagerManager:
         return True
 
     def trigger_scan_async(self, allow_auto_train: bool = True) -> None:
+        with self._lock:
+            self._scanning = True
+
         def _go() -> None:
-            inv = self.scan_inventory()
-            if allow_auto_train and inv is not None and self.should_auto_train(inv):
-                self.run_training_job(force=False)
+            try:
+                inv = self.scan_inventory()
+                if allow_auto_train and inv is not None and self.should_auto_train(inv):
+                    self.run_training_job(force=False)
+            finally:
+                with self._lock:
+                    self._scanning = False
+                if self.on_updated is not None:
+                    try:
+                        self.on_updated()
+                    except Exception:
+                        pass
 
         threading.Thread(target=_go, name="stager-scan", daemon=True).start()
 
     def trigger_train_async(self) -> None:
-        threading.Thread(
-            target=lambda: self.run_training_job(force=True), name="stager-train", daemon=True
-        ).start()
+        with self._lock:
+            self._training = True
+            self.last_error = None
+
+        def _go() -> None:
+            try:
+                self.run_training_job(force=True)
+            finally:
+                with self._lock:
+                    self._training = False
+                if self.on_updated is not None:
+                    try:
+                        self.on_updated()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_go, name="stager-train", daemon=True).start()
 
     def start(self) -> threading.Thread:
         def _worker() -> None:
