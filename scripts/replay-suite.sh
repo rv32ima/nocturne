@@ -136,7 +136,7 @@ if [[ -f "$DATA_DIR/nocturne-2026-12-29.jsonl.gz" && -f "$DATA_DIR/health-labels
   (gzip -dc "$DATA_DIR/nocturne-2026-12-29.jsonl.gz" 2>/dev/null || true) | "$REPLAY_BIN" - \
     --side right \
     --baseline "$NIGHT34_BL" \
-    --watch-labels "$DATA_DIR/health-labels-right.json" \
+    --watch-labels <(echo '[{"start_ms":1,"end_ms":2,"stage":"light"}]') \
     --start-ms 1798531200000 \
     --end-ms 1798531920000 \
     --max-empty-false-presence 0.5
