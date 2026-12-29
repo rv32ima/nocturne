@@ -970,12 +970,20 @@ function CompanionBrainCard({
   const health = hasPerSide ? sideObj?.health : brain.health;
   const activeSide: Side = hasPerSide ? selectedSide : (stager?.side ?? health?.side ?? "right");
 
+  const [pollUntil, setPollUntil] = useState<number>(0);
+
   useEffect(() => {
     if (!baseUrl || !directReachable) return;
-    if (!stager?.scanning && !stager?.training) return;
-    const id = window.setInterval(fetchLive, 2500);
+    const forcePoll = pollUntil > Date.now();
+    if (!stager?.scanning && !stager?.training && !forcePoll) return;
+    const id = window.setInterval(() => {
+      fetchLive();
+      if (pollUntil > 0 && Date.now() >= pollUntil) {
+        setPollUntil(0);
+      }
+    }, 2000);
     return () => window.clearInterval(id);
-  }, [baseUrl, directReachable, stager?.scanning, stager?.training, fetchLive]);
+  }, [baseUrl, directReachable, stager?.scanning, stager?.training, pollUntil, fetchLive]);
 
   const postAction = useCallback(
     (actionPath: string, label: string) => {
@@ -989,14 +997,25 @@ function CompanionBrainCard({
         headers: { Accept: "application/json" },
       })
         .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-        .then((d: BrainStatus) => {
-          setLiveBrain(d);
+        .then((d: Record<string, unknown>) => {
+          // Only overwrite liveBrain if the endpoint returned a full BrainStatus;
+          // action endpoints return { ok, started, ... } so always refresh /api/status!
+          if (d && typeof d === "object" && ("sides" in d || ("stager" in d && "health" in d))) {
+            setLiveBrain(d as BrainStatus);
+          }
           setDirectReachable(true);
+          fetchLive();
+          // Keep polling for at least 12s after kicking off async train/scan/sync jobs
+          // so the UI immediately reflects "Training…" / "Scanning…" and new results without reload.
+          if (label === "train" || label === "scan" || label === "sync") {
+            setPollUntil(Date.now() + 12_000);
+            window.setTimeout(fetchLive, 450);
+          }
         })
         .catch(() => setDirectReachable(false))
         .finally(() => setBusyAction(null));
     },
-    [baseUrl, hasPerSide, activeSide],
+    [baseUrl, hasPerSide, activeSide, fetchLive],
   );
 
   if (!stager && !health) return null;
