@@ -34,11 +34,6 @@ const PIEZO_QUIET_EMPTY_PTP: f64 = 80_000.0;
 /// sleeper shifts near the centerline. Subtract 45% opposite-side energy and require multi-zone
 /// capacitance support on the weaker side so centerline spill + rattle never false-triggers.
 const PIEZO_CROSSTALK_RATIO: f64 = 0.45;
-/// Strong crosstalk-cancelled piezo thresholds: empty Pod 4 piezo is ~2k-5k, so 300k+ after
-/// subtracting 45% opposite-side rattle is unmistakably a live sleeper even if moving daytime
-/// blankets/pillows pulled capacitance below the adapted daytime baseline.
-const PIEZO_STRONG_ENTER_PTP: f64 = 300_000.0;
-const PIEZO_STRONG_HOLD_PTP: f64 = 200_000.0;
 const CAP_FUSED_ENTER: f32 = 240.0;
 const CAP_FUSED_HOLD: f32 = 175.0;
 const CAP_SOLO_ENTER: f32 = 1100.0;
@@ -263,12 +258,6 @@ impl PresenceDetector {
             ];
             let l_sum: f32 = l_deltas.iter().sum();
             let r_sum: f32 = r_deltas.iter().sum();
-            let l_abs_sum: f32 = (0..3)
-                .map(|i| (f32::from(zones[i]) - bl.zones[i]).abs())
-                .sum();
-            let r_abs_sum: f32 = (3..6)
-                .map(|i| (f32::from(zones[i]) - bl.zones[i]).abs())
-                .sum();
             let l_second = second_largest(l_deltas);
             let r_second = second_largest(r_deltas);
             let l_eff =
@@ -279,7 +268,6 @@ impl PresenceDetector {
             let (l, r) = if use_piezo {
                 let eval_side = |currently_present: bool,
                                  cap_eff: f32,
-                                 cap_abs_sum: f32,
                                  cap_sum: f32,
                                  other_cap_sum: f32,
                                  second_zone: f32,
@@ -307,14 +295,12 @@ impl PresenceDetector {
                         // body is still clearly on the capacitance pad.
                         let partner_spiking = other_ptp_raw >= 500_000.0;
                         (has_body_support && ptp >= PIEZO_HOLD_PTP && cap_eff >= CAP_FUSED_HOLD)
-                            || (ptp >= PIEZO_STRONG_HOLD_PTP && cap_abs_sum >= CAP_FUSED_HOLD)
                             || (has_body_support && partner_spiking && alive && cap_eff >= CAP_FUSED_HOLD)
                             || (alive
                                 && (cap_eff >= CAP_SOLO_HOLD
                                     || (second_zone >= SECOND_ZONE_ENTER && cap_eff >= 550.0)))
                     } else {
                         (has_body_support && ptp >= PIEZO_ENTER_PTP && cap_eff >= CAP_FUSED_ENTER)
-                            || (ptp >= PIEZO_STRONG_ENTER_PTP && cap_abs_sum >= CAP_FUSED_ENTER)
                             || (alive
                                 && (cap_eff >= CAP_SOLO_ENTER
                                     || (second_zone >= 150.0 && cap_eff >= 700.0)))
@@ -324,7 +310,6 @@ impl PresenceDetector {
                     eval_side(
                         self.left_present,
                         l_eff,
-                        l_abs_sum,
                         l_sum,
                         r_sum,
                         l_second,
@@ -335,7 +320,6 @@ impl PresenceDetector {
                     eval_side(
                         self.right_present,
                         r_eff,
-                        r_abs_sum,
                         r_sum,
                         l_sum,
                         r_second,
@@ -374,7 +358,7 @@ impl PresenceDetector {
                 const DRIFT_ALPHA: f32 = 0.002;
                 for i in 0..6 {
                     let diff = f32::from(zones[i]) - bl.zones[i];
-                    if (-250.0..=250.0).contains(&diff) {
+                    if (-150.0..=150.0).contains(&diff) {
                         bl.zones[i] += DRIFT_ALPHA * diff;
                     }
                 }
@@ -643,32 +627,36 @@ mod tests {
     }
 
     #[test]
-    fn detects_sleeper_when_moving_daytime_blankets_pulls_capacitance_negative() {
-        // Exact Night #4 capture (2026-12-28 23:53 PST): daytime duvet adapted baseline to
-        // [990, 1265, 1605, 1625, 1197, 1000]; climbing into bed pulled z[1]/z[2]/z[3] below
-        // baseline while piezo clearly showed 1.5M-2.5M live activity on both sides.
+    fn daytime_folded_duvet_does_not_hijack_baseline_or_false_trigger_empty_side() {
+        // True calibrated empty-bed baseline from eight-pod.
         let bl = PresenceBaseline {
-            zones: [990.0, 1265.0, 1605.0, 1625.0, 1197.0, 1000.0],
+            zones: [999.0, 1071.0, 1031.0, 1071.0, 1340.0, 988.0],
             delta_threshold: 260.0,
         };
         let mut det = PresenceDetector::new(Some(bl));
         let mut t = Duration::from_secs(0);
 
-        // Haven on Left (z1=-366, z2=-102) with 2.51M piezo while Ellie is on Right (369k piezo)
-        let cap_1 = [1153, 899, 1503, 755, 3176, 3399];
-        feed_piezo_ptp(&mut det, 2_514_792.0, 369_294.0);
-        let _ = det.update_at(cap_1, t);
-        t += ENTRY_HOLD + Duration::from_secs(1);
-        let (st, _) = det.update_at(cap_1, t);
-        assert!(st.left && st.right, "both sleepers must register despite negative cap delta");
+        // Daytime folded duvet on z[2] (+575) and z[3] (+555) with quiet empty piezo must NOT
+        // drift the baseline upward into the duvet.
+        let duvet = [995, 1265, 1605, 1625, 1197, 1000];
+        feed_piezo_ptp(&mut det, 3_500.0, 4_000.0);
+        for _ in 0..200 {
+            t += Duration::from_secs(1);
+            let _ = det.update_at(duvet, t);
+        }
+        assert!(
+            det.baseline().unwrap().zones[2] < 1100.0,
+            "folded duvet (+575) must not pull z[2] baseline up"
+        );
 
-        // Ellie shifts so z[3] drops -919 below daytime duvet baseline while her piezo is 1.05M
-        let cap_2 = [1191, 1117, 2098, 706, 1317, 1028];
-        feed_piezo_ptp(&mut det, 1_551_983.0, 1_049_415.0);
-        t += Duration::from_secs(1);
-        let _ = det.update_at(cap_2, t);
-        t += EXIT_HOLD + Duration::from_secs(2);
-        let (st, _) = det.update_at(cap_2, t);
-        assert!(st.left && st.right, "right sleeper must stay present with 350k+ net piezo and -919 cap shift");
+        // Night #4: Haven alone on Left near centerline (z[2]=2067) rattles Right piezo to 1.05M
+        // while Right capacitance is empty (-81, -46, +36) -> Right must stay FALSE!
+        let haven_only = [1085, 1608, 2067, 990, 1294, 1024];
+        feed_piezo_ptp(&mut det, 842_276.0, 1_045_492.0);
+        let _ = det.update_at(haven_only, t);
+        t += ENTRY_HOLD + Duration::from_secs(2);
+        let (st, _) = det.update_at(haven_only, t);
+        assert!(st.left, "Haven on Left must be present");
+        assert!(!st.right, "empty Right side rattled by centerline sprawl must stay false");
     }
 }
