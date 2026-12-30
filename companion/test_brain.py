@@ -14,6 +14,7 @@ import numpy as np
 from nocturne_brain import (
     BayesianThermalLearner,
     BedtimePredictor,
+    BrainRuntimeMetrics,
     GoogleHealthSync,
     SideBrain,
     StagerManager,
@@ -22,6 +23,7 @@ from nocturne_brain import (
     build_features,
     evaluate_promotion_gate,
     merge_sleep_labels,
+    render_prometheus_metrics,
     resolve_token_path,
 )
 from train_stager import (
@@ -732,6 +734,79 @@ class TestNocturneBrain(unittest.TestCase):
             saved = json.loads(tok_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["client_id"], "new-cid")
             self.assertEqual(saved["client_secret"], "new-secret")
+
+    def test_prometheus_metrics_renders_brain_health_stager_and_recorder(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            raw_dir = d / "raw"
+            raw_dir.mkdir()
+            arch = raw_dir / "nocturne-2026-12-29.jsonl.gz"
+            arch.write_bytes(b"fake-gzip-payload-123456")
+
+            brains = {s: SideBrain(s, d / f"model-{s}.json") for s in ("left", "right")}
+            brains["right"].present = True
+            brains["right"].last_pushed_offset = -1.25
+            brains["right"].thermal.n_nights = 4
+            brains["right"].thermal.n_explicit = 7
+            brains["right"].thermal.n_implicit = 42
+
+            hs = {s: GoogleHealthSync(d, d / f"token-{s}.json", side=s) for s in ("left", "right")}
+            (d / "token-right.json").write_text('{"access_token":"tok"}', encoding="utf-8")
+            hs["right"]._last_sync_at = "2026-12-29T18:00:00+00:00"
+            hs["right"]._last_sleep_segments = 123
+            hs["right"]._last_hr_samples = 456
+            hs["right"]._activity = {
+                "day_strain": 0.65,
+                "late_workout": 0.2,
+                "active_zone_mins_24h": 48.0,
+                "steps_24h": 9200,
+                "total_workout_mins_24h": 55.0,
+            }
+
+            stg = {s: StagerManager(d, raw_dir=raw_dir, side=s, target_nights=7) for s in ("left", "right")}
+            stg["right"].inventory = {"archive_count": 3, "ready_count": 5, "target_nights": 7}
+            stg["right"].active_model = {
+                "nights_used": 7,
+                "cv_metrics": {"macro_f1": 0.74, "acc_sleep_wake": 0.93},
+                "heuristic_metrics": {"macro_f1": 0.52},
+            }
+            stg["right"]._live_pred = {
+                "stage": "deep",
+                "confidence": 0.86,
+                "entropy": 0.21,
+                "probs": {"awake": 0.02, "light": 0.1, "deep": 0.86, "rem": 0.02},
+                "updated_at_ts": 1_798_600_000.0,
+            }
+
+            rt = BrainRuntimeMetrics(started_at=1_798_599_000.0)
+            rt.set_ws_connected(True)
+            rt.note_ws_event(1_798_600_010.0)
+            rt.note_state_poll(True, 1_798_600_005.0)
+            rt.note_nudge_pushed("right")
+
+            body = render_prometheus_metrics(
+                brains,
+                hs,
+                stg,
+                runtime_metrics=rt,
+                raw_dir=raw_dir,
+                now_ts=1_798_600_020.0,
+            )
+            self.assertIn("nocturne_brain_uptime_seconds 1020\n", body)
+            self.assertIn("nocturne_brain_pod_ws_connected 1\n", body)
+            self.assertIn('nocturne_brain_nudges_pushed_total{side="right"} 1\n', body)
+            self.assertIn("nocturne_recorder_archive_files 1\n", body)
+            self.assertIn("nocturne_recorder_archive_bytes 24\n", body)
+            self.assertIn("nocturne_recorder_latest_archive_mtime_timestamp_seconds ", body)
+            self.assertIn('nocturne_brain_side_pushed_offset_fahrenheit{side="right"} -1.25\n', body)
+            self.assertIn('nocturne_brain_side_nights{side="right"} 4\n', body)
+            self.assertIn('nocturne_brain_health_connected{side="right"} 1\n', body)
+            self.assertIn('nocturne_brain_health_connected{side="left"} 0\n', body)
+            self.assertIn('nocturne_brain_health_active_zone_minutes_24h{side="right"} 48\n', body)
+            self.assertIn('nocturne_brain_stager_ready_nights{side="right"} 5\n', body)
+            self.assertIn('nocturne_brain_stager_active_macro_f1{side="right"} 0.74\n', body)
+            self.assertIn('nocturne_brain_stager_heuristic_macro_f1{side="right"} 0.52\n', body)
+            self.assertIn('nocturne_brain_stager_live_stage_prob{side="right",stage="deep"} 0.86\n', body)
 
 
 if __name__ == "__main__":

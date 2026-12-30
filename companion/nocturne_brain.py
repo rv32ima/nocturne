@@ -1667,6 +1667,500 @@ def _parse_side_action_path(path: str, qs: Dict[str, List[str]], default_side: s
     return side, path
 
 
+def _prom_escape_label(val: Any) -> str:
+    return str(val).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def _prom_fmt_labels(labels: Dict[str, Any]) -> str:
+    if not labels:
+        return ""
+    parts = [f'{k}="{_prom_escape_label(v)}"' for k, v in labels.items()]
+    return "{" + ",".join(parts) + "}"
+
+
+def _prom_num(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _parse_iso_ts(val: Any) -> Optional[float]:
+    if not isinstance(val, str) or not val.strip():
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(val.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+class BrainRuntimeMetrics:
+    """Thread-safe runtime counters and Pod WS connection gauges for `/metrics`."""
+
+    def __init__(self, started_at: Optional[float] = None):
+        self._lock = threading.Lock()
+        self.started_at = time.time() if started_at is None else float(started_at)
+        self.pod_ws_connected = False
+        self.pod_last_event_ts = 0.0
+        self.pod_last_state_poll_ts = 0.0
+        self.pod_state_poll_ok = False
+        self.pod_reconnects_total = 0
+        self.nudges_pushed_total: Dict[str, int] = {"left": 0, "right": 0}
+
+    def set_ws_connected(self, connected: bool) -> None:
+        with self._lock:
+            self.pod_ws_connected = bool(connected)
+
+    def note_ws_event(self, ts: float) -> None:
+        with self._lock:
+            self.pod_last_event_ts = float(ts)
+
+    def note_ws_reconnect(self) -> None:
+        with self._lock:
+            self.pod_ws_connected = False
+            self.pod_reconnects_total += 1
+
+    def note_state_poll(self, ok: bool, ts: float) -> None:
+        with self._lock:
+            self.pod_state_poll_ok = bool(ok)
+            if ok:
+                self.pod_last_state_poll_ts = float(ts)
+
+    def note_nudge_pushed(self, side: str) -> None:
+        with self._lock:
+            self.nudges_pushed_total[side] = self.nudges_pushed_total.get(side, 0) + 1
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "started_at": self.started_at,
+                "pod_ws_connected": self.pod_ws_connected,
+                "pod_last_event_ts": self.pod_last_event_ts,
+                "pod_last_state_poll_ts": self.pod_last_state_poll_ts,
+                "pod_state_poll_ok": self.pod_state_poll_ok,
+                "pod_reconnects_total": self.pod_reconnects_total,
+                "nudges_pushed_total": dict(self.nudges_pushed_total),
+            }
+
+
+def render_prometheus_metrics(
+    brains: Dict[str, SideBrain],
+    health_syncs: Dict[str, GoogleHealthSync],
+    stagers: Dict[str, StagerManager],
+    runtime_metrics: Optional[BrainRuntimeMetrics] = None,
+    raw_dir: Optional[Path] = None,
+    now_ts: Optional[float] = None,
+) -> str:
+    """Render zero-dependency Prometheus text exposition format for `nocturne-brain`."""
+    now = time.time() if now_ts is None else float(now_ts)
+    lines: List[str] = []
+
+    def emit(
+        name: str,
+        help_text: str,
+        mtype: str,
+        samples: List[Tuple[Dict[str, Any], float]],
+    ) -> None:
+        valid = [(lbls, float(v)) for lbls, v in samples if math.isfinite(float(v))]
+        if not valid:
+            return
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} {mtype}")
+        for lbls, val in valid:
+            lines.append(f"{name}{_prom_fmt_labels(lbls)} {val:g}")
+
+    rt = runtime_metrics.snapshot() if runtime_metrics is not None else None
+    if rt is not None:
+        emit(
+            "nocturne_brain_uptime_seconds",
+            "Companion brain process uptime in seconds.",
+            "gauge",
+            [({}, max(0.0, now - float(rt["started_at"])))],
+        )
+        emit(
+            "nocturne_brain_pod_ws_connected",
+            "Whether companion brain is connected to the Pod /ws/raw stream (1=connected, 0=disconnected).",
+            "gauge",
+            [({}, 1.0 if rt["pod_ws_connected"] else 0.0)],
+        )
+        if rt["pod_last_event_ts"] > 0.0:
+            emit(
+                "nocturne_brain_pod_last_event_timestamp_seconds",
+                "Unix timestamp of the last raw WebSocket event received from the Pod.",
+                "gauge",
+                [({}, float(rt["pod_last_event_ts"]))],
+            )
+        if rt["pod_last_state_poll_ts"] > 0.0:
+            emit(
+                "nocturne_brain_pod_last_state_poll_timestamp_seconds",
+                "Unix timestamp of the last successful /api/state poll against the Pod.",
+                "gauge",
+                [({}, float(rt["pod_last_state_poll_ts"]))],
+            )
+        emit(
+            "nocturne_brain_pod_state_poll_ok",
+            "Whether the most recent /api/state poll against the Pod succeeded (1=ok, 0=error).",
+            "gauge",
+            [({}, 1.0 if rt["pod_state_poll_ok"] else 0.0)],
+        )
+        emit(
+            "nocturne_brain_pod_reconnects_total",
+            "Total Pod /ws/raw reconnect attempts since process start.",
+            "counter",
+            [({}, float(rt["pod_reconnects_total"]))],
+        )
+        emit(
+            "nocturne_brain_nudges_pushed_total",
+            "Total adaptive thermal nudges pushed to the Pod per side since process start.",
+            "counter",
+            [({"side": s}, float(cnt)) for s, cnt in sorted(rt["nudges_pushed_total"].items())],
+        )
+
+    # Recorder archive health (brain bind-mounts /run/nocturne-recorder read-only)
+    eff_raw_dir = raw_dir
+    if eff_raw_dir is None:
+        for stg in stagers.values():
+            if stg.raw_dir is not None:
+                eff_raw_dir = stg.raw_dir
+                break
+    if eff_raw_dir is not None and eff_raw_dir.is_dir():
+        arch_files = 0
+        arch_bytes = 0
+        latest_mtime = 0.0
+        try:
+            for p in eff_raw_dir.glob("nocturne-*.jsonl.gz"):
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                arch_files += 1
+                arch_bytes += st.st_size
+                if st.st_mtime > latest_mtime:
+                    latest_mtime = st.st_mtime
+        except OSError:
+            pass
+        emit(
+            "nocturne_recorder_archive_files",
+            "Number of daily gzipped raw telemetry archives present in raw_dir.",
+            "gauge",
+            [({}, float(arch_files))],
+        )
+        emit(
+            "nocturne_recorder_archive_bytes",
+            "Total bytes of gzipped raw telemetry archives in raw_dir.",
+            "gauge",
+            [({}, float(arch_bytes))],
+        )
+        if latest_mtime > 0.0:
+            emit(
+                "nocturne_recorder_latest_archive_mtime_timestamp_seconds",
+                "Modification timestamp of the newest gzipped raw telemetry archive.",
+                "gauge",
+                [({}, latest_mtime)],
+            )
+
+    sides = sorted(brains.keys())
+    emit(
+        "nocturne_brain_side_present",
+        "Whether companion brain currently sees a sleeper present on this side.",
+        "gauge",
+        [({"side": s}, 1.0 if brains[s].present else 0.0) for s in sides],
+    )
+    emit(
+        "nocturne_brain_side_pushed_offset_fahrenheit",
+        "Last adaptive temperature nudge offset pushed by companion brain in Fahrenheit.",
+        "gauge",
+        [({"side": s}, float(brains[s].last_pushed_offset)) for s in sides],
+    )
+    emit(
+        "nocturne_brain_side_nights",
+        "Number of sleep nights observed by the per-side Bayesian thermal learner.",
+        "gauge",
+        [({"side": s}, float(brains[s].thermal.n_nights)) for s in sides],
+    )
+    emit(
+        "nocturne_brain_side_explicit_feedback",
+        "Number of explicit user temperature adjustments learned by this side's thermal model.",
+        "gauge",
+        [({"side": s}, float(brains[s].thermal.n_explicit)) for s in sides],
+    )
+    emit(
+        "nocturne_brain_side_implicit_observations",
+        "Number of implicit comfort/restlessness observations learned by this side's thermal model.",
+        "gauge",
+        [({"side": s}, float(brains[s].thermal.n_implicit)) for s in sides],
+    )
+    weight_samples: List[Tuple[Dict[str, Any], float]] = []
+    for s in sides:
+        for feat, val in brains[s].thermal.human_summary().items():
+            f = _prom_num(val)
+            if f is not None:
+                weight_samples.append(({"side": s, "feature": feat}, f))
+    emit(
+        "nocturne_brain_side_thermal_weight",
+        "Bayesian Ridge thermal learner posterior weight per side and feature.",
+        "gauge",
+        weight_samples,
+    )
+
+    # Google Health per-side sync status & 24h activity metrics
+    hs_statuses = {s: health_syncs[s].status_dict() for s in sorted(health_syncs.keys())}
+    if hs_statuses:
+        emit(
+            "nocturne_brain_health_has_token",
+            "Whether a Google Health OAuth token file is configured for this side.",
+            "gauge",
+            [({"side": s}, 1.0 if st.get("has_token") else 0.0) for s, st in hs_statuses.items()],
+        )
+        emit(
+            "nocturne_brain_health_connected",
+            "Whether Google Health OAuth is connected without errors for this side.",
+            "gauge",
+            [({"side": s}, 1.0 if st.get("connected") else 0.0) for s, st in hs_statuses.items()],
+        )
+        emit(
+            "nocturne_brain_health_syncing",
+            "Whether a Google Health sync is currently in progress for this side.",
+            "gauge",
+            [({"side": s}, 1.0 if st.get("syncing") else 0.0) for s, st in hs_statuses.items()],
+        )
+        emit(
+            "nocturne_brain_health_error",
+            "Whether the last Google Health sync recorded an error for this side (1=error, 0=ok).",
+            "gauge",
+            [({"side": s}, 1.0 if st.get("last_error") else 0.0) for s, st in hs_statuses.items()],
+        )
+        last_sync_samples = []
+        for s, st in hs_statuses.items():
+            ts = _parse_iso_ts(st.get("last_sync_at"))
+            if ts is not None:
+                last_sync_samples.append(({"side": s}, ts))
+        emit(
+            "nocturne_brain_health_last_sync_timestamp_seconds",
+            "Unix timestamp of the last successful Google Health sync per side.",
+            "gauge",
+            last_sync_samples,
+        )
+        emit(
+            "nocturne_brain_health_sleep_segments",
+            "Cumulative wearable sleep stage segments archived for this side.",
+            "gauge",
+            [({"side": s}, float(st.get("sleep_segments") or 0)) for s, st in hs_statuses.items()],
+        )
+        emit(
+            "nocturne_brain_health_hr_samples",
+            "Recent wearable heart-rate samples cached for this side.",
+            "gauge",
+            [({"side": s}, float(st.get("hr_samples") or 0)) for s, st in hs_statuses.items()],
+        )
+        for key, mname, mhelp in (
+            ("day_strain", "nocturne_brain_health_day_strain", "Normalized 24h daytime workout strain score."),
+            ("late_workout", "nocturne_brain_health_late_workout", "Late-evening workout intensity indicator."),
+            (
+                "active_zone_mins_24h",
+                "nocturne_brain_health_active_zone_minutes_24h",
+                "Google Health Active Zone Minutes over the last 24h.",
+            ),
+            ("steps_24h", "nocturne_brain_health_steps_24h", "Google Health step count over the last 24h."),
+            (
+                "total_workout_mins_24h",
+                "nocturne_brain_health_workout_minutes_24h",
+                "Deduplicated workout duration in minutes over the last 24h.",
+            ),
+        ):
+            act_samples = []
+            for s, st in hs_statuses.items():
+                act = st.get("activity") or {}
+                v = _prom_num(act.get(key))
+                if v is not None:
+                    act_samples.append(({"side": s}, v))
+            emit(mname, mhelp, "gauge", act_samples)
+
+    # Personalized 1D-TCN sleep-stage pipeline metrics
+    stg_statuses = {s: stagers[s].status_dict() for s in sorted(stagers.keys())}
+    if stg_statuses:
+        emit(
+            "nocturne_brain_stager_enabled",
+            "Whether personalized 1D-TCN sleep staging is enabled for this side.",
+            "gauge",
+            [({"side": s}, 1.0 if st.get("enabled") else 0.0) for s, st in stg_statuses.items()],
+        )
+        emit(
+            "nocturne_brain_stager_model_loaded",
+            "Whether a promoted .npz 1D-TCN model is actively loaded for live inference.",
+            "gauge",
+            [({"side": s}, 1.0 if st.get("model_loaded") else 0.0) for s, st in stg_statuses.items()],
+        )
+        emit(
+            "nocturne_brain_stager_scanning",
+            "Whether an archive enrollment scan is currently running for this side.",
+            "gauge",
+            [({"side": s}, 1.0 if st.get("scanning") else 0.0) for s, st in stg_statuses.items()],
+        )
+        emit(
+            "nocturne_brain_stager_training",
+            "Whether a PyTorch 1D-TCN training subprocess is currently running for this side.",
+            "gauge",
+            [({"side": s}, 1.0 if st.get("training") else 0.0) for s, st in stg_statuses.items()],
+        )
+        emit(
+            "nocturne_brain_stager_error",
+            "Whether the stager recorded an error on its last scan or training run.",
+            "gauge",
+            [({"side": s}, 1.0 if st.get("last_error") else 0.0) for s, st in stg_statuses.items()],
+        )
+        emit(
+            "nocturne_brain_stager_target_nights",
+            "Minimum clean paired 0x34 nights required before auto-promotion.",
+            "gauge",
+            [({"side": s}, float(st.get("target_nights") or 0)) for s, st in stg_statuses.items()],
+        )
+        ready_samples = []
+        arch_cnt_samples = []
+        active_f1_samples = []
+        active_sw_samples = []
+        active_nights_samples = []
+        last_run_f1_samples = []
+        heur_f1_samples = []
+        live_conf_samples = []
+        live_ent_samples = []
+        live_prob_samples = []
+        chatter_trans_samples = []
+        chatter_raw_samples = []
+        for s, st in stg_statuses.items():
+            inv = st.get("inventory") or {}
+            if inv:
+                v_ready = _prom_num(inv.get("ready_count"))
+                if v_ready is not None:
+                    ready_samples.append(({"side": s}, v_ready))
+                v_arch = _prom_num(inv.get("archive_count"))
+                if v_arch is not None:
+                    arch_cnt_samples.append(({"side": s}, v_arch))
+            am = st.get("active_model") or {}
+            if am:
+                v_n = _prom_num(am.get("nights_used"))
+                if v_n is not None:
+                    active_nights_samples.append(({"side": s}, v_n))
+                cvm = am.get("cv_metrics") or {}
+                v_f1 = _prom_num(cvm.get("macro_f1"))
+                if v_f1 is not None:
+                    active_f1_samples.append(({"side": s}, v_f1))
+                v_sw = _prom_num(cvm.get("acc_sleep_wake"))
+                if v_sw is not None:
+                    active_sw_samples.append(({"side": s}, v_sw))
+            lr = st.get("last_run") or {}
+            if lr:
+                cvm = lr.get("cv_metrics") or {}
+                v_lf1 = _prom_num(cvm.get("macro_f1"))
+                if v_lf1 is not None:
+                    last_run_f1_samples.append(({"side": s}, v_lf1))
+            hm = (am.get("heuristic_metrics") or lr.get("heuristic_metrics") or {})
+            v_hf1 = _prom_num(hm.get("macro_f1"))
+            if v_hf1 is not None:
+                heur_f1_samples.append(({"side": s}, v_hf1))
+            lp = st.get("live_prediction") or {}
+            if lp:
+                v_c = _prom_num(lp.get("confidence"))
+                if v_c is not None:
+                    live_conf_samples.append(({"side": s}, v_c))
+                v_e = _prom_num(lp.get("entropy"))
+                if v_e is not None:
+                    live_ent_samples.append(({"side": s}, v_e))
+                for stage, pval in (lp.get("probs") or {}).items():
+                    v_p = _prom_num(pval)
+                    if v_p is not None:
+                        live_prob_samples.append(({"side": s, "stage": str(stage)}, v_p))
+            ch = st.get("chatter") or {}
+            if ch:
+                v_ct = _prom_num(ch.get("committed_transitions_1h"))
+                if v_ct is not None:
+                    chatter_trans_samples.append(({"side": s}, v_ct))
+                v_rf = _prom_num(ch.get("raw_flips_1h"))
+                if v_rf is not None:
+                    chatter_raw_samples.append(({"side": s}, v_rf))
+
+        emit(
+            "nocturne_brain_stager_ready_nights",
+            "Number of clean paired 0x34 nights ready for 1D-TCN training.",
+            "gauge",
+            ready_samples,
+        )
+        emit(
+            "nocturne_brain_stager_archive_count",
+            "Number of raw archive files discovered during stager inventory scan.",
+            "gauge",
+            arch_cnt_samples,
+        )
+        emit(
+            "nocturne_brain_stager_active_macro_f1",
+            "Held-out LOO-CV macro-F1 score of the actively promoted 1D-TCN model.",
+            "gauge",
+            active_f1_samples,
+        )
+        emit(
+            "nocturne_brain_stager_active_sleep_wake_accuracy",
+            "Held-out LOO-CV sleep/wake accuracy of the actively promoted 1D-TCN model.",
+            "gauge",
+            active_sw_samples,
+        )
+        emit(
+            "nocturne_brain_stager_active_nights_used",
+            "Number of paired nights used to train the actively promoted 1D-TCN model.",
+            "gauge",
+            active_nights_samples,
+        )
+        emit(
+            "nocturne_brain_stager_last_run_macro_f1",
+            "Held-out LOO-CV macro-F1 score from the most recent training run.",
+            "gauge",
+            last_run_f1_samples,
+        )
+        emit(
+            "nocturne_brain_stager_heuristic_macro_f1",
+            "Pod heuristic baseline macro-F1 on the exact same held-out epochs.",
+            "gauge",
+            heur_f1_samples,
+        )
+        emit(
+            "nocturne_brain_stager_live_confidence",
+            "Live 1D-TCN committed sleep-stage confidence.",
+            "gauge",
+            live_conf_samples,
+        )
+        emit(
+            "nocturne_brain_stager_live_entropy",
+            "Live 1D-TCN normalized predictive entropy (0-1).",
+            "gauge",
+            live_ent_samples,
+        )
+        emit(
+            "nocturne_brain_stager_live_stage_prob",
+            "Live 1D-TCN smoothed stage probability per sleep stage.",
+            "gauge",
+            live_prob_samples,
+        )
+        emit(
+            "nocturne_brain_stager_chatter_transitions_1h",
+            "Committed 1D-TCN sleep-stage transitions in the trailing 1h window.",
+            "gauge",
+            chatter_trans_samples,
+        )
+        emit(
+            "nocturne_brain_stager_chatter_raw_flips_1h",
+            "Raw unsmoothed argmax stage flips in the trailing 1h window.",
+            "gauge",
+            chatter_raw_samples,
+        )
+
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
 def start_control_http_server(
     bind_addr: str,
     public_url: str,
@@ -1675,6 +2169,8 @@ def start_control_http_server(
     stagers: Dict[str, StagerManager],
     default_side: str = "right",
     on_state_change: Optional[Callable[[], None]] = None,
+    runtime_metrics: Optional[BrainRuntimeMetrics] = None,
+    raw_dir: Optional[Path] = None,
 ) -> Optional[threading.Thread]:
     """Serve pitch-black OLED status, per-side stager enrollment, & self-service Google Health OAuth."""
     if not bind_addr:
@@ -1723,6 +2219,15 @@ def start_control_http_server(
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_text(self, status: int, body: str, content_type: str = "text/plain; charset=utf-8") -> None:
+            raw = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
         def _redirect(self, location: str) -> None:
             self.send_response(302)
             self.send_header("Location", location)
@@ -1748,6 +2253,20 @@ def start_control_http_server(
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/metrics":
+                self._send_text(
+                    200,
+                    render_prometheus_metrics(
+                        brains,
+                        health_syncs,
+                        stagers,
+                        runtime_metrics=runtime_metrics,
+                        raw_dir=raw_dir,
+                    ),
+                    content_type="text/plain; version=0.0.4; charset=utf-8",
+                )
+                return
 
             if path == "/api/status":
                 self._send_json(
@@ -1990,6 +2509,7 @@ def run_loop(
     hs_map = health_syncs or {}
     stg_map = stagers or {}
     pub_effective = public_url or (f"http://{http_bind}" if http_bind else "")
+    runtime_metrics = BrainRuntimeMetrics()
 
     def push_brain_status() -> None:
         try:
@@ -2015,6 +2535,7 @@ def run_loop(
             stg_map,
             default_side=default_side,
             on_state_change=push_brain_status,
+            runtime_metrics=runtime_metrics,
         )
     ambient_f: Optional[float] = None
     humidity_pct: Optional[float] = None
@@ -2062,6 +2583,7 @@ def run_loop(
             method="POST",
             body=nudge_body,
         )
+        runtime_metrics.note_nudge_pushed(side)
 
     backoff = 2.0
     while not STOP:
@@ -2090,6 +2612,7 @@ def run_loop(
                 raise ConnectionError(f"Bad WS status: {head[:80]!r}")
             buf = bytearray(rest)
             backoff = 2.0
+            runtime_metrics.set_ws_connected(True)
             print(f"[brain] connected to {base_url}/ws/raw", flush=True)
             threading.Thread(target=push_brain_status, daemon=True).start()
 
@@ -2138,6 +2661,7 @@ def run_loop(
                     ev = json.loads(payload.decode("utf-8"))
                 except Exception:
                     continue
+                runtime_metrics.note_ws_event(now_ts)
 
                 kind = ev.get("t")
                 if kind == "ambient":
@@ -2238,15 +2762,19 @@ def run_loop(
                                 if since_push >= push_interval_secs or (stage_changed and since_push >= 30.0):
                                     push_side_nudge(s, now_ts, now_local, ml_stage_info, act)
                         push_brain_status()
+                        runtime_metrics.note_state_poll(True, now_ts)
                     except Exception as exc:
+                        runtime_metrics.note_state_poll(False, now_ts)
                         print(f"[brain] state poll/push warning: {exc}", flush=True)
         except Exception as exc:
             if STOP:
                 break
+            runtime_metrics.note_ws_reconnect()
             print(f"[brain] disconnected ({exc}); retrying in {backoff:.0f}s", flush=True)
             time.sleep(backoff)
             backoff = min(30.0, backoff * 1.5)
         finally:
+            runtime_metrics.set_ws_connected(False)
             if sock is not None:
                 try:
                     sock.close()

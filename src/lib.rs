@@ -10,6 +10,7 @@ pub mod cascade;
 pub mod config;
 pub mod emu;
 pub mod hardware;
+pub mod metrics;
 pub mod mqtt;
 pub mod protocol;
 pub mod scheduler;

@@ -37,6 +37,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ws/raw", get(ws_raw_handler))
         .route("/api/state", get(get_state))
         .route("/api/sessions", get(get_sessions))
+        .route("/metrics", get(get_metrics))
         .route("/api/brain/status", post(set_brain_status))
         .route("/api/side/{side}/thermal", post(set_side_thermal))
         .route("/api/side/{side}/away", post(set_side_away))
@@ -143,6 +144,20 @@ async fn serve_icon() -> Response {
 
 async fn get_state(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.snapshot().await)
+}
+
+async fn get_metrics(State(state): State<AppState>) -> Response {
+    let snap = state.snapshot().await;
+    let meta = crate::metrics::RuntimeMetricsMeta::from_state(&state);
+    let body = crate::metrics::render(&snap, meta);
+    (
+        [
+            (header::CONTENT_TYPE, crate::metrics::CONTENT_TYPE),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn get_sessions(State(state): State<AppState>) -> impl IntoResponse {
