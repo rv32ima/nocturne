@@ -34,6 +34,7 @@ struct SchedulerRunner {
     deferred_prime_until: Option<DateTime<Utc>>,
     adaptive_states: [AdaptiveSideState; 2],
     last_adaptive_cmd: [Option<(bool, Option<f32>)>; 2],
+    last_adaptive_phase: [Option<&'static str>; 2],
     session_acc: [SessionAccumulator; 2],
     tick_count: u64,
 }
@@ -55,6 +56,7 @@ impl SchedulerRunner {
                 AdaptiveSideState::from_checkpoint(r_cp, boot_now),
             ],
             last_adaptive_cmd: [None, None],
+            last_adaptive_phase: [None, None],
             session_acc: [SessionAccumulator::default(), SessionAccumulator::default()],
             tick_count: 0,
         }
@@ -380,6 +382,7 @@ impl SchedulerRunner {
                         .await;
                     if dec.power_off {
                         let cmd = Some((false, None));
+                        self.last_adaptive_phase[idx] = dec.phase;
                         if self.last_adaptive_cmd[idx] != cmd {
                             self.last_adaptive_cmd[idx] = cmd;
                             tracing::info!(
@@ -391,6 +394,8 @@ impl SchedulerRunner {
                         }
                     } else if dec.power_on {
                         let cmd = Some((true, dec.target_temp_f));
+                        let phase_changed = self.last_adaptive_phase[idx] != dec.phase;
+                        self.last_adaptive_phase[idx] = dec.phase;
                         if self.last_adaptive_cmd[idx] != cmd {
                             self.last_adaptive_cmd[idx] = cmd;
                             tracing::info!(
@@ -406,9 +411,18 @@ impl SchedulerRunner {
                             if dec.target_temp_f.is_some() {
                                 sched_set_temp = true;
                             }
+                        } else if phase_changed {
+                            tracing::info!(
+                                side = side.as_str(),
+                                phase = ?dec.phase,
+                                target = ?dec.target_temp_f,
+                                reason = ?dec.reason,
+                                "Adaptive phase changed"
+                            );
                         }
                     } else if !self.adaptive_states[idx].is_active() {
                         self.last_adaptive_cmd[idx] = None;
+                        self.last_adaptive_phase[idx] = None;
                     }
                 }
             }

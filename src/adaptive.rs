@@ -345,17 +345,18 @@ impl AdaptiveSideState {
             self.prep_started_at = Some(now);
         }
 
-        // Track continuous presence dwell inside the bedtime entry window so brief sit-downs
-        // don't prematurely trigger sleep mode.
-        if inp.present && in_entry_window {
+        // Track continuous presence dwell inside the bedtime entry window (or during active prep)
+        // so brief sit-downs, pets, or capacitance blips don't prematurely trigger sleep mode.
+        if inp.present && (in_entry_window || self.prep_started_at.is_some()) {
             self.present_since.get_or_insert(now);
         } else {
             self.present_since = None;
         }
 
-        // Anchor `bed_entry_at` when sleeper enters bed during active prep (immediate), OR after
-        // sustained presence (`BED_ENTRY_DWELL_SECS`) within `prep_time - 60m .. 06:00` so
-        // early-evening lounging or brief sit-downs never hijack bedtime.
+        // Anchor `bed_entry_at` only after sustained presence (`BED_ENTRY_DWELL_SECS`) — both
+        // during active prep and within `prep_time - 60m .. 06:00` — so brief blips during prep
+        // never clear prep or arm the 15m pre-sleep auto-off. Preserve `prep_started_at` until
+        // sleep onset latches so a pre-sleep exit can fall back to prep while its window is open.
         let sustained_entry = self
             .present_since
             .map(|t| (now - t).num_seconds() >= BED_ENTRY_DWELL_SECS)
@@ -363,10 +364,12 @@ impl AdaptiveSideState {
         if inp.day_enabled
             && self.bed_entry_at.is_none()
             && inp.present
-            && (self.prep_started_at.is_some()
-                || (!recently_ended && sustained_entry && in_entry_window))
+            && sustained_entry
+            && (self.prep_started_at.is_some() || (!recently_ended && in_entry_window))
         {
+            let prev_prep = self.prep_started_at;
             self.reset();
+            self.prep_started_at = prev_prep;
             self.bed_entry_at = Some(now);
             self.stage = SleepStage::Awake;
             self.stage_entered_at = Some(now);
@@ -395,22 +398,7 @@ impl AdaptiveSideState {
                         bed_entry_at: None,
                     };
                 }
-                let target = round_half((cfg.entry_temp_f + amb_offset).clamp(55.0, 110.0));
-                let mut reason = format!("Prep {:.0}° · waiting for bed entry", cfg.entry_temp_f);
-                if let Some(lead_tag) = inp.prep_lead_reason {
-                    if inp.prep_lead_mins > 0 {
-                        reason.push_str(&format!(" · {lead_tag}"));
-                    }
-                }
-                append_offset(&mut reason, "room", amb_offset);
-                return AdaptiveDecision {
-                    phase: Some("prep"),
-                    target_temp_f: Some(target),
-                    power_on: true,
-                    power_off: false,
-                    reason: Some(reason),
-                    bed_entry_at: None,
-                };
+                return build_prep_decision(cfg, amb_offset, &inp);
             }
         }
 
@@ -459,9 +447,19 @@ impl AdaptiveSideState {
             let es = *self.empty_since.get_or_insert(now);
             let empty_min = (now - es).num_minutes();
 
-            // Pre-sleep empty timeout: if someone sat on the bed at 7:30 PM for 5s and left before
-            // ever falling asleep, turn off cleanly after 15m WITHOUT setting the 2h bedtime lockout.
+            // Pre-sleep empty timeout: if someone sat in bed for >=3m and left before ever falling
+            // asleep, fall back to active `prep` if still within the original prep timeout window;
+            // otherwise turn off cleanly after 15m WITHOUT setting the 2h bedtime lockout.
             if self.sleep_onset_at.is_none() && empty_min >= PRE_SLEEP_EMPTY_OFF_MINS {
+                let effective_timeout =
+                    i64::from(cfg.prep_timeout_minutes) + i64::from(inp.prep_lead_mins.min(60));
+                if let Some(prep_at) = self.prep_started_at {
+                    if (now - prep_at).num_minutes().max(0) < effective_timeout {
+                        self.reset();
+                        self.prep_started_at = Some(prep_at);
+                        return build_prep_decision(cfg, amb_offset, &inp);
+                    }
+                }
                 self.reset();
                 return AdaptiveDecision {
                     phase: None,
@@ -521,6 +519,7 @@ impl AdaptiveSideState {
                         match self.candidate_stage {
                             Some((cand, since)) if cand != SleepStage::Awake => {
                                 if now - since >= Duration::minutes(ONSET_CONFIRM_MINS) {
+                                    self.prep_started_at = None;
                                     self.sleep_onset_at = Some(now);
                                     self.stage = ext_stage;
                                     self.stage_entered_at = Some(now);
@@ -774,6 +773,7 @@ impl AdaptiveSideState {
                     }
                 };
                 if now - since >= Duration::minutes(ONSET_CONFIRM_MINS) {
+                    self.prep_started_at = None;
                     self.sleep_onset_at = Some(now);
                     self.stage = SleepStage::Light;
                     self.stage_entered_at = Some(now);
@@ -1068,6 +1068,29 @@ fn in_prep_start_window(local_hhmm: &str, prep_hhmm: &str, lead_mins: u16) -> bo
     diff >= -lead && diff <= 0
 }
 
+fn build_prep_decision(
+    cfg: &AdaptiveConfig,
+    amb_offset: f32,
+    inp: &AdaptiveInputs<'_>,
+) -> AdaptiveDecision {
+    let target = round_half((cfg.entry_temp_f + amb_offset).clamp(55.0, 110.0));
+    let mut reason = format!("Prep {:.0}° · waiting for bed entry", cfg.entry_temp_f);
+    if let Some(lead_tag) = inp.prep_lead_reason {
+        if inp.prep_lead_mins > 0 {
+            reason.push_str(&format!(" · {lead_tag}"));
+        }
+    }
+    append_offset(&mut reason, "room", amb_offset);
+    AdaptiveDecision {
+        phase: Some("prep"),
+        target_temp_f: Some(target),
+        power_on: true,
+        power_off: false,
+        reason: Some(reason),
+        bed_entry_at: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1311,8 +1334,12 @@ mod tests {
         let d1 = st.step(base_inputs(&cfg, t0, "22:00"));
         assert!(d1.power_on);
 
-        // External ML nudge requesting -9F gets hard-clamped to -4F once onset is confirmed (5m):
+        // Enter bed at 22:02 (3m dwell) so 22:05 anchors `awake`, then external ML nudge requesting
+        // -9F gets hard-clamped to -4F once onset is confirmed (5m):
         // First non-Awake tick starts confirmation without latching sleep_onset_at.
+        let mut i_dwell = base_inputs(&cfg, t0 + Duration::minutes(2), "22:02");
+        i_dwell.present = true;
+        assert_eq!(st.step(i_dwell).phase, Some("prep"));
         let mut i_ml0 = base_inputs(&cfg, t0 + Duration::minutes(5), "22:05");
         i_ml0.present = true;
         i_ml0.external_stage = Some(SleepStage::Deep);
@@ -1455,8 +1482,11 @@ mod tests {
         let mut st = AdaptiveSideState::default();
         let t0 = Utc::now();
 
-        // Enter bed at 00:30 (via active prep) and fall asleep immediately via external stage
+        // Enter bed at 00:30 (after 3m dwell during active prep) and fall asleep via external stage
         let _ = st.step(base_inputs(&cfg, t0 - Duration::minutes(30), "22:00"));
+        let mut i_dwell = base_inputs(&cfg, t0 - Duration::minutes(3), "00:27");
+        i_dwell.present = true;
+        assert_eq!(st.step(i_dwell).phase, Some("prep"));
         let mut last_t = 70.0f32;
         let mut max_first_half_f = 0.0f32;
         let mut max_15m_swing_f = 0.0f32;
@@ -1513,8 +1543,11 @@ mod tests {
         let mut st = AdaptiveSideState::default();
         let t0 = Utc::now();
 
-        // Enter bed at 23:00 during active prep and sleep 3.5h until 02:30 AM
+        // Enter bed at 23:00 (after 3m dwell during active prep) and sleep 3.5h until 02:30 AM
         let _ = st.step(base_inputs(&cfg, t0 - Duration::minutes(60), "22:00"));
+        let mut i_dwell = base_inputs(&cfg, t0 - Duration::minutes(3), "22:57");
+        i_dwell.present = true;
+        assert_eq!(st.step(i_dwell).phase, Some("prep"));
         let mut i_in = base_inputs(&cfg, t0, "23:00");
         i_in.present = true;
         i_in.external_stage = Some(SleepStage::Deep);
@@ -1549,6 +1582,9 @@ mod tests {
         let t0 = Utc::now();
 
         let _ = st.step(base_inputs(&cfg, t0 - Duration::minutes(10), "22:00"));
+        let mut i_dwell = base_inputs(&cfg, t0 - Duration::minutes(3), "22:07");
+        i_dwell.present = true;
+        assert_eq!(st.step(i_dwell).phase, Some("prep"));
 
         // Single early Light nudge while reading in bed must NOT latch sleep_onset_at.
         let mut i = base_inputs(&cfg, t0, "22:10");
@@ -1631,12 +1667,19 @@ mod tests {
         assert!(d_prep.power_on);
         assert_eq!(d_prep.phase, Some("prep"));
 
-        // 3. Manual power-on while ALREADY in bed inside bedtime window immediately enters awake!
+        // 3. Manual power-on while ALREADY in bed inside bedtime window immediately powers on in
+        //    `prep` and promotes to `awake` after 3m of sustained presence!
         let mut st3 = AdaptiveSideState::default();
         let mut i_both = base_inputs(&cfg, t0, "23:04");
         i_both.is_on = true;
         i_both.present = true;
-        let d_awake = st3.step(i_both);
+        let d_prep2 = st3.step(i_both);
+        assert!(d_prep2.power_on);
+        assert_eq!(d_prep2.phase, Some("prep"));
+        let mut i_both_3m = base_inputs(&cfg, t0 + Duration::minutes(3), "23:07");
+        i_both_3m.is_on = true;
+        i_both_3m.present = true;
+        let d_awake = st3.step(i_both_3m);
         assert!(d_awake.power_on);
         assert_eq!(d_awake.phase, Some("awake"));
 
@@ -1648,5 +1691,64 @@ mod tests {
         let d_day = st4.step(i_day);
         assert!(!d_day.power_on);
         assert_eq!(d_day.phase, None);
+    }
+
+    #[test]
+    fn prep_ignores_brief_presence_blip_and_falls_back_on_pre_sleep_exit() {
+        let cfg = test_cfg(); // prep_time=22:00, timeout=120m
+        let mut st = AdaptiveSideState::default();
+        let t0 = Utc::now();
+
+        // 1. Prep starts 10m early at 21:50 due to warm room.
+        let mut i_start = base_inputs(&cfg, t0, "21:50");
+        i_start.prep_lead_mins = 10;
+        i_start.prep_lead_reason = Some("10m early · warm room");
+        assert_eq!(st.step(i_start).phase, Some("prep"));
+
+        // 2. Brief 20s presence blip at 21:50:10..21:50:30 must NOT leave prep or arm 15m auto-off!
+        let mut i_blip = base_inputs(&cfg, t0 + Duration::seconds(10), "21:50");
+        i_blip.present = true;
+        i_blip.prep_lead_mins = 10;
+        assert_eq!(st.step(i_blip).phase, Some("prep"));
+        let mut i_empty = base_inputs(&cfg, t0 + Duration::seconds(30), "21:50");
+        i_empty.prep_lead_mins = 10;
+        assert_eq!(st.step(i_empty).phase, Some("prep"));
+
+        // 16m later at 22:06 (past prep_time and past PRE_SLEEP_EMPTY_OFF_MINS), still in prep!
+        let mut i_2206 = base_inputs(&cfg, t0 + Duration::minutes(16), "22:06");
+        i_2206.prep_lead_mins = 10;
+        let d_2206 = st.step(i_2206);
+        assert!(d_2206.power_on);
+        assert!(!d_2206.power_off);
+        assert_eq!(d_2206.phase, Some("prep"));
+
+        // 3. Sustained 4m sit-down at 22:10..22:14 promotes to `awake`, then leaving for 15m
+        //    before sleep onset falls back to `prep` (instead of shutting off!) while prep window is open.
+        let mut i_in0 = base_inputs(&cfg, t0 + Duration::minutes(20), "22:10");
+        i_in0.present = true;
+        i_in0.prep_lead_mins = 10;
+        assert_eq!(st.step(i_in0).phase, Some("prep"));
+        let mut i_in3 = base_inputs(&cfg, t0 + Duration::minutes(23), "22:13");
+        i_in3.present = true;
+        i_in3.prep_lead_mins = 10;
+        assert_eq!(st.step(i_in3).phase, Some("awake"));
+
+        // Leave at 22:14, stay empty 15m until 22:29 -> falls back to `prep`, stays ON!
+        let mut i_out0 = base_inputs(&cfg, t0 + Duration::minutes(24), "22:14");
+        i_out0.prep_lead_mins = 10;
+        assert_eq!(st.step(i_out0).phase, Some("awake"));
+        let mut i_out15 = base_inputs(&cfg, t0 + Duration::minutes(39), "22:29");
+        i_out15.prep_lead_mins = 10;
+        let d_back = st.step(i_out15);
+        assert!(d_back.power_on);
+        assert!(!d_back.power_off);
+        assert_eq!(d_back.phase, Some("prep"));
+
+        // 4. Original prep timeout (120m + 10m lead = 130m from 21:50 -> 00:00) still turns off cleanly.
+        let mut i_timeout = base_inputs(&cfg, t0 + Duration::minutes(130), "00:00");
+        i_timeout.prep_lead_mins = 10;
+        let d_timeout = st.step(i_timeout);
+        assert!(d_timeout.power_off);
+        assert!(!st.is_active());
     }
 }
