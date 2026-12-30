@@ -221,8 +221,8 @@ def get_access_token(
     if not refresh:
         raise RuntimeError("Token expired and no refresh_token stored; re-run --auth")
 
-    cid = client_id or tok.get("client_id") or os.environ.get("GOOGLE_HEALTH_CLIENT_ID")
-    csec = client_secret or tok.get("client_secret") or os.environ.get("GOOGLE_HEALTH_CLIENT_SECRET")
+    cid = (client_id or os.environ.get("GOOGLE_HEALTH_CLIENT_ID") or tok.get("client_id") or "").strip()
+    csec = (client_secret or os.environ.get("GOOGLE_HEALTH_CLIENT_SECRET") or tok.get("client_secret") or "").strip()
     if not cid or not csec:
         raise RuntimeError("Missing client_id/client_secret for token refresh")
 
@@ -603,12 +603,15 @@ def main() -> None:
     if args.auth or not args.token_path.exists():
         cid, csec = load_oauth_client(args.op_item)
     else:
-        try:
-            tok_preview = json.loads(args.token_path.read_text(encoding="utf-8"))
-            cid = tok_preview.get("client_id")
-            csec = tok_preview.get("client_secret")
-        except Exception:
-            pass
+        cid = (os.environ.get("GOOGLE_HEALTH_CLIENT_ID") or "").strip() or None
+        csec = (os.environ.get("GOOGLE_HEALTH_CLIENT_SECRET") or "").strip() or None
+        if not cid or not csec:
+            try:
+                tok_preview = json.loads(args.token_path.read_text(encoding="utf-8"))
+                cid = cid or tok_preview.get("client_id")
+                csec = csec or tok_preview.get("client_secret")
+            except Exception:
+                pass
         if not cid or not csec:
             cid, csec = load_oauth_client(args.op_item)
 

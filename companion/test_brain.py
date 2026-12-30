@@ -686,6 +686,53 @@ class TestNocturneBrain(unittest.TestCase):
             b2 = SideBrain("right", p)
             self.assertEqual(b2.schedule_anchor, {"entry_f": 72.0, "deep_f": 69.0, "late_f": 77.0})
 
+    def test_get_access_token_prefers_env_secret_over_stale_token_file(self):
+        import os
+        from unittest import mock
+
+        import fetch_google_health as ghealth
+
+        with tempfile.TemporaryDirectory() as td:
+            tok_path = Path(td) / "token.json"
+            tok_path.write_text(
+                json.dumps(
+                    {
+                        "access_token": "expired-access",
+                        "refresh_token": "rt-123",
+                        "obtained_at": 0,
+                        "expires_in": 3600,
+                        "client_id": "old-cid",
+                        "client_secret": "old-secret",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            captured = {}
+
+            def fake_post_form(url, data):
+                captured["url"] = url
+                captured["data"] = dict(data)
+                return {"access_token": "fresh-access", "expires_in": 3600}
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "GOOGLE_HEALTH_CLIENT_ID": "new-cid",
+                        "GOOGLE_HEALTH_CLIENT_SECRET": "new-secret",
+                    },
+                ),
+                mock.patch.object(ghealth, "post_form", side_effect=fake_post_form),
+            ):
+                tok = ghealth.get_access_token(None, None, tok_path)
+
+            self.assertEqual(tok, "fresh-access")
+            self.assertEqual(captured["data"]["client_id"], "new-cid")
+            self.assertEqual(captured["data"]["client_secret"], "new-secret")
+            saved = json.loads(tok_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["client_id"], "new-cid")
+            self.assertEqual(saved["client_secret"], "new-secret")
+
 
 if __name__ == "__main__":
     unittest.main()
