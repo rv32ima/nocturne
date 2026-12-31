@@ -41,6 +41,7 @@ function BluetoothAudioPanel({
   const [pairingMac, setPairingMac] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [deviceFilter, setDeviceFilter] = useState("");
 
   const audioCfg = state.config.audio;
   const chime = status?.chime ?? audioCfg?.chime ?? "sunrise";
@@ -80,6 +81,7 @@ function BluetoothAudioPanel({
 
   const handleScan = () => {
     setScanning(true);
+    setDeviceFilter("");
     onApi("/api/audio/scan", "POST")
       .then((res) => {
         const list = (res as { devices?: BtDevice[] })?.devices;
@@ -90,6 +92,18 @@ function BluetoothAudioPanel({
       })
       .catch((e) => onToast(`Scan failed: ${String(e)}`))
       .finally(() => setScanning(false));
+  };
+
+  const handleDismissNearby = () => {
+    setDeviceFilter("");
+    setDevices((prev) =>
+      prev.filter(
+        (d) =>
+          d.paired ||
+          d.connected ||
+          (configuredMac != null && d.mac.toUpperCase() === configuredMac.toUpperCase()),
+      ),
+    );
   };
 
   const handlePair = (dev: BtDevice) => {
@@ -162,141 +176,218 @@ function BluetoothAudioPanel({
       .catch((e) => onToast(`Delete failed: ${String(e)}`));
   };
 
+  const pairedDevices = devices.filter(
+    (d) =>
+      d.paired ||
+      d.connected ||
+      (configuredMac != null && d.mac.toUpperCase() === configuredMac.toUpperCase()),
+  );
+  const nearbyDevices = devices.filter((d) => !pairedDevices.includes(d));
+  const filterQ = deviceFilter.trim().toLowerCase();
+  const filteredNearby = filterQ
+    ? nearbyDevices.filter(
+        (d) => d.name.toLowerCase().includes(filterQ) || d.mac.toLowerCase().includes(filterQ),
+      )
+    : nearbyDevices;
+
   return (
-    <div class="panel panel-compact">
+    <div class="panel panel-compact panel-wide">
       <div class="panel-title">
         <span>Bluetooth Audio</span>
         <span class="panel-title-meta">{metaText}</span>
       </div>
-      <div class="field-row">
-        <label>Speaker</label>
-        <span style={{ fontSize: "13px", color: configuredMac ? "var(--ink)" : "var(--ink-dim)" }}>
-          {configuredName || configuredMac || "None selected"}
-        </span>
-      </div>
-      <div class="field-row">
-        <label>Default sound</label>
-        <select
-          value={chime}
-          onChange={(e) => updateAudio({ chime: e.currentTarget.value })}
-        >
-          <option value="sunrise">Sunrise</option>
-          <option value="marimba">Marimba</option>
-          <option value="gentle">Gentle</option>
-          {tracks.map((t) => (
-            <option key={t} value={`file:${t}`}>
-              {t}
-            </option>
-          ))}
-        </select>
-      </div>
-      <div class="field-row">
-        <label>Volume · {volume}%</label>
-        <input
-          type="range"
-          min="10"
-          max="100"
-          step="5"
-          value={volume}
-          onChange={(e) => updateAudio({ volume_pct: Number(e.currentTarget.value) })}
-        />
-      </div>
-      <div class="action-group">
-        <button
-          class="btn btn-primary btn-sm"
-          disabled={!configuredMac || testing}
-          onClick={() => handleTest()}
-        >
-          {testing ? "Playing…" : "Test Sound"}
-        </button>
-        {(testing || status?.playing) && (
-          <button class="btn btn-quiet btn-sm" onClick={handleStop}>
-            Stop
-          </button>
-        )}
-        <button class="btn btn-quiet btn-sm" disabled={scanning} onClick={handleScan}>
-          {scanning ? "Scanning (8s)…" : "Scan Speakers"}
-        </button>
-        <label class="btn btn-quiet btn-sm" style={{ cursor: uploading ? "wait" : "pointer" }}>
-          {uploading ? "Uploading…" : "Upload Audio"}
-          <input
-            type="file"
-            accept=".flac,.mp3,.wav,.ogg,.opus,.m4a,.aac"
-            style={{ display: "none" }}
-            disabled={uploading}
-            onChange={(e) => {
-              const f = e.currentTarget.files?.[0];
-              e.currentTarget.value = "";
-              handleUpload(f);
-            }}
-          />
-        </label>
-      </div>
-      {tracks.length > 0 && (
-        <div class="bt-device-list">
-          {tracks.map((t) => (
-            <div class="bt-device-row" key={t}>
-              <div class="bt-device-info">
-                <span class="bt-device-name">{t}</span>
-                <span class="bt-device-meta">Custom track · selectable per day in Schedules</span>
+      <div class="bt-grid">
+        <div class="bt-col">
+          <div class="field-row">
+            <label>Speaker</label>
+            <span style={{ fontSize: "13px", color: configuredMac ? "var(--ink)" : "var(--ink-dim)" }}>
+              {configuredName || configuredMac || "None selected"}
+            </span>
+          </div>
+          <div class="field-row">
+            <label>Default sound</label>
+            <select
+              value={chime}
+              onChange={(e) => updateAudio({ chime: e.currentTarget.value })}
+            >
+              <option value="sunrise">Sunrise</option>
+              <option value="marimba">Marimba</option>
+              <option value="gentle">Gentle</option>
+              {tracks.map((t) => (
+                <option key={t} value={`file:${t}`}>
+                  {t}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div class="field-row">
+            <label>Volume · {volume}%</label>
+            <input
+              type="range"
+              min="10"
+              max="100"
+              step="5"
+              value={volume}
+              onChange={(e) => updateAudio({ volume_pct: Number(e.currentTarget.value) })}
+            />
+          </div>
+          <div class="action-group">
+            <button
+              class="btn btn-primary btn-sm"
+              disabled={!configuredMac || testing}
+              onClick={() => handleTest()}
+            >
+              {testing ? "Playing…" : "Test Sound"}
+            </button>
+            {(testing || status?.playing) && (
+              <button class="btn btn-quiet btn-sm" onClick={handleStop}>
+                Stop
+              </button>
+            )}
+            <button class="btn btn-quiet btn-sm" disabled={scanning} onClick={handleScan}>
+              {scanning ? "Scanning (8s)…" : "Scan Speakers"}
+            </button>
+            <label class="btn btn-quiet btn-sm" style={{ cursor: uploading ? "wait" : "pointer" }}>
+              {uploading ? "Uploading…" : "Upload Audio"}
+              <input
+                type="file"
+                accept=".flac,.mp3,.wav,.ogg,.opus,.m4a,.aac"
+                style={{ display: "none" }}
+                disabled={uploading}
+                onChange={(e) => {
+                  const f = e.currentTarget.files?.[0];
+                  e.currentTarget.value = "";
+                  handleUpload(f);
+                }}
+              />
+            </label>
+          </div>
+          {pairedDevices.length > 0 && (
+            <div class="bt-section">
+              <div class="bt-subhead">
+                <span>Speakers</span>
               </div>
-              <div style={{ display: "inline-flex", gap: "6px", flexShrink: 0 }}>
-                <button
-                  class="btn btn-quiet btn-sm"
-                  disabled={!configuredMac || testing}
-                  onClick={() => handleTest(`file:${t}`)}
-                >
-                  Play
-                </button>
-                <button
-                  class="btn btn-quiet btn-sm"
-                  onClick={() => handleDeleteTrack(t)}
-                >
-                  Remove
-                </button>
+              <div class="bt-device-list">
+                {pairedDevices.map((dev) => {
+                  const isSelected =
+                    configuredMac != null &&
+                    dev.mac.toUpperCase() === configuredMac.toUpperCase();
+                  return (
+                    <div class="bt-device-row" key={dev.mac}>
+                      <div class="bt-device-info">
+                        <span class="bt-device-name" title={dev.name}>
+                          {dev.name}
+                        </span>
+                        <span class="bt-device-meta">
+                          {dev.has_audio_sink
+                            ? "A2DP connected"
+                            : dev.connected
+                              ? "Connected"
+                              : dev.paired
+                                ? "Paired"
+                                : dev.mac}
+                        </span>
+                      </div>
+                      <button
+                        class={`btn btn-sm ${isSelected ? "btn-primary" : "btn-quiet"}`}
+                        disabled={pairingMac != null}
+                        onClick={() => handlePair(dev)}
+                      >
+                        {pairingMac === dev.mac
+                          ? "Connecting…"
+                          : isSelected && dev.has_audio_sink
+                            ? "Active"
+                            : dev.paired
+                              ? "Use"
+                              : "Pair"}
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             </div>
-          ))}
-        </div>
-      )}
-      {devices.length > 0 && (
-        <div class="bt-device-list">
-          {devices.map((dev) => {
-            const isSelected =
-              configuredMac != null &&
-              dev.mac.toUpperCase() === configuredMac.toUpperCase();
-            return (
-              <div class="bt-device-row" key={dev.mac}>
-                <div class="bt-device-info">
-                  <span class="bt-device-name">{dev.name}</span>
-                  <span class="bt-device-meta">
-                    {dev.has_audio_sink
-                      ? "A2DP connected"
-                      : dev.connected
-                        ? "Connected"
-                        : dev.paired
-                          ? "Paired"
-                          : dev.mac}
-                  </span>
-                </div>
-                <button
-                  class={`btn btn-sm ${isSelected ? "btn-primary" : "btn-quiet"}`}
-                  disabled={pairingMac != null}
-                  onClick={() => handlePair(dev)}
-                >
-                  {pairingMac === dev.mac
-                    ? "Connecting…"
-                    : isSelected && dev.has_audio_sink
-                      ? "Active"
-                      : dev.paired
-                        ? "Use"
-                        : "Pair"}
+          )}
+          {nearbyDevices.length > 0 && (
+            <div class="bt-section">
+              <div class="bt-subhead">
+                <span>Nearby ({nearbyDevices.length})</span>
+                <button class="bt-link-btn" onClick={handleDismissNearby}>
+                  Clear
                 </button>
               </div>
-            );
-          })}
+              {nearbyDevices.length > 5 && (
+                <input
+                  type="search"
+                  class="bt-filter-input"
+                  placeholder="Filter nearby devices…"
+                  value={deviceFilter}
+                  onInput={(e) => setDeviceFilter(e.currentTarget.value)}
+                />
+              )}
+              <div class="bt-device-list bt-nearby-list">
+                {filteredNearby.length > 0 ? (
+                  filteredNearby.map((dev) => (
+                    <div class="bt-device-row bt-nearby-row" key={dev.mac}>
+                      <div class="bt-device-info">
+                        <span class="bt-device-name" title={`${dev.name} (${dev.mac})`}>
+                          {dev.name}
+                        </span>
+                        <span class="bt-device-meta">{dev.mac}</span>
+                      </div>
+                      <button
+                        class="btn btn-quiet btn-sm"
+                        disabled={pairingMac != null}
+                        onClick={() => handlePair(dev)}
+                      >
+                        {pairingMac === dev.mac ? "Connecting…" : "Pair"}
+                      </button>
+                    </div>
+                  ))
+                ) : (
+                  <div class="bt-empty">No devices matching “{deviceFilter}”</div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
-      )}
+
+        <div class="bt-col bt-tracks-col">
+          <div class="bt-subhead">
+            <span>Custom Tracks{tracks.length > 0 ? ` (${tracks.length})` : ""}</span>
+            <span class="bt-subhead-hint">Selectable per day in Schedules</span>
+          </div>
+          {tracks.length > 0 ? (
+            <div class="bt-device-list bt-track-list">
+              {tracks.map((t) => (
+                <div class="bt-device-row bt-track-row" key={t}>
+                  <span class="bt-device-name" title={t}>
+                    {t}
+                  </span>
+                  <div class="bt-row-actions">
+                    <button
+                      class="btn btn-quiet btn-sm"
+                      disabled={!configuredMac || testing}
+                      onClick={() => handleTest(`file:${t}`)}
+                    >
+                      Play
+                    </button>
+                    <button
+                      class="btn btn-quiet btn-sm bt-remove-btn"
+                      onClick={() => handleDeleteTrack(t)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div class="bt-empty">
+              No custom tracks uploaded · FLAC, MP3, WAV, OGG, Opus, M4A, AAC
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -584,7 +675,6 @@ export function HardwareView({ state, onApi, onToast }: HardwareViewProps) {
             </div>
           </div>
 
-          <BluetoothAudioPanel state={state} onApi={onApi} onToast={onToast} />
         </div>
 
         <div class="hw-col">
@@ -646,6 +736,8 @@ export function HardwareView({ state, onApi, onToast }: HardwareViewProps) {
             </div>
           </div>
         </div>
+
+        <BluetoothAudioPanel state={state} onApi={onApi} onToast={onToast} />
 
         <DiagnosticFeed logs={state.logs || []} logTotal={state.log_total} />
       </div>

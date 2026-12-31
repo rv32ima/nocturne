@@ -218,10 +218,44 @@ fn find_sink_for_mac<'a>(sinks: &'a [String], mac: &str) -> Option<&'a str> {
         .map(|s| s.as_str())
 }
 
-async fn inspect_bt_device(mac: &str, fallback_name: &str, sinks: &[String]) -> BtDevice {
+/// True if `bluetoothctl info <mac>` advertises classic audio capability (A2DP sink UUID,
+/// `Icon: audio-*`, or BR/EDR Class of Device with Audio/Video major class or Audio/Rendering bits).
+/// Filters out random BLE-only sensors (Aranet4, Govee lights, etc.) during speaker discovery.
+fn is_audio_candidate_info(info: &str) -> bool {
+    for line in info.lines() {
+        let t = line.trim();
+        if let Some(icon) = t.strip_prefix("Icon:") {
+            if icon.trim().starts_with("audio-") {
+                return true;
+            }
+        } else if t.starts_with("UUID:") {
+            let lower = t.to_ascii_lowercase();
+            if lower.contains("0000110b-") || lower.contains("audio sink") {
+                return true;
+            }
+        } else if let Some(raw) = t.strip_prefix("Class:") {
+            let hex = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+            if let Ok(cod) = u32::from_str_radix(hex, 16) {
+                let major_device = (cod >> 8) & 0x1f;
+                let has_audio_service = (cod & 0x20_0000) != 0; // Bit 21: Audio
+                if major_device == 0x04 || has_audio_service {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+async fn inspect_bt_device_with_info(
+    mac: &str,
+    fallback_name: &str,
+    sinks: &[String],
+) -> (BtDevice, bool) {
     let info = run_cmd_stdout("bluetoothctl", &["info", mac], 4)
         .await
         .unwrap_or_default();
+    let audio_candidate = is_audio_candidate_info(&info);
     let mut name = fallback_name.to_string();
     let mut paired = false;
     let mut trusted = false;
@@ -246,14 +280,21 @@ async fn inspect_bt_device(mac: &str, fallback_name: &str, sinks: &[String]) -> 
             connected = true;
         }
     }
-    BtDevice {
-        mac: mac.to_string(),
-        name,
-        paired,
-        trusted,
-        connected,
-        has_audio_sink: find_sink_for_mac(sinks, mac).is_some(),
-    }
+    (
+        BtDevice {
+            mac: mac.to_string(),
+            name,
+            paired,
+            trusted,
+            connected,
+            has_audio_sink: find_sink_for_mac(sinks, mac).is_some(),
+        },
+        audio_candidate,
+    )
+}
+
+async fn inspect_bt_device(mac: &str, fallback_name: &str, sinks: &[String]) -> BtDevice {
+    inspect_bt_device_with_info(mac, fallback_name, sinks).await.0
 }
 
 /// List all paired Bluetooth devices with live connection & PulseAudio A2DP sink status.
@@ -282,8 +323,11 @@ pub async fn scan_bt_devices(secs: u64) -> Result<Vec<BtDevice>, String> {
     let stdout = run_cmd_stdout("bluetoothctl", &["devices"], 5).await?;
     let mut out = Vec::new();
     for (mac, name) in parse_device_list(&stdout) {
-        let dev = inspect_bt_device(&mac, &name, &sinks).await;
-        if dev.paired || dev.connected || !is_anonymous_mac_name(&dev.mac, &dev.name) {
+        let (dev, audio_candidate) = inspect_bt_device_with_info(&mac, &name, &sinks).await;
+        if dev.paired
+            || dev.connected
+            || (audio_candidate && !is_anonymous_mac_name(&dev.mac, &dev.name))
+        {
             out.push(dev);
         }
     }
@@ -709,5 +753,37 @@ mod tests {
         assert!(sanitize_track_name("sub/dir.mp3").is_err());
         assert!(sanitize_track_name(".hidden.wav").is_err());
         assert!(sanitize_track_name("evil.sh").is_err());
+    }
+
+    #[test]
+    fn audio_candidate_filter_keeps_speakers_and_drops_ble_sensors() {
+        let eris = "\
+Device 23:C8:70:43:09:9F (public)
+\tName: Eris Accent BT
+\tClass: 0x00240404
+\tIcon: audio-headset
+\tUUID: Audio Sink                (0000110b-0000-1000-8000-00805f9b34fb)
+";
+        let unpaired_speaker_cod_only = "\
+Device 11:22:33:44:55:66 (public)
+\tName: Studio Speaker
+\tClass: 0x00240414
+";
+        let aranet = "\
+Device F9:B2:AA:C3:95:74 (random)
+\tName: Aranet4 07AA2
+\tPaired: no
+\tManufacturerData Key: 0x0702
+";
+        let keyboard = "\
+Device AA:BB:CC:DD:EE:FF (public)
+\tName: Keychron K2
+\tClass: 0x00002540
+\tIcon: input-keyboard
+";
+        assert!(is_audio_candidate_info(eris));
+        assert!(is_audio_candidate_info(unpaired_speaker_cod_only));
+        assert!(!is_audio_candidate_info(aranet));
+        assert!(!is_audio_candidate_info(keyboard));
     }
 }
