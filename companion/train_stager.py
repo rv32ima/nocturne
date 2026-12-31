@@ -494,6 +494,8 @@ def extract_epochs(archive_path: Path, side: str, epoch_secs: int = 30) -> List[
                 ep = acc.feed(ev)
                 if ep is not None:
                     epochs.append(ep)
+    except PermissionError:
+        raise
     except (EOFError, OSError, gzip.BadGzipFile):
         pass
     last = acc.finish()
@@ -808,7 +810,13 @@ def inventory_paired_nights(
     """
     archives: List[Path] = []
     if raw_dir is not None and raw_dir.is_dir():
-        archives = sorted(Path(p) for p in glob.glob(str(raw_dir / "nocturne-*.jsonl.gz")))
+        # Use iterdir() instead of glob.glob() so PermissionError on an unreadable
+        # bind-mounted raw_dir surfaces loudly instead of silently reporting 0 archives.
+        archives = sorted(
+            p
+            for p in raw_dir.iterdir()
+            if p.name.startswith("nocturne-") and p.name.endswith(".jsonl.gz")
+        )
 
     raw_labels: List[dict] = []
     if labels_path.exists():

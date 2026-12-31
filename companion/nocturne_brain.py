@@ -1397,7 +1397,11 @@ class StagerManager:
             return {
                 "side": self.side,
                 "raw_dir_configured": self.raw_dir is not None,
-                "raw_dir_available": bool(self.raw_dir is not None and self.raw_dir.is_dir()),
+                "raw_dir_available": bool(
+                    self.raw_dir is not None
+                    and self.raw_dir.is_dir()
+                    and os.access(self.raw_dir, os.R_OK | os.X_OK)
+                ),
                 "enabled": self.enabled,
                 "auto_train": self.auto_train,
                 "target_nights": self.target_nights,

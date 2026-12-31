@@ -5,6 +5,7 @@ import datetime
 import gzip
 import json
 import math
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -807,6 +808,29 @@ class TestNocturneBrain(unittest.TestCase):
             self.assertIn('nocturne_brain_stager_active_macro_f1{side="right"} 0.74\n', body)
             self.assertIn('nocturne_brain_stager_heuristic_macro_f1{side="right"} 0.52\n', body)
             self.assertIn('nocturne_brain_stager_live_stage_prob{side="right",stage="deep"} 0.86\n', body)
+
+    def test_unreadable_raw_dir_surfaces_error_instead_of_zero_archives(self):
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses chmod 0000")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            raw_dir = d / "raw"
+            raw_dir.mkdir()
+            (raw_dir / "nocturne-2026-12-30.jsonl.gz").write_bytes(b"")
+            mgr = StagerManager(d / "state", raw_dir=raw_dir, side="right", target_nights=7)
+            mgr.inventory = {"side": "right", "archive_count": 4, "ready_count": 4, "target_nights": 7, "nights": []}
+            os.chmod(raw_dir, 0o000)
+            try:
+                self.assertFalse(mgr.status_dict()["raw_dir_available"])
+                res = mgr.scan_inventory()
+                self.assertIsNone(res)
+                st = mgr.status_dict()
+                self.assertIsNotNone(st["last_error"])
+                self.assertIn("scan failed:", st["last_error"])
+                # Previous inventory should be preserved rather than overwritten with 0 archives
+                self.assertEqual(st["inventory"]["archive_count"], 4)
+            finally:
+                os.chmod(raw_dir, 0o700)
 
 
 if __name__ == "__main__":
